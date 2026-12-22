@@ -1,7 +1,7 @@
 // Silent error logging system
 // Captures errors without showing them to users, stores them for debugging
 
-import { emitError } from './errorReporting';
+import { emitError, type ReportSeverity } from './errorReporting';
 
 export interface ErrorLogEntry {
   timestamp: string;
@@ -41,7 +41,9 @@ class ErrorLogger {
 
   // Surface an unexpected error to the notification bell (throttled + deduped).
   // errorLogger already recorded the entry, so skipLog avoids double logging.
-  private surface(key: string, title: string, message: string): void {
+  // Transient conditions pass a lower severity so they never raise the red
+  // out-of-scope banner that only belongs to real failures.
+  private surface(key: string, title: string, message: string, severity: ReportSeverity = 'error'): void {
     if (!message || this.isBenign(message)) return;
     const now = Date.now();
     const last = this.lastSurfaced.get(key) ?? 0;
@@ -51,7 +53,7 @@ class ErrorLogger {
       emitError({
         title,
         message,
-        severity: 'error',
+        severity,
         kind: key,
         dedupeKey: key,
         autoDismissMs: 12000,
@@ -140,12 +142,18 @@ class ErrorLogger {
           stack: error.stack,
           details: error
         });
-        // Surface genuine connectivity failures (not user-cancelled aborts or
-        // analytics beacons) so the user learns the app is offline/unreachable.
+        // Connectivity blips are usually momentary, so surface them as a calm,
+        // auto-expiring bell notification instead of an alarming red banner.
+        // User-cancelled aborts and analytics beacons stay silent.
         const isAbort = error?.name === 'AbortError';
         const isAnalytics = typeof urlStr === 'string' && urlStr.includes('google-analytics');
         if (!isAbort && !isAnalytics) {
-          this.surface('network-failure', 'Network problem', 'A network request failed. Check your connection and try again.');
+          this.surface(
+            'network-failure',
+            'Temporary connection issue',
+            "A request didn't go through. This is usually temporary — try again in a moment.",
+            'warning',
+          );
         }
         throw error;
       }

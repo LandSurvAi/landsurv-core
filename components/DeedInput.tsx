@@ -359,7 +359,7 @@ const DeedInput: React.FC<DeedInputProps> = ({ onDeedSubmitted, onDeedBatchSubmi
             </p>
             <p className="mt-1 text-[11.5px] leading-relaxed text-slate-400">
               {isOutOfFreeDeeds
-                ? 'Unlock unlimited AI deed drafting with an Enabling Key or compute credits — drafted boundaries stay on the canvas.'
+                ? 'Unlock unlimited AI deed drafting with a paid plan or an Enabling Key — drafted boundaries stay on the canvas.'
                 : `${freeDeedsLeft} of ${freeDeedsLimit} left — upload a deed and the agent drafts the parcel for you.`}
             </p>
           </div>

@@ -158,7 +158,7 @@ export const DirtVolumePanel: React.FC<DirtVolumePanelProps> = ({
       setResult(next);
       setSavedScenarioId(null);
       logActionToFieldbook?.(
-        `Dirt Volume Agent: ${next.methodLabel} — cut ${next.cutCy.toFixed(1)} CY, ` +
+        `Earth Volume Agent: ${next.methodLabel} — cut ${next.cutCy.toFixed(1)} CY, ` +
           `fill ${next.fillCy.toFixed(1)} CY, adjusted net ${next.adjustedNetCy.toFixed(1)} CY.`,
       );
     } catch (err) {
@@ -173,7 +173,7 @@ export const DirtVolumePanel: React.FC<DirtVolumePanelProps> = ({
       const scenario = saveDirtVolumeResult(result, name, notes);
       setSavedScenarioId(scenario.id);
       setScenarios(listDirtVolumeScenarios());
-      logActionToFieldbook?.(`Dirt Volume Agent: saved scenario "${scenario.name}".`);
+      logActionToFieldbook?.(`Earth Volume Agent: saved scenario "${scenario.name}".`);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -215,7 +215,7 @@ export const DirtVolumePanel: React.FC<DirtVolumePanelProps> = ({
       {chrome === 'panel' && (
         <div className="flex items-center justify-between border-b border-gray-700/50 px-4 py-3 light-theme:border-gray-200">
           <div>
-            <h2 className="text-sm font-bold text-amber-200 light-theme:text-amber-800">Dirt Volume</h2>
+            <h2 className="text-sm font-bold text-amber-200 light-theme:text-amber-800">Earth Volume</h2>
             <p className="text-[11px] text-gray-400 light-theme:text-gray-500">
               Earthwork takeoffs, scenario comparison, and reports
             </p>

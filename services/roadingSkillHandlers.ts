@@ -1478,7 +1478,7 @@ export function registerRoadingSkillHandlers(getDeps: () => RoadingHandlerDeps):
                 source: 'osm' as const,
               })),
             ],
-          }, { maxTakes: 3 });
+          }, { maxTakes: 3, surveyPoints: deps.points });
           deps.logActionToFieldbook(formatRoadTakeSummary(review.report));
           for (const repair of review.report.repairs) {
             deps.logActionToFieldbook(`  • ${repair}`);
@@ -1492,7 +1492,7 @@ export function registerRoadingSkillHandlers(getDeps: () => RoadingHandlerDeps):
         }
       }
 
-      // ── GIMBAL VISION · SYNTHESIS QA (PASS 2) ────────────────────────────
+      // ── VISUAL QA · SYNTHESIS QA (PASS 2) ───────────────────────────────
       // Audit the synthesized corridor against the active background imagery
       // before it reaches the canvas. A centreline that leaves the pavement or
       // an edge drawn through the road bed is snapped back to image truth; the

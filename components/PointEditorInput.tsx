@@ -5,6 +5,7 @@ import { UploadShell, UploadPanel, UploadDropzone, UploadPrimaryButton, UploadGh
 import { type SurveyPoint } from '../types.ts';
 import { useErrorReporter } from '../contexts/AppStateContext';
 import { isDirectoryPickerAbort, pickDirectoryFiles, supportsDirectoryPicker } from '../utils/folderUpload.ts';
+import { parsePointFile } from '../utils/pointFile.ts';
 
 interface PointEditorInputProps {
   onSessionStart: () => void;
@@ -21,36 +22,6 @@ const isSupportedPointFile = (file: File): boolean =>
   file.name.toLowerCase().endsWith('.txt') ||
   file.type === 'text/plain' ||
   file.type === 'text/csv';
-
-const parsePointFile = (content: string): SurveyPoint[] => {
-    const points: SurveyPoint[] = [];
-    const lines = content.trim().split('\n');
-    
-    for (const line of lines) {
-        const cleanedLine = line.trim();
-        if (!cleanedLine || /^[a-zA-Z#]/.test(cleanedLine)) continue; // skip empty lines and headers
-
-        const parts = cleanedLine.split(/[,\s]+/).filter(Boolean);
-        if (parts.length < 3) continue;
-
-        const pn = parts[0];
-        const n = parseFloat(parts[1]);
-        const e = parseFloat(parts[2]);
-        const z = parts.length > 3 ? parseFloat(parts[3]) : 0;
-        const d = parts.length > 4 ? parts.slice(4).join(' ') : '';
-
-        if (pn && !isNaN(n) && !isNaN(e)) {
-            points.push({
-                pointNumber: pn,
-                northing: n,
-                easting: e,
-                elevation: isNaN(z) ? 0 : z,
-                description: d
-            });
-        }
-    }
-    return points;
-};
 
 const readFileAsText = (file: File): Promise<string> =>
   new Promise((resolve, reject) => {
@@ -140,7 +111,7 @@ const PointEditorInput: React.FC<PointEditorInputProps> = ({ onSessionStart, onG
       }
 
       if (allPoints.length === 0) {
-        reportError({ title: 'Import failed', message: 'Could not parse any points from the selected file(s). Please check the format (P,N,E,Z,D).' });
+        reportError({ title: 'Import failed', message: 'Could not parse any points from the selected file(s). Use P,N,E,Z,D rows or CSV headers such as Point, Northing, Easting, Elevation, Description.' });
         return;
       }
 
@@ -241,7 +212,7 @@ const PointEditorInput: React.FC<PointEditorInputProps> = ({ onSessionStart, onG
       icon={PlumbBobIcon}
       accent="#facc15"
       title="Point Editor"
-      description="Upload point files (.csv, .txt) or drop a whole folder — subfolders included. Or start empty and enter points by hand."
+      description="Upload point files (.csv, .txt) or drop a whole folder — subfolders included. CSV headers are matched automatically. Or start empty and enter points by hand."
       onGoBack={onGoBack}
       backTitle="Go to Home Screen"
     >
@@ -260,7 +231,7 @@ const PointEditorInput: React.FC<PointEditorInputProps> = ({ onSessionStart, onG
           onDragLeave={handleDragLeave}
           isDragging={isDragging}
           title={isProcessing ? 'Processing files…' : 'Drop point files or a folder here'}
-          hint="P,N,E,Z,D format (.csv or .txt) — subfolders included"
+          hint="CSV headers such as Point, Northing, Easting, Elevation, Description — subfolders included"
         >
           <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
             <UploadGhostButton onClick={(e) => { e.stopPropagation(); handleClick(); }}>

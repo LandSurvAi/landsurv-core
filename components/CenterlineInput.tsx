@@ -11,9 +11,11 @@ interface CenterlineInputProps {
   onClFileUploaded: (content: string, fileName: string) => void;
   onGoBack: () => void;
   backButtonTitle?: string;
+  /** Opens the LandXML alignment import dialog. */
+  onImportLandXml?: () => void;
 }
 
-const CenterlineInput: React.FC<CenterlineInputProps> = ({ onSessionStart, onClFileUploaded, onGoBack, backButtonTitle = 'Go to Home Screen' }) => {
+const CenterlineInput: React.FC<CenterlineInputProps> = ({ onSessionStart, onClFileUploaded, onGoBack, backButtonTitle = 'Go to Home Screen', onImportLandXml }) => {
   const [isDragging, setIsDragging] = useState(false);
   const { reportError } = useErrorReporter();
   
@@ -94,9 +96,16 @@ const CenterlineInput: React.FC<CenterlineInputProps> = ({ onSessionStart, onClF
           hint="or click to browse local files"
         />
         <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.08] pt-3">
-          <UploadGhostButton onClick={() => onClFileUploaded(exampleHighwayCl, 'example.highway.cl')}>
-            Load 1.5-mile highway example
-          </UploadGhostButton>
+          <div className="flex flex-wrap items-center gap-2">
+            <UploadGhostButton onClick={() => onClFileUploaded(exampleHighwayCl, 'example.highway.cl')}>
+              Load 1.5-mile highway example
+            </UploadGhostButton>
+            {onImportLandXml && (
+              <UploadGhostButton onClick={onImportLandXml}>
+                Import LandXML alignment
+              </UploadGhostButton>
+            )}
+          </div>
           <UploadPrimaryButton onClick={onSessionStart}>Start a blank centerline</UploadPrimaryButton>
         </div>
       </UploadPanel>

@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react';
+import { trackEvent } from '../utils/analytics.ts';
 
 /**
  * gateway.landsurv.ai — public landing + functional hub for the LandSurv.ai
@@ -19,6 +20,11 @@ const PUBLIC_ORIGIN: string =
 
 function handleBackToApp() {
   if (typeof window !== 'undefined') {
+    trackEvent('subdomain_navigation', {
+      from_host: window.location.hostname,
+      to_host: 'landsurv.ai',
+      cta: 'back-to-app',
+    });
     window.location.href = 'https://landsurv.ai';
   }
 }
@@ -92,6 +98,7 @@ export function GatewaySubdomainPage({ onClose }: { onClose?: () => void }) {
       });
       const data = await resp.json();
       setResult(JSON.stringify(data, null, 2));
+      trackEvent('gateway_sandbox_run', { tool, success: resp.ok });
       if (!resp.ok) setError(`Server returned ${resp.status}`);
     } catch (e) {
       setError(`Request failed: ${e instanceof Error ? e.message : String(e)}`);

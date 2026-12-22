@@ -576,7 +576,7 @@ export function traceEnclosingLoopAtPoint(
 
   for (const line of lines) {
     if (line.hidden) continue;
-    if (line.type === 'contour-major' || line.type === 'contour-minor' || line.type === 'tin-edge' || line.type === 'steep-slope') {
+    if (line.type === 'contour-major' || line.type === 'contour-minor' || line.type === 'tin-edge' || line.type === 'steep-slope' || line.type === 'steep-slope-preview') {
       continue;
     }
     const lid = line.id || `${line.from}-${line.to}`;
@@ -592,6 +592,17 @@ export function traceEnclosingLoopAtPoint(
           sourceLineIds: [lid],
           area: computePolygonAreaAbs(verts),
         });
+        // Also feed the circle into the planar arrangement. Without this the
+        // circle is only a loose closed loop, so intersecting circles never
+        // split each other and the overlap lens cannot be picked; the only
+        // candidate containing the pick would be one whole circle.
+        for (let i = 0; i < verts.length; i++) {
+          rawSegments.push({
+            p1: verts[i],
+            p2: verts[(i + 1) % verts.length],
+            lineId: lid,
+          });
+        }
       }
       continue;
     }

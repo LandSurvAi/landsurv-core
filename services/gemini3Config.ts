@@ -10,6 +10,42 @@
  */
 
 export type ThinkingLevel = 'MINIMAL' | 'LOW' | 'MEDIUM' | 'HIGH';
+
+/**
+ * Thinking levels each Gemini 4 model accepts. Both Gemini Helium and
+ * Gemini 4 Neon reject MINIMAL with `400: Thinking level is unsupported:
+ * THINKING_LEVEL_MINIMAL` (verified against Vertex), so requests are clamped
+ * before they leave the browser. Models not listed here are passed through
+ * untouched.
+ */
+const SUPPORTED_THINKING_LEVELS: Record<string, readonly ThinkingLevel[]> = {
+  'gemini-helium': ['LOW', 'MEDIUM', 'HIGH'],
+  'gemini-4-neon': ['LOW', 'MEDIUM', 'HIGH'],
+  'gemini-4-carbon': ['LOW', 'MEDIUM', 'HIGH'],
+  'gemini-4-argon': ['LOW', 'MEDIUM', 'HIGH'],
+};
+
+const THINKING_LEVEL_ORDER: readonly ThinkingLevel[] = ['MINIMAL', 'LOW', 'MEDIUM', 'HIGH'];
+
+/** Levels the model accepts, or null when the model is not in the table. */
+export function getSupportedThinkingLevels(model: string): readonly ThinkingLevel[] | null {
+  return SUPPORTED_THINKING_LEVELS[model] ?? null;
+}
+
+/** Nearest accepted level for the model, preferring the next deeper level. */
+export function clampThinkingLevelForModel(model: string, level: ThinkingLevel): ThinkingLevel {
+  const supported = getSupportedThinkingLevels(model);
+  if (!supported || supported.includes(level)) return level;
+  const index = THINKING_LEVEL_ORDER.indexOf(level);
+  for (let i = index + 1; i < THINKING_LEVEL_ORDER.length; i += 1) {
+    if (supported.includes(THINKING_LEVEL_ORDER[i])) return THINKING_LEVEL_ORDER[i];
+  }
+  for (let i = index - 1; i >= 0; i -= 1) {
+    if (supported.includes(THINKING_LEVEL_ORDER[i])) return THINKING_LEVEL_ORDER[i];
+  }
+  return level;
+}
+
 export type MediaResolution = 'UNSPECIFIED' | 'LOW' | 'MEDIUM' | 'HIGH' | 'ULTRA_HIGH';
 
 export interface Gemini3Config {

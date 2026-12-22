@@ -1,5 +1,6 @@
 import { type WmsService, type WmsLayerInfo } from '../types.ts';
 import { fetchViaProxy } from './corsProxy.ts';
+import { recordWorkingGisSource } from '../services/scoutIndexClient.ts';
 
 const parseXml = (xmlString: string): Document => {
     const parser = new DOMParser();
@@ -71,10 +72,42 @@ export const fetchWmsCapabilities = async (url: string): Promise<WmsService> => 
             };
         }).filter(layer => layer.name && layer.title);
 
-    return {
+    const service: WmsService = {
         url,
         title: getElementText(serviceElement, 'Title'),
         version: xmlDoc.documentElement.getAttribute('version') || '1.3.0',
         layers,
     };
+
+    // Record working public WMS tile/imagery service into Scout's amorphous index.
+    let unionBbox: [number, number, number, number] | undefined;
+    for (const layer of layers) {
+        const [xmin, ymin, xmax, ymax] = layer.bbox;
+        const isGlobalDefault = xmin <= -179.9 && xmax >= 179.9 && ymin <= -89.9 && ymax >= 89.9;
+        if (isGlobalDefault || ![xmin, ymin, xmax, ymax].every(Number.isFinite)) continue;
+        unionBbox = unionBbox
+            ? [
+                Math.min(unionBbox[0], xmin),
+                Math.min(unionBbox[1], ymin),
+                Math.max(unionBbox[2], xmax),
+                Math.max(unionBbox[3], ymax),
+            ]
+            : [xmin, ymin, xmax, ymax];
+    }
+    recordWorkingGisSource({
+        url,
+        kind: 'map_tiles',
+        protocol: 'wms',
+        label: service.title || url,
+        provider: 'custom',
+        extentWgs84: unionBbox,
+        extra: {
+            wmsVersion: service.version,
+            layerCount: layers.length,
+            layerNames: layers.slice(0, 20).map(l => l.name),
+            supportedCrs: Array.from(new Set(layers.flatMap(l => l.supportedCrs))).slice(0, 16),
+        },
+    });
+
+    return service;
 };

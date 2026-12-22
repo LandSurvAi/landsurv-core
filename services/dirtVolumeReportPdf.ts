@@ -41,7 +41,7 @@ export function buildDirtVolumeReportPdf(input: {
   const generatedAt = input.generatedAt ?? new Date();
   const pdf = new jsPDF({ orientation: 'portrait', unit: 'in', format: 'letter' });
   pdf.setProperties({
-    title: 'Dirt Volume / Earthwork Quantity Report',
+    title: 'Earth Volume Quantity Report',
     subject: `${scenario.methodLabel} takeoff`,
     author: input.preparedBy?.trim() || 'LandSurv.ai',
     creator: 'LandSurv.ai',
@@ -90,7 +90,7 @@ export function buildDirtVolumeReportPdf(input: {
   pdf.setFont('helvetica', 'bold');
   pdf.setFontSize(15);
   pdf.setTextColor(20);
-  pdf.text('DIRT VOLUME / EARTHWORK QUANTITY REPORT', LEFT, y);
+  pdf.text('EARTH VOLUME QUANTITY REPORT', LEFT, y);
   y += 0.2;
   pdf.setFont('helvetica', 'normal');
   pdf.setFontSize(9);

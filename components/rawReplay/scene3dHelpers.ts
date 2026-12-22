@@ -5,8 +5,10 @@ import {
   Mesh,
   MeshBuilder,
   Quaternion,
+  RawTexture,
   Scene,
   StandardMaterial,
+  Texture,
   TransformNode,
   Vector3,
   VertexData,
@@ -25,6 +27,7 @@ import {
   buildHeavyDutySurveyTripod,
   buildModernGnssSmartAntenna,
   buildPrecisionTribrach,
+  buildRuggedPelicanCase,
   buildWindowsSurveyTabletRig,
   createAlignedStrut,
   makeGlowMaterial,
@@ -41,9 +44,11 @@ import type {
 } from '../../types';
 import type { GnssQuality } from '../../services/rawReplay/types';
 import { getStaticMap, type StaticMapRequest } from '../../services/staticMapsService';
-import { decodeImageCached, mapWithConcurrency, planMapTiles } from '../../utils/mapTileCache';
+import { decodeImageCached, mapWithConcurrency, planMapTiles, trackTileLoad } from '../../utils/mapTileCache';
 import { underlayCorners } from '../../utils/rasterUnderlay';
 import type { Basemap3DType } from './useRawReplayController';
+import { authoritativeEpsgForProjection, projectionProj4Key } from '../../utils/projections';
+import { convexHull } from '../../utils/cogoLib/area';
 
 export interface WorldMapping3D {
   originE: number;
@@ -65,6 +70,8 @@ export interface WorldMapping3D {
 export interface FastTinSampler {
   hasTin: boolean;
   sample: (easting: number, northing: number) => number | null;
+  /** Upward world-space normal of the TIN triangle covering the point. */
+  resolveNormal: (easting: number, northing: number, verticalExaggeration?: number) => Vector3 | null;
   resolveElevation: (rawElevation: number | undefined, easting: number, northing: number, offsetZ?: number) => number;
 }
 
@@ -119,6 +126,7 @@ export function createFastTinSampler(
     return {
       hasTin: false,
       sample: () => null,
+      resolveNormal: () => null,
       resolveElevation: (rawElevation, _e, _n, offsetZ = 0) => {
         if (rawElevation == null || !Number.isFinite(rawElevation) || rawElevation <= -9000) {
           return originZ + offsetZ;
@@ -166,6 +174,7 @@ export function createFastTinSampler(
     return {
       hasTin: false,
       sample: () => null,
+      resolveNormal: () => null,
       resolveElevation: (rawElevation, _e, _n, offsetZ = 0) => (
         rawElevation != null && Number.isFinite(rawElevation) && rawElevation > -9000
           ? rawElevation + offsetZ
@@ -195,7 +204,10 @@ export function createFastTinSampler(
     }
   });
 
-  const sample = (easting: number, northing: number): number | null => {
+  const findTriangle = (
+    easting: number,
+    northing: number,
+  ): { triangle: IndexedTri; elevation: number } | null => {
     if (easting < minE || easting > maxE || northing < minN || northing > maxN) return null;
     const gx = clamp(Math.floor(((easting - minE) / spanE) * gridRes), 0, gridRes - 1);
     const gy = clamp(Math.floor(((northing - minN) / spanN) * gridRes), 0, gridRes - 1);
@@ -203,14 +215,46 @@ export function createFastTinSampler(
     for (let i = 0; i < candidates.length; i++) {
       const t = tris[candidates[i]];
       const z = interpolateTriangleZ(t.ax, t.ay, t.az, t.bx, t.by, t.bz, t.cx, t.cy, t.cz, easting, northing);
-      if (z !== null) return z;
+      if (z !== null) return { triangle: t, elevation: z };
     }
     return null;
+  };
+
+  const sample = (easting: number, northing: number): number | null =>
+    findTriangle(easting, northing)?.elevation ?? null;
+
+  const resolveNormal = (
+    easting: number,
+    northing: number,
+    verticalExaggeration = 1,
+  ): Vector3 | null => {
+    const hit = findTriangle(easting, northing);
+    if (!hit) return null;
+    const t = hit.triangle;
+    const ux = t.bx - t.ax;
+    const uy = t.by - t.ay;
+    const uz = t.bz - t.az;
+    const vx = t.cx - t.ax;
+    const vy = t.cy - t.ay;
+    const vz = t.cz - t.az;
+    // Survey axes are (E, N, Z); the scene maps them to (x, y, z) as
+    // (E, Z * exaggeration, N), so the normal's Z and N components swap and
+    // the vertical component divides by the exaggeration.
+    const normal = new Vector3(
+      uy * vz - uz * vy,
+      (ux * vy - uy * vx) / Math.max(0.01, verticalExaggeration),
+      uz * vx - ux * vz,
+    );
+    if (normal.lengthSquared() < 1e-12) return null;
+    normal.normalize();
+    if (normal.y < 0) normal.scaleInPlace(-1);
+    return normal;
   };
 
   return {
     hasTin: true,
     sample,
+    resolveNormal,
     resolveElevation: (rawElevation, easting, northing, offsetZ = 0) => {
       const isMissingOrZero2D =
         rawElevation == null
@@ -225,6 +269,276 @@ export function createFastTinSampler(
     },
   };
 }
+
+export interface SurfaceHuggingEndpoint {
+  easting: number;
+  northing: number;
+  /** Existing world position; used for the fallback chord and no-TIN case. */
+  world: Vector3;
+}
+
+/**
+ * Samples a straight E/N segment along the TIN so trace lines hug hills and
+ * dips instead of cutting through them. The result is lifted by `hoverWorld`
+ * along the surface normal — the same convention as the painted ground X — so
+ * a trace that ends on a marker lands on that marker's exact centre instead of
+ * hovering above it on a slope.
+ */
+export function buildSurfaceHuggingSegment(
+  sampler: FastTinSampler | null,
+  mapping: WorldMapping3D,
+  from: SurfaceHuggingEndpoint,
+  to: SurfaceHuggingEndpoint,
+  hoverWorld = 0.08,
+): Vector3[] {
+  const lift = Math.max(0.01, hoverWorld);
+  const start = from.world.add(new Vector3(0, lift, 0));
+  const end = to.world.add(new Vector3(0, lift, 0));
+  if (!sampler?.hasTin) return [start, end];
+
+  const chord = Math.hypot(to.easting - from.easting, to.northing - from.northing);
+  if (chord < 1e-4) return [start, end];
+  const steps = clamp(Math.ceil(chord / Math.max(0.25, mapping.span * 0.02)), 2, 32);
+  const fromZ = mapping.toSurvey(from.world).elevation;
+  const toZ = mapping.toSurvey(to.world).elevation;
+  const points: Vector3[] = [];
+  for (let i = 0; i <= steps; i += 1) {
+    const t = i / steps;
+    const easting = from.easting + (to.easting - from.easting) * t;
+    const northing = from.northing + (to.northing - from.northing) * t;
+    const z = sampler.sample(easting, northing) ?? (fromZ + (toZ - fromZ) * t);
+    const normal = sampler.resolveNormal(easting, northing, mapping.verticalExaggeration)
+      ?? Vector3.Up();
+    points.push(mapping.toWorld(easting, northing, z).add(normal.scale(lift)));
+  }
+  return points;
+}
+
+/**
+ * Graphic-only pole placement: keeps the rendered tip on or above the TIN
+ * surface without touching the observation's recorded elevation. A null or
+ * non-finite surface (no TIN at that location) leaves the tip where the data
+ * puts it.
+ */
+export function clampPoleTipToSurface(
+  tipElevation: number,
+  surfaceElevation: number | null | undefined,
+): number {
+  return surfaceElevation != null && Number.isFinite(surfaceElevation)
+    ? Math.max(tipElevation, surfaceElevation)
+    : tipElevation;
+}
+
+export interface GroundPolylineOptions {
+  /** Surface-normal offset that keeps the painted line above the ground. */
+  lift?: number;
+  /** Approximate survey-space spacing between samples, in metres. */
+  step?: number;
+  /** Upper bound on samples for the polyline; spacing grows to respect it. */
+  maxSamples?: number;
+  /** Join the last point back to the first. */
+  closed?: boolean;
+  /** When false, only the source vertices are draped, with no interior samples. */
+  subdivide?: boolean;
+}
+
+/**
+ * Projects a survey polyline onto the drawn ground so linework reads as paint
+ * instead of a floating chord. Interior samples let every edge follow ridges
+ * and dips; pass `closed` for polygons and `subdivide: false` when the ground
+ * is a flat plane and the vertices are enough.
+ *
+ * The caller supplies `groundElevationAt` because only it knows which surface
+ * is actually drawn (TIN, terrain apron, or the flat basemap); using surveyed
+ * heights that are not visible is what makes linework hover above the map.
+ */
+export function drapeSurveyPolyline(
+  points: ReadonlyArray<{ easting: number; northing: number }>,
+  sampler: FastTinSampler | null,
+  mapping: WorldMapping3D,
+  groundElevationAt: (easting: number, northing: number) => number,
+  options: GroundPolylineOptions = {},
+): Vector3[] {
+  if (points.length < 2) return [];
+  const closed = options.closed ?? false;
+  const source = closed ? [...points, points[0]] : points;
+  const segmentCount = source.length - 1;
+  const lift = Math.max(0, options.lift ?? Math.max(0.02, mapping.span * 0.0002));
+
+  const lengths: number[] = [];
+  let totalLength = 0;
+  for (let index = 0; index < segmentCount; index += 1) {
+    const length = Math.hypot(
+      source[index + 1].easting - source[index].easting,
+      source[index + 1].northing - source[index].northing,
+    );
+    lengths.push(length);
+    totalLength += length;
+  }
+
+  const maxSamples = clamp(Math.round(options.maxSamples ?? 1200), segmentCount + 1, 6000);
+  const spacing = options.subdivide === false
+    ? Number.POSITIVE_INFINITY
+    : Math.max(
+      Math.max(0.05, options.step ?? clamp(mapping.span * 0.004, 0.5, 3)),
+      totalLength / Math.max(1, maxSamples - segmentCount),
+    );
+
+  const result: Vector3[] = [];
+  const pushPoint = (easting: number, northing: number) => {
+    const elevation = groundElevationAt(easting, northing);
+    if (!Number.isFinite(elevation)) return;
+    const normal = sampler?.resolveNormal(easting, northing, mapping.verticalExaggeration)
+      ?? Vector3.Up();
+    const point = mapping.toWorld(easting, northing, elevation).add(normal.scale(lift));
+    if (result.length === 0 || !result[result.length - 1].equals(point)) result.push(point);
+  };
+
+  let carried = 0;
+  for (let index = 0; index < segmentCount; index += 1) {
+    const from = source[index];
+    const to = source[index + 1];
+    const exact = lengths[index] / spacing + carried;
+    const steps = Math.max(1, Math.round(exact));
+    carried = exact - steps;
+    for (let step = 0; step < steps; step += 1) {
+      const t = step / steps;
+      pushPoint(
+        from.easting + (to.easting - from.easting) * t,
+        from.northing + (to.northing - from.northing) * t,
+      );
+    }
+  }
+  if (closed) {
+    if (result.length > 0) result.push(result[0].clone());
+  } else {
+    const last = source[segmentCount];
+    pushPoint(last.easting, last.northing);
+  }
+  return result;
+}
+
+/**
+ * Drapes a closed survey footprint onto the ground for "painted" linework.
+ * Each hull edge is resampled instead of chording between corners, so the loop
+ * follows ridges and dips in the TIN.
+ */
+export function buildGroundHuggingLoop(
+  footprint: ReadonlyArray<{ easting: number; northing: number }>,
+  sampler: FastTinSampler | null,
+  mapping: WorldMapping3D,
+  groundElevationAt: (easting: number, northing: number) => number,
+  options: GroundPolylineOptions = {},
+): Vector3[] {
+  const hull = convexHull(footprint.map(point => ({
+    easting: point.easting,
+    northing: point.northing,
+  })));
+  if (hull.length < 3) return [];
+  return drapeSurveyPolyline(hull, sampler, mapping, groundElevationAt, {
+    maxSamples: 900,
+    ...options,
+    closed: true,
+    subdivide: true,
+  });
+}
+
+export interface GroundXPaintGeometry {
+  positions: number[];
+  indices: number[];
+}
+
+export interface GroundXPaintOptions {
+  easting: number;
+  northing: number;
+  elevation: number;
+  /** Full length of each diagonal bar before rotation. */
+  width: number;
+  /** Full thickness of each diagonal bar. */
+  strokeWidth: number;
+  /** Small normal-direction offset that keeps the paint above the TIN. */
+  lift?: number;
+  segments?: number;
+}
+
+/**
+ * Builds two crossed ribbons that follow the TIN surface beneath a painted X.
+ * Both edges of each ribbon sample their own terrain height, so an X spanning a
+ * triangle edge or ridge cannot lift one side above the ground.
+ */
+export const buildGroundXPaintGeometry = (
+  sampler: FastTinSampler | null,
+  mapping: WorldMapping3D,
+  options: GroundXPaintOptions,
+): GroundXPaintGeometry => {
+  const halfWidth = Math.max(0, options.width) / 2;
+  const halfStroke = Math.max(0, options.strokeWidth) / 2;
+  const lift = Math.max(0, options.lift ?? 0);
+  const segments = Math.max(2, Math.min(24, Math.round(options.segments ?? 8)));
+  const positions: number[] = [];
+  const indices: number[] = [];
+
+  const worldAt = (
+    easting: number,
+    northing: number,
+    fallbackElevation: number,
+    fallbackNormal: Vector3,
+  ): Vector3 => {
+    const elevation = sampler?.sample(easting, northing);
+    const normal = sampler?.resolveNormal(easting, northing, mapping.verticalExaggeration);
+    return mapping.toWorld(easting, northing, elevation ?? fallbackElevation)
+      .add((normal ?? fallbackNormal).scale(lift));
+  };
+
+  for (const direction of [1, -1]) {
+    const angle = direction * (Math.PI / 4);
+    const alongE = Math.cos(angle);
+    const alongN = Math.sin(angle);
+    const acrossE = -alongN;
+    const acrossN = alongE;
+    const base = positions.length / 3;
+
+    for (let i = 0; i <= segments; i += 1) {
+      const along = -halfWidth + (2 * halfWidth * i) / segments;
+      const easting = options.easting + alongE * along;
+      const northing = options.northing + alongN * along;
+      const centerElevation = sampler?.sample(easting, northing) ?? options.elevation;
+      const centerNormal = sampler?.resolveNormal(easting, northing, mapping.verticalExaggeration)
+        ?? Vector3.Up();
+      const left = worldAt(
+        easting + acrossE * halfStroke,
+        northing + acrossN * halfStroke,
+        centerElevation,
+        centerNormal,
+      );
+      const right = worldAt(
+        easting - acrossE * halfStroke,
+        northing - acrossN * halfStroke,
+        centerElevation,
+        centerNormal,
+      );
+      positions.push(left.x, left.y, left.z, right.x, right.y, right.z);
+    }
+
+    for (let i = 0; i < segments; i += 1) {
+      const a = base + i * 2;
+      indices.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
+    }
+  }
+
+  return { positions, indices };
+};
+
+/** World scale of one painted ground-X marker at the current scene span. */
+export const groundXMarkerScale = (span: number, pointSize: number): number =>
+  clamp(span * 0.0018, 0.1, 1.4) * pointSize;
+
+/**
+ * Normal-direction lift of a painted ground-X marker. The survey trace uses
+ * this exact lift at its endpoints so line and X share one world anchor.
+ */
+export const groundXMarkerLift = (span: number, pointSize: number): number =>
+  Math.max(0.02, 0.03 * groundXMarkerScale(span, pointSize));
 
 /**
  * Hypsometric terrain color ramp (cool deep teal -> cyan -> emerald -> warm gold).
@@ -443,6 +757,19 @@ export function tessellateCenterline3D(
   });
 }
 
+export interface BoundaryFileDrapeOptions {
+  /** Ground elevation at a survey coordinate; when set, calls follow the drawn ground. */
+  groundElevationAt?: (easting: number, northing: number) => number;
+  /** Normal-direction offset used when ground draping is on. */
+  lift?: number;
+  /** Approximate spacing between interior samples, in metres. */
+  step?: number;
+  /** Upper bound on samples per call. */
+  maxSamples?: number;
+  /** Disable interior samples when the drawn ground is a flat plane. */
+  subdivide?: boolean;
+}
+
 /**
  * Tessellate a BoundaryFile's calls into 3D world line segments.
  */
@@ -451,6 +778,7 @@ export function tessellateBoundaryFile3D(
   pointMap: Map<string, SurveyPoint>,
   sampler: FastTinSampler,
   mapping: WorldMapping3D,
+  options: BoundaryFileDrapeOptions = {},
 ): Vector3[][] {
   if (boundary.hidden || !boundary.calls || boundary.calls.length === 0) return [];
   const dE = (boundary.translationE ?? 0) - (boundary.bakedTransform?.translationE ?? 0);
@@ -465,6 +793,22 @@ export function tessellateBoundaryFile3D(
     const n1 = p1.northing + dN;
     const e2 = p2.easting + dE;
     const n2 = p2.northing + dN;
+    if (options.groundElevationAt) {
+      const draped = drapeSurveyPolyline(
+        [{ easting: e1, northing: n1 }, { easting: e2, northing: n2 }],
+        sampler,
+        mapping,
+        options.groundElevationAt,
+        {
+          lift: options.lift ?? 0.2,
+          step: options.step ?? Math.max(0.5, mapping.span * 0.01),
+          maxSamples: options.maxSamples ?? 48,
+          subdivide: options.subdivide ?? true,
+        },
+      );
+      if (draped.length >= 2) segments.push(draped);
+      continue;
+    }
     const z1 = sampler.resolveElevation(p1.elevation, e1, n1, 0.2);
     const z2 = sampler.resolveElevation(p2.elevation, e2, n2, 0.2);
     segments.push([mapping.toWorld(e1, n1, z1), mapping.toWorld(e2, n2, z2)]);
@@ -526,11 +870,11 @@ function bboxFromCenterZoom(lat: number, lng: number, zoom: number, width: numbe
   };
 }
 
-function zoomForBboxWgs84(bboxWgs84: [number, number, number, number]): number {
+function zoomForBboxWgs84(bboxWgs84: [number, number, number, number], outputPx = 640): number {
   const widthDeg = Math.max(1e-6, bboxWgs84[2] - bboxWgs84[0]);
   const heightDeg = Math.max(1e-6, bboxWgs84[3] - bboxWgs84[1]);
   const span = Math.max(widthDeg, heightDeg) * 1.15;
-  const zoom = Math.floor(Math.log2((360 * 640) / (span * 256)));
+  const zoom = Math.floor(Math.log2((360 * outputPx) / (span * 256)));
   return Math.max(12, Math.min(20, zoom));
 }
 
@@ -560,20 +904,346 @@ export const rawReplayBasemapExtent = (
   };
 };
 
+/** Convex footprint of the raw survey shots, used for the terrain apron and its outline. */
+export function rawReplaySurveyFootprint(
+  points: ReadonlyArray<{ easting?: number | null; northing?: number | null }>,
+): Array<{ easting: number; northing: number }> {
+  const usable: Array<{ easting: number; northing: number }> = [];
+  const seen = new Set<string>();
+  for (const point of points) {
+    if (point.easting == null || point.northing == null) continue;
+    if (!Number.isFinite(point.easting) || !Number.isFinite(point.northing)) continue;
+    const key = `${point.easting.toFixed(4)}|${point.northing.toFixed(4)}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    usable.push({ easting: point.easting, northing: point.northing });
+  }
+  if (usable.length < 3) return [];
+  const hull = convexHull(usable);
+  return hull.length >= 3 ? hull : [];
+}
+
+/** Mean recorded shot elevation, ignoring sentinels and missing values. */
+export function rawReplayAverageElevation(
+  observations: ReadonlyArray<{ elevation?: number | null }>,
+): number | null {
+  let sum = 0;
+  let count = 0;
+  for (const observation of observations) {
+    const elevation = observation.elevation;
+    if (elevation == null || !Number.isFinite(elevation) || elevation <= -9000) continue;
+    sum += elevation;
+    count += 1;
+  }
+  return count > 0 ? sum / count : null;
+}
+
+interface SurveyPointEN {
+  easting: number;
+  northing: number;
+}
+
+/** Distance along a 2-D ray at which it first crosses a convex polygon edge. */
+function rayPolygonDistance(
+  originE: number,
+  originN: number,
+  dirE: number,
+  dirN: number,
+  polygon: ReadonlyArray<SurveyPointEN>,
+): number | null {
+  let best = Number.POSITIVE_INFINITY;
+  for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+    const ax = polygon[j].easting;
+    const ay = polygon[j].northing;
+    const ex = polygon[i].easting - ax;
+    const ey = polygon[i].northing - ay;
+    const denom = dirE * ey - dirN * ex;
+    if (Math.abs(denom) < 1e-12) continue;
+    const t = ((ax - originE) * ey - (ay - originN) * ex) / denom;
+    const u = ((ax - originE) * dirN - (ay - originN) * dirE) / denom;
+    if (t > 1e-9 && u >= -1e-9 && u <= 1 + 1e-9) best = Math.min(best, t);
+  }
+  return Number.isFinite(best) ? best : null;
+}
+
+/** Distance along a 2-D ray to the exit edge of an axis-aligned rectangle. */
+function rayRectDistance(
+  originE: number,
+  originN: number,
+  dirE: number,
+  dirN: number,
+  extent: { minE: number; maxE: number; minN: number; maxN: number },
+): number | null {
+  let tMin = 0;
+  let tMax = Number.POSITIVE_INFINITY;
+  const clip = (origin: number, dir: number, min: number, max: number): boolean => {
+    if (Math.abs(dir) < 1e-12) return origin >= min && origin <= max;
+    const t1 = (min - origin) / dir;
+    const t2 = (max - origin) / dir;
+    tMin = Math.max(tMin, Math.min(t1, t2));
+    tMax = Math.min(tMax, Math.max(t1, t2));
+    return tMax >= tMin;
+  };
+  if (!clip(originE, dirE, extent.minE, extent.maxE)) return null;
+  if (!clip(originN, dirN, extent.minN, extent.maxN)) return null;
+  return Number.isFinite(tMax) && tMax > 0 ? tMax : null;
+}
+
+export interface RawReplayApronGeometry {
+  positions: number[];
+  indices: number[];
+  colors: number[];
+  uvs: number[];
+  /** Closed loop (last point repeats the first) tracing the surveyed area. */
+  outline: Vector3[];
+  segmentCount: number;
+  ringCount: number;
+}
+
+/**
+ * Builds the ground apron that carries the basemap beyond the surveyed shots.
+ * The inner ring sits on the surveyed hull (sampled from the TIN when present)
+ * and successive rings blend radially to the mean shot elevation, so the map
+ * never ends at a hard mesh edge. The outer ring lands on the basemap extent.
+ */
+export function buildRawReplayApronGeometry(opts: {
+  footprint: ReadonlyArray<SurveyPointEN>;
+  extent: { minE: number; maxE: number; minN: number; maxN: number };
+  mapping: WorldMapping3D;
+  sampleElevation?: (easting: number, northing: number) => number | null;
+  flatElevation: number;
+  ringCount?: number;
+  segmentCount?: number;
+  outlineLift?: number;
+}): RawReplayApronGeometry | null {
+  const { footprint, extent, mapping, sampleElevation, ringCount: ringOption, segmentCount: segmentOption } = opts;
+  const hull = convexHull(footprint.map(point => ({ easting: point.easting, northing: point.northing })));
+  if (hull.length < 3) return null;
+
+  const widthE = Math.max(1e-6, extent.maxE - extent.minE);
+  const heightN = Math.max(1e-6, extent.maxN - extent.minN);
+  const ringCount = Math.max(3, Math.round(ringOption ?? 12));
+  const segmentCount = clamp(
+    Math.round(segmentOption ?? Math.max(96, Math.min(180, hull.length * 2))),
+    12,
+    240,
+  );
+
+  const originE = hull.reduce((sum, point) => sum + point.easting, 0) / hull.length;
+  const originN = hull.reduce((sum, point) => sum + point.northing, 0) / hull.length;
+  const corners: Array<[number, number]> = [
+    [extent.minE, extent.minN],
+    [extent.maxE, extent.minN],
+    [extent.maxE, extent.maxN],
+    [extent.minE, extent.maxN],
+  ];
+
+  // Uniform radial directions plus the four extent corners so the outer ring
+  // covers the full rectangle instead of clipping its corners.
+  const angles: number[] = [];
+  for (let i = 0; i < segmentCount; i++) {
+    angles.push(-Math.PI + (i / segmentCount) * Math.PI * 2);
+  }
+  for (const [easting, northing] of corners) {
+    angles.push(Math.atan2(northing - originN, easting - originE));
+  }
+  angles.sort((a, b) => a - b);
+  const directions: number[] = [];
+  for (const angle of angles) {
+    const previous = directions[directions.length - 1];
+    if (previous !== undefined && Math.abs(angle - previous) < 1e-6) continue;
+    directions.push(angle);
+  }
+  if (
+    directions.length > 2
+    && Math.abs(directions[0] + Math.PI * 2 - directions[directions.length - 1]) < 1e-6
+  ) {
+    directions.pop();
+  }
+  if (directions.length < 3) return null;
+
+  const innerE: number[] = [];
+  const innerN: number[] = [];
+  const innerZ: number[] = [];
+  const edgeE: number[] = [];
+  const edgeN: number[] = [];
+  const outerE: number[] = [];
+  const outerN: number[] = [];
+  const flatElevation = Number.isFinite(opts.flatElevation) ? opts.flatElevation : mapping.originZ;
+
+  for (const angle of directions) {
+    const dirE = Math.cos(angle);
+    const dirN = Math.sin(angle);
+    const hullDistance = rayPolygonDistance(originE, originN, dirE, dirN, hull);
+    const extentDistance = rayRectDistance(originE, originN, dirE, dirN, extent);
+    if (hullDistance == null || extentDistance == null || extentDistance <= hullDistance) return null;
+    // Sample just inside the hull: a boundary shot can sit exactly on a TIN
+    // triangle edge (or on a trimmed hull), where a strict point-in-triangle
+    // test returns null and would leave a flat lip against the terrain.
+    const innerDistance = hullDistance * 0.996;
+    const e = originE + dirE * innerDistance;
+    const n = originN + dirN * innerDistance;
+    const sampled = sampleElevation?.(e, n);
+    innerE.push(e);
+    innerN.push(n);
+    innerZ.push(sampled != null && Number.isFinite(sampled) ? sampled : flatElevation);
+    // The dashed outline stays on the true surveyed edge so it encloses every shot.
+    edgeE.push(originE + dirE * hullDistance);
+    edgeN.push(originN + dirN * hullDistance);
+    outerE.push(originE + dirE * extentDistance);
+    outerN.push(originN + dirN * extentDistance);
+  }
+
+  const segments = directions.length;
+  const positions: number[] = [];
+  const colors: number[] = [];
+  const uvs: number[] = [];
+  const indices: number[] = [];
+  const relief = Math.max(0, mapping.relief);
+
+  for (let ring = 0; ring < ringCount; ring++) {
+    const t = ring / (ringCount - 1);
+    // Reach the flat mean elevation before the outer edge, then stay flat.
+    const blendT = Math.min(1, t / 0.78);
+    const blend = blendT * blendT * (3 - 2 * blendT);
+    for (let segment = 0; segment < segments; segment++) {
+      const easting = innerE[segment] + (outerE[segment] - innerE[segment]) * t;
+      const northing = innerN[segment] + (outerN[segment] - innerN[segment]) * t;
+      const elevation = innerZ[segment] + (flatElevation - innerZ[segment]) * blend;
+      const position = mapping.toWorld(easting, northing, elevation);
+      positions.push(position.x, position.y, position.z);
+      uvs.push((easting - extent.minE) / widthE, (northing - extent.minN) / heightN);
+      const color = elevationToHypsometricColor(
+        relief > 0 ? clamp((elevation - mapping.minZ) / relief, 0, 1) : 0.5,
+      );
+      colors.push(color.r, color.g, color.b, 1);
+    }
+  }
+
+  for (let ring = 0; ring < ringCount - 1; ring++) {
+    for (let segment = 0; segment < segments; segment++) {
+      const next = (segment + 1) % segments;
+      const innerIndex = ring * segments + segment;
+      const innerNext = ring * segments + next;
+      const outerIndex = (ring + 1) * segments + segment;
+      const outerNext = (ring + 1) * segments + next;
+      indices.push(innerIndex, innerNext, outerIndex);
+      indices.push(innerNext, outerNext, outerIndex);
+    }
+  }
+
+  const lift = Math.max(0.12, opts.outlineLift ?? mapping.span * 0.0015);
+  const outline: Vector3[] = [];
+  for (let segment = 0; segment < segments; segment++) {
+    outline.push(
+      mapping.toWorld(edgeE[segment], edgeN[segment], innerZ[segment]).add(new Vector3(0, lift, 0)),
+    );
+  }
+  if (outline.length > 0) outline.push(outline[0].clone());
+
+  return { positions, indices, colors, uvs, outline, segmentCount: segments, ringCount };
+}
+
+type ProjectedCorner = [number, number];
+type CanvasPoint = { x: number; y: number };
+
+/**
+ * Maps an axis-aligned raster extent out of its source CRS into the project
+ * CRS. A Web-Mercator extent is not axis-aligned in State Plane; the returned
+ * four corners preserve that rotation. Drawing only the min/max envelope
+ * produced the shifted road and tile seams in the 3D basemap.
+ */
+export const projectBasemapImageQuad = (
+  projectCrs: string,
+  sourceCrs: string,
+  extent: [number, number, number, number],
+): ProjectedCorner[] | null => {
+  const [minX, minY, maxX, maxY] = extent;
+  const corners = [
+    proj4(sourceCrs, projectCrs, [minX, maxY]),
+    proj4(sourceCrs, projectCrs, [maxX, maxY]),
+    proj4(sourceCrs, projectCrs, [maxX, minY]),
+    proj4(sourceCrs, projectCrs, [minX, minY]),
+  ].map(point => [Number(point[0]), Number(point[1])] as ProjectedCorner);
+  if (!corners.every(([x, y]) => Number.isFinite(x) && Number.isFinite(y))) return null;
+  return corners;
+};
+
+/** Draws an image into the affine quad formed by its top-left, top-right and bottom-left corners. */
+const drawProjectedImage = (
+  ctx: CanvasRenderingContext2D,
+  image: HTMLImageElement,
+  quad: CanvasPoint[],
+): boolean => {
+  const [tl, tr, , bl] = quad;
+  const width = image.naturalWidth || image.width;
+  const height = image.naturalHeight || image.height;
+  if (!width || !height) return false;
+  ctx.save();
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.translate(tl.x, tl.y);
+  ctx.transform(
+    (tr.x - tl.x) / width,
+    (tr.y - tl.y) / width,
+    (bl.x - tl.x) / height,
+    (bl.y - tl.y) / height,
+    0,
+    0,
+  );
+  ctx.drawImage(image, 0, 0, width, height);
+  ctx.restore();
+  return true;
+};
+
 /**
  * Fetches georeferenced map tiles (NAIP / Satellite / Hybrid / Roadmap / Terrain)
  * and raster underlays into a single composite canvas covering the 3D scene bounds.
  * This canvas can be applied both to the 3D ground plane and draped directly onto
  * 3D TIN terrain meshes via UV coordinates.
  */
+export interface BasemapTileProgress {
+  completed: number;
+  total: number;
+  label: string;
+}
+
+const tileIntersectsBounds = (
+  bbox: [number, number, number, number],
+  bounds: [number, number, number, number],
+): boolean => bbox[2] >= bounds[0] && bbox[0] <= bounds[2] && bbox[3] >= bounds[1] && bbox[1] <= bounds[3];
+
+/** Fetch tiles over the surveyed footprint first, then work outward. */
+const orderTilesForSurvey = <T extends { bbox: [number, number, number, number] }>(
+  tiles: T[],
+  priorityBounds: [number, number, number, number] | null | undefined,
+): T[] => {
+  if (!priorityBounds) return tiles;
+  const centerE = (priorityBounds[0] + priorityBounds[2]) / 2;
+  const centerN = (priorityBounds[1] + priorityBounds[3]) / 2;
+  const distanceToCenter = (tile: T) => {
+    const x = (tile.bbox[0] + tile.bbox[2]) / 2 - centerE;
+    const y = (tile.bbox[1] + tile.bbox[3]) / 2 - centerN;
+    return x * x + y * y;
+  };
+  return [...tiles].sort((a, b) => {
+    const priority = Number(tileIntersectsBounds(b.bbox, priorityBounds))
+      - Number(tileIntersectsBounds(a.bbox, priorityBounds));
+    return priority || distanceToCenter(a) - distanceToCenter(b);
+  });
+};
+
 export async function loadBasemapCompositeCanvas(opts: {
   mapping: WorldMapping3D;
   mapType: Basemap3DType;
   settings?: Settings;
   rasterUnderlays?: RasterUnderlay[];
+  /** Survey footprint; tiles touching it download first. */
+  priorityBounds?: [number, number, number, number] | null;
   isCancelled: () => boolean;
+  onProgress?: (progress: BasemapTileProgress) => void;
 }): Promise<BasemapCompositeResult | null> {
-  const { mapping, mapType, settings, rasterUnderlays = [], isCancelled } = opts;
+  const { mapping, mapType, settings, rasterUnderlays = [], priorityBounds, isCancelled, onProgress } = opts;
   // The CAD grid extends 1.6x the survey span from its centre, so the imagery
   // needs at least half the span plus 1.1x to reach past the grid edge.
   // The TIN drape consumes this exact extent for its UVs; using a different
@@ -599,48 +1269,134 @@ export async function loadBasemapCompositeCanvas(opts: {
   const epsg = settings?.projection?.epsg;
 
   if (epsg) {
-    const projectCrs = `EPSG:${epsg}`;
+    const projectCrs = projectionProj4Key(epsg);
+    // Private SPCS83 ids are not EPSG codes. Send the authoritative code when
+    // one exists; otherwise request Web Mercator and reproject the extent back
+    // into the project CRS.
+    const naipEpsg = authoritativeEpsgForProjection(epsg);
+    const naipCrs = naipEpsg != null ? `EPSG:${naipEpsg}` : 'EPSG:3857';
+    const drawProjectedExtent = (
+      image: HTMLImageElement,
+      sourceCrs: string,
+      extent: [number, number, number, number],
+    ): boolean => {
+      const projected = projectBasemapImageQuad(projectCrs, sourceCrs, extent);
+      if (!projected) return false;
+      return drawProjectedImage(ctx, image, projected.map(([e, n]) => worldToCanvas(e, n)));
+    };
     try {
-      if (mapType === 'naip') {
-        const tiles = planMapTiles([minE, minN, maxE, maxN], 1600, { tilePx: 1024, maxTiles: 9 });
+      const isPublicProjected3D =
+        mapType === 'naip' ||
+        mapType === 'pasda' ||
+        mapType === 'state-imagery' ||
+        mapType === 'usgs-topo' ||
+        mapType === 'usgs-3dep-hillshade';
+      if (isPublicProjected3D) {
+        const pasdaSource = settings?.googleMaps?.pasdaSource;
+        const stateImagerySourceId = settings?.googleMaps?.stateImagerySourceId;
+        const label3d =
+          mapType === 'pasda'
+            ? 'PASDA'
+            : mapType === 'usgs-topo'
+              ? 'USGS Topo'
+              : mapType === 'usgs-3dep-hillshade'
+                ? '3DEP Hillshade'
+                : mapType === 'state-imagery'
+                  ? 'State GIS'
+                  : 'USGS NAIP';
+        // The extent reaches well past the shots so the terrain apron has map
+        // to carry. Request the surveyed tiles first so the site fills in before
+        // the surrounding context.
+        const tiles = orderTilesForSurvey(
+          planMapTiles([minE, minN, maxE, maxN], 1600, { tilePx: 1024, maxTiles: 12 }),
+          priorityBounds,
+        );
+        const priorityTiles = priorityBounds
+          ? tiles.filter(tile => tileIntersectsBounds(tile.bbox, priorityBounds)).length
+          : tiles.length;
+        let settledTiles = 0;
+        onProgress?.({
+          completed: 0,
+          total: tiles.length,
+          label: priorityTiles > 0 && priorityTiles < tiles.length
+            ? `Downloading ${tiles.length} ${label3d} tiles · ${priorityTiles} in the surveyed area first`
+            : `Downloading ${tiles.length} ${label3d} tile${tiles.length === 1 ? '' : 's'}`,
+        });
         await mapWithConcurrency(tiles, 4, async tile => {
-          if (isCancelled()) return;
           try {
-            const [x0, y0, x1, y1] = tile.bbox;
-            const c = [
-              proj4(projectCrs, 'EPSG:3857', [x0, y0]) as [number, number],
-              proj4(projectCrs, 'EPSG:3857', [x1, y0]) as [number, number],
-              proj4(projectCrs, 'EPSG:3857', [x1, y1]) as [number, number],
-              proj4(projectCrs, 'EPSG:3857', [x0, y1]) as [number, number],
-            ];
-            if (c.some(([x, y]) => !Number.isFinite(x) || !Number.isFinite(y))) return;
-            const xs = c.map(p => p[0]);
-            const ys = c.map(p => p[1]);
-            const reqBbox: [number, number, number, number] = [
-              Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys),
-            ];
-            const centerWgs = proj4(projectCrs, 'EPSG:4326', [(x0 + x1) / 2, (y0 + y1) / 2]) as [number, number];
-            const res = await getStaticMap({
-              lat: centerWgs[1],
-              lng: centerWgs[0],
-              width: 1024,
-              height: 1024,
-              maptype: 'naip',
-              projectedBbox: reqBbox,
-              sr: 3857,
-            });
             if (isCancelled()) return;
-            const img = await decodeImageCached(res.dataUrl);
-            const [exMinX, exMinY, exMaxX, exMaxY] = res.extent ?? reqBbox;
-            const sw = proj4('EPSG:3857', projectCrs, [exMinX, exMinY]) as [number, number];
-            const ne = proj4('EPSG:3857', projectCrs, [exMaxX, exMaxY]) as [number, number];
-            const tl = worldToCanvas(sw[0], ne[1]);
-            const br = worldToCanvas(ne[0], sw[1]);
-            ctx.drawImage(img, tl.x, tl.y, br.x - tl.x, br.y - tl.y);
-            drawnCount += 1;
-            sourceLabel = 'USGS NAIP';
-          } catch {
-            // Individual tile failed; continue with remaining tiles
+            const [x0, y0, x1, y1] = tile.bbox;
+            const centerWgs = proj4(projectCrs, 'EPSG:4326', [(x0 + x1) / 2, (y0 + y1) / 2]) as [number, number];
+            try {
+              const res = await trackTileLoad(() => getStaticMap({
+                lat: centerWgs[1],
+                lng: centerWgs[0],
+                width: 1024,
+                height: 1024,
+                maptype: mapType,
+                pasdaSource,
+                stateImagerySourceId,
+                projectedBbox: [x0, y0, x1, y1],
+                sr: naipEpsg,
+              }));
+              if (isCancelled()) return;
+              const img = await decodeImageCached(res.dataUrl);
+              const extent = res.extent ?? ([x0, y0, x1, y1] as [number, number, number, number]);
+              if (drawProjectedExtent(img, naipCrs, extent)) {
+                drawnCount += 1;
+                sourceLabel = label3d;
+              }
+            } catch {
+              try {
+                const c = [
+                  proj4(projectCrs, 'EPSG:3857', [x0, y0]) as [number, number],
+                  proj4(projectCrs, 'EPSG:3857', [x1, y0]) as [number, number],
+                  proj4(projectCrs, 'EPSG:3857', [x1, y1]) as [number, number],
+                  proj4(projectCrs, 'EPSG:3857', [x0, y1]) as [number, number],
+                ];
+                if (c.some(([x, y]) => !Number.isFinite(x) || !Number.isFinite(y))) return;
+                const xs = c.map(p => p[0]);
+                const ys = c.map(p => p[1]);
+                const reqBbox: [number, number, number, number] = [
+                  Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys),
+                ];
+                const reqWidth = reqBbox[2] - reqBbox[0];
+                const reqHeight = reqBbox[3] - reqBbox[1];
+                const aspect = reqWidth / Math.max(1e-9, reqHeight);
+                const longSide = 1024;
+                const width = aspect >= 1 ? longSide : Math.max(1, Math.round(longSide * aspect));
+                const height = aspect >= 1 ? Math.max(1, Math.round(longSide / aspect)) : longSide;
+                const res = await trackTileLoad(() => getStaticMap({
+                  lat: centerWgs[1],
+                  lng: centerWgs[0],
+                  width,
+                  height,
+                  maptype: mapType,
+                  pasdaSource,
+                  stateImagerySourceId,
+                  projectedBbox: reqBbox,
+                  sr: 3857,
+                }));
+                if (isCancelled()) return;
+                const img = await decodeImageCached(res.dataUrl);
+                const extent = res.extent ?? reqBbox;
+                if (drawProjectedExtent(img, 'EPSG:3857', extent)) {
+                  drawnCount += 1;
+                  sourceLabel = label3d;
+                }
+              } catch {
+                // Individual tile failed; continue with remaining tiles
+              }
+            }
+          } finally {
+            settledTiles += 1;
+            if (!isCancelled()) {
+              onProgress?.({
+                completed: settledTiles,
+                total: tiles.length,
+                label: `Downloading ${label3d} imagery`,
+              });
+            }
           }
         });
       }
@@ -660,33 +1416,33 @@ export async function loadBasemapCompositeCanvas(opts: {
           ];
           const lat = (wgsBbox[1] + wgsBbox[3]) / 2;
           const lng = (wgsBbox[0] + wgsBbox[2]) / 2;
-          const zoom = zoomForBboxWgs84(wgsBbox);
+          const outPx = 1024;
+          const zoom = zoomForBboxWgs84(wgsBbox, outPx);
           const resolvedType: NonNullable<StaticMapRequest['maptype']> =
             mapType === 'naip' ? 'satellite' : mapType;
-          const res = await getStaticMap(
+          onProgress?.({ completed: 0, total: 1, label: `Downloading ${resolvedType} imagery` });
+          const res = await trackTileLoad(() => getStaticMap(
             {
               lat,
               lng,
               zoom,
-              width: 640,
-              height: 640,
+              width: outPx,
+              height: outPx,
               maptype: resolvedType,
             },
             {
               mapsKey: settings?.googleMaps?.apiKey || undefined,
               geminiKey: settings?.userApiKey || undefined,
             },
-          );
+          ));
           if (!isCancelled()) {
             const img = await decodeImageCached(res.dataUrl);
-            const imageWgs = bboxFromCenterZoom(lat, lng, zoom, 640, 640);
-            const sw = proj4('EPSG:4326', projectCrs, [imageWgs.west, imageWgs.south]) as [number, number];
-            const ne = proj4('EPSG:4326', projectCrs, [imageWgs.east, imageWgs.north]) as [number, number];
-            const tl = worldToCanvas(sw[0], ne[1]);
-            const br = worldToCanvas(ne[0], sw[1]);
-            ctx.drawImage(img, tl.x, tl.y, br.x - tl.x, br.y - tl.y);
-            drawnCount += 1;
-            sourceLabel = resolvedType.toUpperCase();
+            const imageWgs = bboxFromCenterZoom(lat, lng, zoom, outPx, outPx);
+            if (drawProjectedExtent(img, 'EPSG:4326', [imageWgs.west, imageWgs.south, imageWgs.east, imageWgs.north])) {
+              drawnCount += 1;
+              sourceLabel = resolvedType.toUpperCase();
+              onProgress?.({ completed: 1, total: 1, label: `${resolvedType} imagery ready` });
+            }
           }
         }
       }
@@ -749,6 +1505,7 @@ export interface ArticulatedTotalStationRig {
     targetWorldPos: Vector3 | null,
     hideInstrument?: boolean,
     projectUnitsPerMeter?: number,
+    groundElevationAt?: (localOffsetX: number, localOffsetZ: number) => number | null,
   ) => {
     opticalCenter: Vector3;
     forwardDir: Vector3;
@@ -760,8 +1517,9 @@ export interface ArticulatedTotalStationRig {
 /**
  * Builds a precision-proportioned Robotic Total Station (modelled after Leica TS16 /
  * Trimble S7) mounted on a heavy-duty 2-poles-per-leg survey tripod with quick-release
- * cam clamps and pointed hardened-steel feet. Everything is authored in metres so a
- * recorded HI places the trunnion optical centre at exact true elevation.
+ * cam clamps, pointed hardened-steel feet, and its ruggedized Pelican hard transit case
+ * resting nearby on the ground. Everything is authored in metres so a recorded HI places
+ * the trunnion optical centre at exact true elevation.
  */
 export function createTotalStationRig(scene: Scene, parent: TransformNode): ArticulatedTotalStationRig {
   const root = new TransformNode('rig-total-station-root', scene);
@@ -777,6 +1535,19 @@ export function createTotalStationRig(scene: Scene, parent: TransformNode): Arti
 
   // ── 1. Heavy-Duty Dual-Strut Survey Tripod (2 poles/leg, QR clamps, pointy spikes)
   const legsGroup = buildHeavyDutySurveyTripod(scene, root, 'ts', true);
+
+  // ── 1b. Ruggedized Pelican 1610-Class Total Station Hard Transit Case Nearby ──
+  const tsPelicanCase = buildRuggedPelicanCase(scene, root, 'ts', {
+    lengthM: 0.56,
+    widthM: 0.45,
+    heightM: 0.265,
+    shellColor: 'orange',
+  });
+  // Parked naturally just outside the tripod foot circle (footRadius = 0.68 m)
+  const tsCaseLocalX = 1.08;
+  const tsCaseLocalZ = -0.58;
+  tsPelicanCase.position.set(tsCaseLocalX, 0, tsCaseLocalZ);
+  tsPelicanCase.rotation.y = 0.48;
 
   // ── 2. Instrument Head (Tribrach + Motorized Alidade + Coaxial Telescope) ─────
   const headRoot = new TransformNode('ts-head-root', scene);
@@ -1351,6 +2122,7 @@ export function createTotalStationRig(scene: Scene, parent: TransformNode): Arti
       targetWorldPos,
       hideInstrument = false,
       projectUnitsPerMeter = 1,
+      groundElevationAt,
     ) => {
       const equipmentScale = Math.max(0.15, scaleMultiplier);
       const unitScale = Math.max(0.1, projectUnitsPerMeter);
@@ -1366,10 +2138,24 @@ export function createTotalStationRig(scene: Scene, parent: TransformNode): Arti
       legsGroup.scaling.set(headScale, legApex / TRIPOD_DESIGN_APEX_M, headScale);
       headRoot.position.y = legApex;
       headRoot.scaling.setAll(headScale);
+
+      const caseWorldOffsetX = tsCaseLocalX * headScale;
+      const caseWorldOffsetZ = tsCaseLocalZ * headScale;
+      const caseGroundWorldY = groundElevationAt?.(caseWorldOffsetX, caseWorldOffsetZ);
+      tsPelicanCase.position.set(
+        caseWorldOffsetX,
+        caseGroundWorldY != null && Number.isFinite(caseGroundWorldY)
+          ? caseGroundWorldY - setupPos.y
+          : 0,
+        caseWorldOffsetZ,
+      );
+      tsPelicanCase.scaling.setAll(headScale);
+
       // Follow-pole framing and the eyepiece both look past the station: hide
-      // its tripod and head, leaving the pole, prism, and collector in frame.
+      // its tripod, head, and ground case while through the telescope.
       legsGroup.setEnabled(!hideInstrument);
       headRoot.setEnabled(!hideInstrument);
+      tsPelicanCase.setEnabled(!hideInstrument);
 
       const opticalCenter = setupPos.add(new Vector3(0, effH, 0));
       let yawRad = alidade.rotation.y;
@@ -1397,13 +2183,11 @@ export function createTotalStationRig(scene: Scene, parent: TransformNode): Arti
 export interface ArticulatedPrismPoleRig {
   root: TransformNode;
   prismHead: TransformNode;
-  pulseRing: Mesh;
   updatePose: (
     shotPos: Vector3,
     rodHeight: number,
     scaleMultiplier: number,
     instrumentWorldPos: Vector3 | null,
-    pulsePhase: number,
     projectUnitsPerMeter?: number,
   ) => Vector3;
 }
@@ -1528,7 +2312,7 @@ export function createSurveyPoleRig(scene: Scene, parent: TransformNode): Articu
   // ── 3. Clamped Landscape Windows 11 Survey Tablet ("LandSurv.ai" Screen) ────
   const collectorGroup = new TransformNode('pole-collector-group', scene);
   collectorGroup.parent = root;
-  buildWindowsSurveyTabletRig(scene, collectorGroup, 'robotic', 'prism');
+  buildWindowsSurveyTabletRig(scene, collectorGroup, 'field', 'prism');
 
   // ── 4. Single-Sided Directional Nodal/Traverse Prism Head (at y = effRod) ───
   const prismHead = new TransformNode('pole-prism-head', scene);
@@ -1743,28 +2527,14 @@ export function createSurveyPoleRig(scene: Scene, parent: TransformNode): Articu
   topSightCone.material = kit.radomeMatteWhite;
   topSightCone.isPickable = false;
 
-  // Expanding shot lock pulse ring on the ground
-  const pulseRing = MeshBuilder.CreateTorus('prism-shot-pulse', {
-    diameter: 0.42,
-    thickness: 0.018,
-    tessellation: 36,
-  }, scene);
-  pulseRing.parent = root;
-  pulseRing.position.y = 0.015;
-  const pulseMat = makeGlowMaterial(scene, 'prism-pulse-mat', '#22d3ee', 0.88);
-  pulseRing.material = pulseMat;
-  pulseRing.isPickable = false;
-
   return {
     root,
     prismHead,
-    pulseRing,
     updatePose: (
       shotPos,
       rodHeight,
       scaleMultiplier,
       instrumentWorldPos,
-      pulsePhase,
       projectUnitsPerMeter = 1,
     ) => {
       const unitScale = Math.max(0.1, projectUnitsPerMeter);
@@ -1773,17 +2543,20 @@ export function createSurveyPoleRig(scene: Scene, parent: TransformNode): Articu
 
       root.position.copyFrom(shotPos);
 
-      // Keep pointed steel spike at true undistorted aspect ratio
+      // Keep pointed steel spike at true undistorted aspect ratio. The painted
+      // tube carries five equal red/white 1' divisions edge to edge, so the
+      // texture maps straight across the shaft (v = 0 at the tube bottom, v = 1
+      // at the 5 ft clamp). The hardened steel tip + shoe collar below the tube
+      // are additional length and never eat into the bottom band.
       const shoeHeight = 0.090 * equipScale;
       shoeGroup.scaling.setAll(equipScale);
 
-      // Full-diameter outer pole runs to the 5 ft clamp; the narrow inner pole
-      // slides out of it and carries the prism at the recorded rod height.
+      const fiveFeetWorld = 1.524 * equipScale;
       const topClearance = 0.105 * equipScale;
       const prismBase = effRod - topClearance;
       const minClamp = shoeHeight + 0.18 * equipScale;
       const maxClamp = Math.max(minClamp, prismBase - 0.16 * equipScale);
-      const clampHeight = clamp(1.524 * equipScale, minClamp, maxClamp);
+      const clampHeight = clamp(fiveFeetWorld, minClamp, maxClamp);
 
       const lowerSpan = Math.max(0.05 * equipScale, clampHeight - shoeHeight);
       shaftGroup.position.y = shoeHeight;
@@ -1817,13 +2590,6 @@ export function createSurveyPoleRig(scene: Scene, parent: TransformNode): Articu
         }
       }
 
-      const p = clamp(pulsePhase, 0, 1);
-      const ringScale = equipScale * (0.7 + p * 1.8);
-      pulseRing.scaling.set(ringScale, equipScale, ringScale);
-      if (pulseRing.material) {
-        pulseRing.material.alpha = (1 - p * 0.72) * 0.88;
-      }
-
       return prismWorldPos;
     },
   };
@@ -1832,13 +2598,19 @@ export function createSurveyPoleRig(scene: Scene, parent: TransformNode): Articu
 export interface ArticulatedGnssBaseRig {
   root: TransformNode;
   topPosition: Vector3;
-  updatePose: (position: Vector3, scaleMultiplier: number, projectUnitsPerMeter?: number) => Vector3;
+  updatePose: (
+    position: Vector3,
+    scaleMultiplier: number,
+    projectUnitsPerMeter?: number,
+    groundElevationAt?: (localOffsetX: number, localOffsetZ: number) => number | null,
+  ) => Vector3;
 }
 
 /**
  * Local GNSS RTK Base Station: heavy-duty 2-poles-per-leg quick-release survey tripod
  * with pointed steel feet, precision 3-jaw tribrach + carrier extension mast, modern
- * GNSS smart antenna, and external 35W finned UHF base radio transceiver + battery kit.
+ * GNSS smart antenna, external 35W finned UHF base radio transceiver + battery kit,
+ * and its ruggedized Pelican 1550-class hard transit case parked beside the setup.
  */
 export function createGnssBaseRig(scene: Scene, parent: TransformNode): ArticulatedGnssBaseRig {
   const root = new TransformNode('rig-gnss-base-root', scene);
@@ -1960,17 +2732,33 @@ export function createGnssBaseRig(scene: Scene, parent: TransformNode): Articula
   batteryCase.material = kit.matteGraphite;
   batteryCase.isPickable = false;
 
+  // 4. Ruggedized Pelican 1550-Class GNSS Kit Hard Transit Case Parked Nearby
+  const basePelicanCase = buildRuggedPelicanCase(scene, root, 'gnss-base', {
+    lengthM: 0.525,
+    widthM: 0.428,
+    heightM: 0.212,
+    shellColor: 'yellow',
+  });
+  const baseCaseLocalX = -1.04;
+  const baseCaseLocalZ = -0.54;
+  basePelicanCase.position.set(baseCaseLocalX, 0, baseCaseLocalZ);
+  basePelicanCase.rotation.y = -0.52;
+
   const topPosition = new Vector3(0, 0, 0);
   const totalLocalHeightM = TRIPOD_DESIGN_APEX_M + 0.295 + baseAntenna.totalHeightM;
 
   return {
     root,
     topPosition,
-    updatePose: (position, scaleMultiplier, projectUnitsPerMeter = 1) => {
+    updatePose: (position, scaleMultiplier, projectUnitsPerMeter = 1, groundElevationAt) => {
       const unitScale = Math.max(0.1, projectUnitsPerMeter);
       const rigScale = Math.max(0.2, scaleMultiplier) * unitScale;
       root.position.copyFrom(position);
       root.scaling.setAll(rigScale);
+      const caseGroundWorldY = groundElevationAt?.(baseCaseLocalX * rigScale, baseCaseLocalZ * rigScale);
+      basePelicanCase.position.y = caseGroundWorldY != null && Number.isFinite(caseGroundWorldY)
+        ? (caseGroundWorldY - position.y) / rigScale
+        : 0;
       topPosition.copyFrom(position.add(new Vector3(0, totalLocalHeightM * rigScale, 0)));
       return topPosition;
     },
@@ -1981,13 +2769,11 @@ export interface ArticulatedGnssRoverRig {
   root: TransformNode;
   antennaHead: TransformNode;
   statusRingMat: StandardMaterial;
-  pulseRing: Mesh;
   updatePose: (
     shotPos: Vector3,
     rodHeight: number,
     scaleMultiplier: number,
     quality: GnssQuality | undefined,
-    pulsePhase: number,
     projectUnitsPerMeter?: number,
   ) => Vector3;
 }
@@ -2004,81 +2790,89 @@ export function createGnssRoverRig(scene: Scene, parent: TransformNode): Articul
 
   const kit = getSurveyMaterialKit(scene);
 
-  // ── 1. Pointed Hardened-Steel Topo Spike (uniformly scaled) ──────────────────
+  // ── 1. Pointed Hardened-Steel Topo Spike + Wrench Flats (uniformly scaled) ──
   const shoeGroup = new TransformNode('gnss-shoe-group', scene);
   shoeGroup.parent = root;
 
   const tip = MeshBuilder.CreateCylinder('gnss-steel-tip', {
-    height: 0.076,
-    diameterTop: 0.028,
+    height: 0.072,
+    diameterTop: 0.026,
     diameterBottom: 0.002,
-    tessellation: 18,
+    tessellation: 28,
   }, scene);
   tip.parent = shoeGroup;
-  tip.position.y = 0.038;
+  tip.position.y = 0.036;
   tip.material = kit.hardenedSteel;
   tip.isPickable = false;
 
+  const tipHexNut = MeshBuilder.CreateCylinder('gnss-shoe-hex', {
+    height: 0.009,
+    diameter: 0.031,
+    tessellation: 6,
+  }, scene);
+  tipHexNut.parent = shoeGroup;
+  tipHexNut.position.y = 0.075;
+  tipHexNut.material = kit.hardenedSteel;
+  tipHexNut.isPickable = false;
+
   const tipCollar = MeshBuilder.CreateCylinder('gnss-shoe-collar', {
-    height: 0.018,
-    diameterTop: 0.033,
-    diameterBottom: 0.029,
-    tessellation: 20,
+    height: 0.015,
+    diameterTop: 0.035,
+    diameterBottom: 0.032,
+    tessellation: 28,
   }, scene);
   tipCollar.parent = shoeGroup;
-  tipCollar.position.y = 0.085;
+  tipCollar.position.y = 0.086;
   tipCollar.material = kit.machinedAluminum;
   tipCollar.isPickable = false;
 
   // ── 2. Two-Stage 3K Twill Woven Carbon-Fiber Rover Pole (NO bipods) ─────────
   // Modelled after Leica GLS30 / Trimble 2.0m Carbon-Fiber Snap-Lock GNSS Pole:
   // 34mm woven carbon outer lower tube + 28mm woven carbon inner upper tube with
-  // laser-etched graduation rings, knurled compression lock & brass snap-lock pin.
+  // ergonomic EVA foam grip sleeve, quick-cam compression lock & brass snap-pin.
   const shaftGroup = new TransformNode('gnss-shaft-group', scene);
   shaftGroup.parent = root;
 
   const lowerCarbonTube = MeshBuilder.CreateCylinder('gnss-carbon-rod', {
     height: 0.56,
     diameter: 0.034,
-    tessellation: 28,
+    tessellation: 36,
   }, scene);
   lowerCarbonTube.parent = shaftGroup;
   lowerCarbonTube.position.y = 0.28;
   lowerCarbonTube.material = kit.carbonFiberWeave;
   lowerCarbonTube.isPickable = false;
 
+  // Ergonomic ribbed TPU/EVA hand-grip wrap below the lock collar
+  const foamGrip = MeshBuilder.CreateCylinder('gnss-eva-hand-grip', {
+    height: 0.14,
+    diameter: 0.0375,
+    tessellation: 32,
+  }, scene);
+  foamGrip.parent = shaftGroup;
+  foamGrip.position.y = 0.45;
+  foamGrip.material = kit.rubberGrip;
+  foamGrip.isPickable = false;
+
   const upperCarbonTube = MeshBuilder.CreateCylinder('gnss-carbon-rod-upper', {
     height: 0.44,
     diameter: 0.028,
-    tessellation: 28,
+    tessellation: 36,
   }, scene);
   upperCarbonTube.parent = shaftGroup;
   upperCarbonTube.position.y = 0.78;
   upperCarbonTube.material = kit.carbonFiberWeave;
   upperCarbonTube.isPickable = false;
 
-  // Precision laser-etched stainless graduation rings on upper carbon section
-  for (const yFrac of [0.66, 0.78, 0.90]) {
-    const gradRing = MeshBuilder.CreateCylinder(`gnss-carbon-grad-ring-${yFrac}`, {
-      height: 0.0025,
-      diameter: 0.029,
-      tessellation: 24,
-    }, scene);
-    gradRing.parent = shaftGroup;
-    gradRing.position.y = yFrac;
-    gradRing.material = kit.machinedAluminum;
-    gradRing.isPickable = false;
-  }
-
-  // Anodized twist-lock collar + spring-loaded brass 2.00m snap-pin + bullseye level
+  // Anodized twist-lock + quick-cam lever + brass 2.00m snap-pin + bullseye vial
   const gripGroup = new TransformNode('gnss-grip-collar-group', scene);
   gripGroup.parent = root;
 
   const lockCollar = MeshBuilder.CreateCylinder('gnss-pole-lock-collar', {
-    height: 0.056,
+    height: 0.058,
     diameterTop: 0.039,
-    diameterBottom: 0.043,
-    tessellation: 24,
+    diameterBottom: 0.044,
+    tessellation: 32,
   }, scene);
   lockCollar.parent = gripGroup;
   lockCollar.position.y = 0;
@@ -2087,80 +2881,120 @@ export function createGnssRoverRig(scene: Scene, parent: TransformNode): Articul
 
   const collarTrimRing = MeshBuilder.CreateCylinder('gnss-collar-trim-ring', {
     height: 0.005,
-    diameter: 0.0435,
-    tessellation: 24,
+    diameter: 0.0448,
+    tessellation: 32,
   }, scene);
   collarTrimRing.parent = gripGroup;
-  collarTrimRing.position.y = -0.026;
+  collarTrimRing.position.y = -0.0265;
   collarTrimRing.material = kit.machinedAluminum;
   collarTrimRing.isPickable = false;
+
+  const collarUpperRing = MeshBuilder.CreateCylinder('gnss-collar-upper-ring', {
+    height: 0.004,
+    diameter: 0.0398,
+    tessellation: 32,
+  }, scene);
+  collarUpperRing.parent = gripGroup;
+  collarUpperRing.position.y = 0.027;
+  collarUpperRing.material = kit.safetyYellowCoat;
+  collarUpperRing.isPickable = false;
+
+  // Anodized safety-orange eccentric cam-lock lever on the collar
+  const camLever = MeshBuilder.CreateBox('gnss-collar-cam-lever', {
+    width: 0.010,
+    height: 0.036,
+    depth: 0.018,
+  }, scene);
+  camLever.parent = gripGroup;
+  camLever.position.set(0.023, -0.004, 0.012);
+  camLever.rotation.z = -0.18;
+  camLever.material = kit.safetyOrangeCoat;
+  camLever.isPickable = false;
 
   // Signature spring-loaded brass 2.00m height detent snap-pin
   const brassSnapPin = MeshBuilder.CreateCylinder('gnss-brass-snap-pin', {
     height: 0.012,
-    diameter: 0.008,
-    tessellation: 14,
+    diameter: 0.0085,
+    tessellation: 18,
   }, scene);
   brassSnapPin.parent = gripGroup;
   brassSnapPin.rotation.z = Math.PI / 2;
-  brassSnapPin.position.set(0.020, 0.012, 0);
+  brassSnapPin.position.set(0.0205, 0.014, 0);
   brassSnapPin.material = kit.brassHardware;
   brassSnapPin.isPickable = false;
 
-  // Side bullseye level vial on carbon bracket
-  const vialMount = MeshBuilder.CreateBox('gnss-vial-mount', {
-    width: 0.036,
-    height: 0.012,
-    depth: 0.026,
+  // Precision 40' Circular Bullseye Level Vial in Machined Aluminum Cup + Centering Ring
+  const vialArm = MeshBuilder.CreateBox('gnss-vial-mount', {
+    width: 0.028,
+    height: 0.010,
+    depth: 0.022,
   }, scene);
-  vialMount.parent = gripGroup;
-  vialMount.position.set(-0.026, 0.044, -0.008);
-  vialMount.material = kit.castAnthracite;
-  vialMount.isPickable = false;
+  vialArm.parent = gripGroup;
+  vialArm.position.set(-0.022, 0.042, -0.008);
+  vialArm.material = kit.castAnthracite;
+  vialArm.isPickable = false;
+
+  const vialCup = MeshBuilder.CreateCylinder('gnss-vial-cup', {
+    height: 0.011,
+    diameter: 0.025,
+    tessellation: 24,
+  }, scene);
+  vialCup.parent = gripGroup;
+  vialCup.position.set(-0.034, 0.046, -0.008);
+  vialCup.material = kit.machinedAluminum;
+  vialCup.isPickable = false;
 
   const vialBubble = MeshBuilder.CreateCylinder('gnss-vial-bubble', {
-    height: 0.008,
+    height: 0.004,
     diameter: 0.020,
-    tessellation: 16,
+    tessellation: 24,
   }, scene);
   vialBubble.parent = gripGroup;
   vialBubble.position.set(-0.034, 0.052, -0.008);
   vialBubble.material = kit.spiritBubbleVial;
   vialBubble.isPickable = false;
 
+  const vialReticleRing = MeshBuilder.CreateTorus('gnss-vial-reticle', {
+    diameter: 0.008,
+    thickness: 0.001,
+    tessellation: 20,
+  }, scene);
+  vialReticleRing.parent = gripGroup;
+  vialReticleRing.position.set(-0.034, 0.0543, -0.008);
+  vialReticleRing.material = kit.matteGraphite;
+  vialReticleRing.isPickable = false;
+
   // ── 3. Clamped Landscape Windows 11 Survey Tablet ("LandSurv.ai" Screen) ────
   const collectorGroup = new TransformNode('gnss-collector-group', scene);
   collectorGroup.parent = root;
-  buildWindowsSurveyTabletRig(scene, collectorGroup, 'gnss', 'gnss');
+  buildWindowsSurveyTabletRig(scene, collectorGroup, 'field', 'gnss');
 
-  // ── 4. Modern Compact IMU GNSS Smart Antenna Head (at y = effRod) ────────────
+  // ── 4. Modern Compact IMU GNSS Smart Antenna Head + Top 5/8"-11 Pole Stud ────
   const antennaHead = new TransformNode('gnss-antenna-head', scene);
   antennaHead.parent = root;
+  const topPoleBoss = MeshBuilder.CreateCylinder('gnss-top-pole-boss', {
+    height: 0.012,
+    diameterTop: 0.036,
+    diameterBottom: 0.029,
+    tessellation: 28,
+  }, scene);
+  topPoleBoss.parent = antennaHead;
+  topPoleBoss.position.y = -0.028;
+  topPoleBoss.material = kit.machinedAluminum;
+  topPoleBoss.isPickable = false;
+
   const modernHead = buildModernGnssSmartAntenna(scene, antennaHead, 'gnss-rover');
   const statusRingMat = modernHead.statusRingMat;
-
-  // Ground epoch pulse ring
-  const pulseRing = MeshBuilder.CreateTorus('gnss-epoch-pulse', {
-    diameter: 0.44,
-    thickness: 0.018,
-    tessellation: 36,
-  }, scene);
-  pulseRing.parent = root;
-  pulseRing.position.y = 0.015;
-  pulseRing.material = statusRingMat;
-  pulseRing.isPickable = false;
 
   return {
     root,
     antennaHead,
     statusRingMat,
-    pulseRing,
     updatePose: (
       shotPos,
       rodHeight,
       scaleMultiplier,
       quality,
-      pulsePhase,
       projectUnitsPerMeter = 1,
     ) => {
       const unitScale = Math.max(0.1, projectUnitsPerMeter);
@@ -2181,10 +3015,11 @@ export function createGnssRoverRig(scene: Scene, parent: TransformNode): Articul
       gripGroup.position.y = shoeHeight + 0.56 * shaftSpan;
       gripGroup.scaling.setAll(equipScale);
 
+      // Same data collector and chest-height mount as the prism pole.
       collectorGroup.position.y = clamp(
-        1.02 * equipScale,
-        effRod * 0.38,
-        Math.max(effRod * 0.38, shoeHeight + 0.48 * shaftSpan),
+        1.16 * equipScale,
+        effRod * 0.42,
+        Math.max(effRod * 0.42, effRod - 0.30 * equipScale),
       );
       collectorGroup.scaling.setAll(equipScale);
 
@@ -2201,10 +3036,6 @@ export function createGnssRoverRig(scene: Scene, parent: TransformNode): Articul
               : Color3.FromHexString('#a3e635');
       statusRingMat.emissiveColor = ledColor;
       statusRingMat.diffuseColor = ledColor;
-
-      const p = clamp(pulsePhase, 0, 1);
-      const ringScale = equipScale * (0.7 + p * 1.85);
-      pulseRing.scaling.set(ringScale, equipScale, ringScale);
 
       return shotPos.add(new Vector3(0, effRod + modernHead.totalHeightM * equipScale, 0));
     },
@@ -2326,6 +3157,113 @@ export function createTextureFromCanvas(
   if (ctx) {
     ctx.drawImage(sourceCanvas, 0, 0);
   }
-  tex.update(false);
+  // Keep the default invertY. The composite canvas is drawn north-up, and
+  // the basemap quad and TIN drape UVs both put v=1 at north. Uploading with
+  // `update(false)` left the canvas top at v=0 and flipped the imagery about
+  // the extent's northing midpoint (upside-down labels, mirrored map).
+  tex.update();
   return tex;
+}
+
+const groundNoiseHash = (x: number, y: number, seed: number): number => {
+  let n = Math.imul(x, 374761393) + Math.imul(y, 668265263) + Math.imul(seed, 1442695041);
+  n = Math.imul(n ^ (n >>> 13), 1274126177);
+  return ((n ^ (n >>> 16)) >>> 0) / 4294967295;
+};
+
+const groundNoise = (x: number, y: number, period: number, seed: number): number => {
+  const xi = Math.floor(x);
+  const yi = Math.floor(y);
+  const xf = x - xi;
+  const yf = y - yi;
+  const u = xf * xf * (3 - 2 * xf);
+  const v = yf * yf * (3 - 2 * yf);
+  const x0 = ((xi % period) + period) % period;
+  const x1 = (x0 + 1) % period;
+  const y0 = ((yi % period) + period) % period;
+  const y1 = (y0 + 1) % period;
+  const n00 = groundNoiseHash(x0, y0, seed);
+  const n10 = groundNoiseHash(x1, y0, seed);
+  const n01 = groundNoiseHash(x0, y1, seed);
+  const n11 = groundNoiseHash(x1, y1, seed);
+  const nx0 = n00 + (n10 - n00) * u;
+  const nx1 = n01 + (n11 - n01) * u;
+  return nx0 + (nx1 - nx0) * v;
+};
+
+/**
+ * Builds a seamless tangent-space normal map for the flat ground disc. The
+ * low-frequency octaves read as soft soil undulation; the high-frequency
+ * octave adds a fine, non-repeating grain. Kept pure so it can be tested
+ * without a WebGL context.
+ */
+export function buildGroundBumpNormalMapData(size = 256, strength = 10): Uint8Array {
+  const heights = new Float32Array(size * size);
+  const heightAt = (x: number, y: number): number => {
+    const u = x / size;
+    const v = y / size;
+    let value = 0;
+    let amplitude = 0.5;
+    let frequency = 4;
+    for (let octave = 0; octave < 4; octave++) {
+      value += amplitude * groundNoise(u * frequency, v * frequency, frequency, 1201 + octave);
+      frequency *= 2;
+      amplitude *= 0.5;
+    }
+    const ridged = Math.abs(groundNoise(u * 32, v * 32, 32, 2207) * 2 - 1);
+    return value + ridged * 0.14;
+  };
+
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      heights[y * size + x] = heightAt(x, y);
+    }
+  }
+
+  const data = new Uint8Array(size * size * 4);
+  for (let y = 0; y < size; y++) {
+    const ym = (y - 1 + size) % size;
+    const yp = (y + 1) % size;
+    for (let x = 0; x < size; x++) {
+      const xm = (x - 1 + size) % size;
+      const xp = (x + 1) % size;
+      const dx = (heights[y * size + xp] - heights[y * size + xm]) * strength;
+      const dy = (heights[yp * size + x] - heights[ym * size + x]) * strength;
+      let nx = -dx;
+      let ny = -dy;
+      let nz = 1;
+      const invLen = 1 / Math.hypot(nx, ny, nz);
+      nx *= invLen;
+      ny *= invLen;
+      nz *= invLen;
+      const index = (y * size + x) * 4;
+      data[index] = Math.round((nx * 0.5 + 0.5) * 255);
+      data[index + 1] = Math.round((ny * 0.5 + 0.5) * 255);
+      data[index + 2] = Math.round((nz * 0.5 + 0.5) * 255);
+      data[index + 3] = 255;
+    }
+  }
+  return data;
+}
+
+/** Creates the tiling normal texture used by the Raw Replay ground disc. */
+export function createGroundBumpTexture(scene: Scene, repeat = 64): RawTexture {
+  const size = 256;
+  const texture = RawTexture.CreateRGBATexture(
+    buildGroundBumpNormalMapData(size),
+    size,
+    size,
+    scene,
+    true,
+    false,
+    Texture.TRILINEAR_SAMPLINGMODE,
+  );
+  texture.name = 'raw-replay-ground-bump';
+  texture.gammaSpace = false;
+  texture.wrapU = Texture.WRAP_ADDRESSMODE;
+  texture.wrapV = Texture.WRAP_ADDRESSMODE;
+  texture.uScale = repeat;
+  texture.vScale = repeat;
+  texture.anisotropicFilteringLevel = 8;
+  return texture;
 }

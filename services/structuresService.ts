@@ -1,4 +1,5 @@
 import { SurveyPoint } from '../types.ts';
+import { projectionProj4Key } from '../utils/projections.ts';
 
 /**
  * structuresService (v26.05.17) — FEMA National Structure Inventory (NSI) fetcher.
@@ -134,7 +135,7 @@ export async function fetchNsiStructures(
   if (targetEpsg && targetEpsg !== 4326 && features.length > 0) {
     try {
       const proj4mod = (await import('proj4')).default;
-      ptConvert = (lonLat) => proj4mod('EPSG:4326', `EPSG:${targetEpsg}`, lonLat) as [number, number];
+      ptConvert = (lonLat) => proj4mod('EPSG:4326', projectionProj4Key(targetEpsg), lonLat) as [number, number];
     } catch { /* keep geographic coords */ }
   }
 

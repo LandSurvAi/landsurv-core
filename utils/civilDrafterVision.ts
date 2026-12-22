@@ -1,7 +1,7 @@
 /**
  * civilDrafterVision.ts
  *
- * Civil Drafter Gimbal Vision System
+ * Civil Drafter Visual QA System
  * ───────────────────────────────────
  * Gives the Civil Drafter AI a multi-zoom "camera" that can look at the survey
  * scene — wide angle first, then progressive zoom into every region of
@@ -154,7 +154,7 @@ export interface VisionCaptureOptions {
   /** Defect pins rendered at the failed station with a short label. */
   defectMarkers?: VisionDefectMarker[];
   /** Active area of interest in project coordinates. When present, it replaces
-   *  the computed survey extent so Surveyors Eye only frames the held AOI. */
+   *  the computed survey extent so Visual QA only frames the held AOI. */
   aoiBounds?: { minE: number; maxE: number; minN: number; maxN: number };
 }
 
@@ -368,7 +368,7 @@ export function extractBoundaryGeometry(
   return { vertices, segments };
 }
 
-function computeExtent(
+export function computeExtent(
   pts: SurveyPoint[],
   lines: SurveyLine[] = [],
   boundaryVertices: BoundaryVertex[] = [],
@@ -2130,7 +2130,7 @@ export function buildVisionParts(
   parts.push({
     text:
       `${textContext}\n\n` +
-      `CIVIL DRAFTER — SURVEYORS EYE · TWO SEPARATE PASSES\n` +
+      `CIVIL DRAFTER — VISUAL QA · TWO SEPARATE PASSES\n` +
       `PASS A — POINT + PARCEL GEOMETRY (PRIMARY, ${vision.frames.length} frames)\n` +
       `This pass is rendered on a clean dark canvas. Background imagery is deliberately absent.\n` +
       (vision.parcelLinesRendered === false
@@ -2275,10 +2275,30 @@ export function buildVisionParts(
 // Draw-intent detection
 // ─────────────────────────────────────────────────────────────────────────────
 
+const DRAW_INTENT_QUESTION_PREFIX_RE =
+  /^\s*(?:what|which|where|who|when|why|how\s+many|how\s+much|how\s+far|is\s+there|are\s+there|do\s+we\s+have|list|count|describe|explain|summarize|tell\s+me)\b/i;
+
+const DRAW_INTENT_ACTION_RE =
+  /\b(?:draw|redraw|re-draw|draft|sketch|create|generate|make|produce|build|trace|connect|join|plot|render|synthesi[sz]e|auto[\s-]?draft|lay\s?out|outline|pave|widen|realign|hatch|continue\s+the\s+(?:road|line|linework|edge|corridor|breakline|alignment))\w*\b/i;
+
+const DRAW_INTENT_NON_GEOMETRY_RE =
+  /\b(?:report|summary|schedule|estimate|quantity|cost|analysis|table|csv|dxf\s+export|export|layer\s+called|new\s+layer|create\s+a\s+layer)\b/i;
+
 /**
  * Returns true when the user message contains a clear drafting / drawing intent
- * that would benefit from a visual survey before the model responds.
+ * that should trigger drafting preflight and (when enabled) a visual survey.
+ * Pure questions ("what is the survey datum?", "how many road shots?") return
+ * false so they stay snappy and never trigger vision captures or context resets.
  */
 export function isDrawIntent(query: string): boolean {
-  return /\b(draw|draft|create|generate|make|produce|build|trace|connect|plot|linework|polyline|road|edge|driveway|drive|street|pavement|building|corridor|boundary|topo|contour|all points|feature|map|surveyed|survey|everything)\b/i.test(query);
+  const text = (query ?? '').trim();
+  if (!text) return false;
+  if (DRAW_INTENT_QUESTION_PREFIX_RE.test(text) && !/\b(?:draw|draft|trace|connect|plot|sketch|redraw|re-draw|synthesi[sz]e)\b/i.test(text)) {
+    return false;
+  }
+  if (DRAW_INTENT_NON_GEOMETRY_RE.test(text)) return false;
+  if (/\b(?:draw|plot|sketch|draft|render)\s+(?:it|that|this|these|those|them)\b/i.test(text)) {
+    return true;
+  }
+  return DRAW_INTENT_ACTION_RE.test(text);
 }

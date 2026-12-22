@@ -133,6 +133,29 @@ export function buildSpreadsheetA2UIPayload(
   };
 }
 
+/**
+ * True when an agent-supplied sheet is actually the parcel record roster.
+ * Parcel data has its own A2UI dialog and is never rebuilt as a spreadsheet
+ * unless the user explicitly asked for a spreadsheet.
+ */
+export function isParcelRecordSpreadsheetSpec(
+  spec: A2UISpreadsheetSpec | null | undefined,
+): boolean {
+  if (!spec) return false;
+  const haystack = [
+    spec.title,
+    spec.description,
+    ...spec.columns.map(column => `${column.key} ${column.label}`),
+  ]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase();
+  const hasParcelId = /\b(?:parcel\s*(?:id|no|num|number)|parcelid|tax\s*pin|taxpin|pin|apn)\b/.test(haystack);
+  const matchedFields = ['parcel', 'owner', 'legal', 'acre', 'assessed', 'tax', 'sale', 'deed']
+    .filter(term => haystack.includes(term));
+  return hasParcelId && matchedFields.length >= 3;
+}
+
 function escapeCsvValue(value: A2UISpreadsheetValue | undefined): string {
   const text = value === null || value === undefined ? '' : String(value);
   return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;

@@ -4,6 +4,7 @@
 
 import proj4 from 'proj4';
 import type { SurveyPoint, SurveyLine } from '../types';
+import { projectionProj4Key } from '../utils/projections.ts';
 import { smoothSplinePoints, isPointRelevantForCorridor } from '../utils/civilDrafterVision';
 import { isPavementPixel } from '../utils/geoRasterSegmentation';
 import { ROAD_CENTERLINE_LINETYPE } from '../utils/roadStyles';
@@ -162,7 +163,7 @@ export function projectBboxToWgs84(
     return null;
   }
 
-  const projDef = `EPSG:${epsg}`;
+  const projDef = projectionProj4Key(epsg);
   try {
     const sw = proj4(projDef, 'EPSG:4326', [bounds.minE, bounds.minN]) as [number, number];
     const ne = proj4(projDef, 'EPSG:4326', [bounds.maxE, bounds.maxN]) as [number, number];
@@ -376,7 +377,7 @@ export async function extractAuthoritativeRoads(
     !/^(EP|CL|DW|road|poly|TRIM)-/i.test(p.pointNumber)
   );
 
-  const projDef = projectEpsg && projectEpsg !== 4326 ? `EPSG:${projectEpsg}` : null;
+  const projDef = projectEpsg && projectEpsg !== 4326 ? projectionProj4Key(projectEpsg) : null;
   const projectPoint = (lon: number, lat: number): { easting: number; northing: number } => {
     if (!projDef) return { easting: lon, northing: lat };
     try {

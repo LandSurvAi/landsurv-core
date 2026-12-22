@@ -69,6 +69,10 @@ export interface RawObservation {
   easting?: number;
   northing?: number;
   elevation?: number;
+  /** Original field elevation when the parser quarantined a zero/bozo height. */
+  rawElevation?: number;
+  /** Quarantined by elevation QA; excluded from the default review surface. */
+  surfaceOutlier?: boolean;
   description?: string;
   /** True when the instrument was firing reflectorless / direct-reflex. */
   reflectorless?: boolean;
@@ -180,6 +184,8 @@ export interface RawImportOptions {
   traverse: boolean;
   tin: boolean;
   attachRaw: boolean;
+  /** When false, flagged zero/bozo heights are omitted from the imported TIN. */
+  includeSurfaceOutliers?: boolean;
 }
 
 export const RAW_REPLAY_ACCEPT =

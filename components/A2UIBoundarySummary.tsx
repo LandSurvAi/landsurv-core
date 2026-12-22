@@ -2,12 +2,25 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { BoundaryFile, DeedSummary, DeedTractSummary } from '../types.ts';
 import { SectionChip } from './common/SectionChip.tsx';
 import { findBoundaryFileForTract } from '../utils/boundaryTractFiles.ts';
+import { readableTractDescription } from '../utils/boundaryDescriptions.ts';
+import {
+  DEED_PROCESSING_MODEL_OPTIONS,
+  DEED_THINKING_LEVEL_LABELS,
+  clampDeedThinkingLevel,
+  getDeedThinkingLevels,
+  type DeedProcessingModel,
+  type DeedProcessingTuning,
+  type DeedThinkingLevel,
+} from '../services/deedProcessingTuning.ts';
 
 export interface A2UIBoundarySummaryProps {
   summary: DeedSummary;
   files: BoundaryFile[];
   computingTractIds?: Set<string>;
   activeFileId?: string;
+  /** Deed parse speed (model + thinking level) shown right on the card. */
+  processingTuning?: DeedProcessingTuning;
+  onProcessingTuningChange?: (patch: Partial<DeedProcessingTuning>) => void;
   onProcessSelected: (tractIds: string[]) => void;
   /** Fallback when the light summary pass detected no separate descriptions. */
   onParseFullDeed?: () => void;
@@ -63,6 +76,8 @@ export const A2UIBoundarySummary: React.FC<A2UIBoundarySummaryProps> = ({
   files,
   computingTractIds,
   activeFileId,
+  processingTuning,
+  onProcessingTuningChange,
   onProcessSelected,
   onParseFullDeed,
   onOpenEditor,
@@ -116,6 +131,8 @@ export const A2UIBoundarySummary: React.FC<A2UIBoundarySummaryProps> = ({
       setSelected(new Set(pendingRows.map(row => row.tract.tractId)));
     }
   };
+
+  const deedThinkingLevels = getDeedThinkingLevels(processingTuning?.model ?? 'auto');
 
   const meta = [
     summary.grantor ? { label: 'Grantor', value: summary.grantor } : null,
@@ -175,6 +192,54 @@ export const A2UIBoundarySummary: React.FC<A2UIBoundarySummaryProps> = ({
               <span className="truncate font-semibold text-white/80">{entry.value}</span>
             </span>
           ))}
+        </div>
+      )}
+
+      {processingTuning && (
+        <div
+          data-testid="deed-processing-tuning"
+          className="mt-2 flex flex-wrap items-center gap-1.5 rounded-lg border border-white/[0.08] bg-white/[0.02] px-2 py-1.5 pl-1.5"
+        >
+          <span className="text-[9px] font-semibold uppercase tracking-[0.12em] text-white/40">
+            Processing
+          </span>
+          <select
+            aria-label="Deed processing model"
+            data-no-drag
+            value={processingTuning.model}
+            disabled={!onProcessingTuningChange}
+            onChange={event => {
+              const model = event.target.value as DeedProcessingModel;
+              const thinkingLevel = clampDeedThinkingLevel(model, processingTuning.thinkingLevel);
+              onProcessingTuningChange?.(
+                thinkingLevel === processingTuning.thinkingLevel
+                  ? { model }
+                  : { model, thinkingLevel },
+              );
+            }}
+            className="h-6 rounded border border-white/15 bg-[#0b1522] px-1.5 text-[10px] font-semibold text-white/85 outline-none transition-colors hover:border-cyan-400/40 focus:border-cyan-400/60 disabled:opacity-50"
+            title="Model used for the full deed parse"
+          >
+            {DEED_PROCESSING_MODEL_OPTIONS.map(option => (
+              <option key={option.value} value={option.value}>{option.label}</option>
+            ))}
+          </select>
+          <select
+            aria-label="Deed thinking level"
+            data-no-drag
+            value={clampDeedThinkingLevel(processingTuning.model, processingTuning.thinkingLevel)}
+            disabled={!onProcessingTuningChange}
+            onChange={event => onProcessingTuningChange?.({ thinkingLevel: event.target.value as DeedThinkingLevel })}
+            className="h-6 rounded border border-white/15 bg-[#0b1522] px-1.5 text-[10px] font-semibold text-white/85 outline-none transition-colors hover:border-cyan-400/40 focus:border-cyan-400/60 disabled:opacity-50"
+            title="Reasoning depth used for the full deed parse"
+          >
+            {deedThinkingLevels.map(level => (
+              <option key={level} value={level}>{DEED_THINKING_LEVEL_LABELS[level]}</option>
+            ))}
+          </select>
+          <span className="text-[8.5px] leading-tight text-white/35">
+            Applies to the next full parse · Low is the fastest accepted level
+          </span>
         </div>
       )}
 
@@ -269,20 +334,28 @@ export const A2UIBoundarySummary: React.FC<A2UIBoundarySummaryProps> = ({
                     )}
                   </div>
 
-                  {tract.snippet && (
-                    <button
-                      type="button"
-                      data-no-drag
-                      onClick={() => onOpenDescription?.(tract.tractId, tract.snippet)}
-                      disabled={!onOpenDescription}
-                      aria-label={onOpenDescription ? `Open ${tract.tractId} description in the Text Editor` : undefined}
-                      className={`mt-0.5 block max-w-full truncate text-left font-mono text-[9px] italic leading-relaxed text-white/40 transition-colors ${
-                        onOpenDescription ? 'hover:text-white/75' : 'cursor-default'
-                      }`}
-                      title={onOpenDescription ? 'Open this description in the text editor' : tract.snippet}
-                    >
-                      “{tract.snippet}”
-                    </button>
+                  {(tract.description || tract.snippet) && (
+                    <div className="mt-0.5 min-w-0">
+                      <p className="text-[10px] leading-snug text-white/75">{readableTractDescription(tract)}</p>
+                      <p className="mt-0.5 text-[8.5px] leading-snug text-amber-200/60">
+                        AI summary — may be inaccurate. Verify against the recorded deed.
+                      </p>
+                      {tract.snippet && (
+                        <button
+                          type="button"
+                          data-no-drag
+                          onClick={() => onOpenDescription?.(tract.tractId, tract.snippet)}
+                          disabled={!onOpenDescription}
+                          aria-label={onOpenDescription ? `Open ${tract.tractId} description in the Text Editor` : undefined}
+                          className={`mt-1 block max-w-full truncate text-left font-mono text-[9px] italic leading-relaxed text-white/40 transition-colors ${
+                            onOpenDescription ? 'hover:text-white/75' : 'cursor-default'
+                          }`}
+                          title={onOpenDescription ? 'Open this description in the text editor' : tract.snippet}
+                        >
+                          “{tract.snippet}”
+                        </button>
+                      )}
+                    </div>
                   )}
 
                   {tract.reason && (

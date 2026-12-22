@@ -1,7 +1,7 @@
 import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react';
 import { ContourIcon, ProfileIcon, DownloadIcon, SlopeIcon } from './icons.tsx';
 import { type ContourSettings, type ProfilePoint, type ProfileInfo, type EsriServiceInfo } from '../types.ts';
-import { ESRI_STATE_SERVICES } from '../utils/esriStateServices.ts';
+import { ESRI_STATE_SERVICES, getDemSourcesForState } from '../utils/esriStateServices.ts';
 import {
   USGS_NATIONAL_CONTOUR_SOURCES,
   nationalContourFetchOptions,
@@ -322,13 +322,12 @@ export const ContourPanel: React.FC<ContourPanelProps> = ({ settings, onSettings
             <option value="">— Choose a state —</option>
             {ESRI_STATE_SERVICES.map(s => (
               <option key={s.abbr} value={s.abbr}>
-                {s.abbr} — {s.state}{s.layers.length > 0 ? ' ✓' : ''}
+                {s.abbr} — {s.state}{s.portalShortName ? ` (${s.portalShortName})` : ''} ✓
               </option>
             ))}
           </select>
 
-          {/* State has live layers */}
-          {selectedStateEntry && selectedStateEntry.layers.length > 0 && (
+          {selectedStateEntry && (
             <div className="space-y-1.5">
               {selectedStateEntry.layers.map(layer => {
                 const alreadyPinned = (settings.esriServiceUrls ?? []).includes(layer.url);
@@ -365,31 +364,39 @@ export const ContourPanel: React.FC<ContourPanelProps> = ({ settings, onSettings
                   </div>
                 );
               })}
-            </div>
-          )}
 
-          {/* State selected but no layers yet */}
-          {selectedStateEntry && selectedStateEntry.layers.length === 0 && (
-            <div className="rounded border border-gray-600/50 bg-gray-800/50 px-2.5 py-2 space-y-1">
-              <div className="text-[10px] text-gray-400">
-                <span className="text-amber-400/80 font-medium">{selectedStateEntry.state}</span> — live service not yet configured.
-              </div>
-              {selectedStateEntry.portalUrl ? (
-                <div className="text-[10px] text-gray-500">
-                  Browse their GIS portal to find a contour MapServer URL, then paste it in the custom URL field below.
-                  {' '}
-                  <a
-                    href={selectedStateEntry.portalUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="text-amber-400/80 hover:text-amber-300 underline"
-                  >
-                    Open {selectedStateEntry.abbr} GIS Portal →
-                  </a>
-                </div>
-              ) : (
-                <div className="text-[10px] text-gray-500">Use the custom URL field below to add a service manually.</div>
-              )}
+              {getDemSourcesForState(selectedStateEntry.abbr).map(dem => {
+                const alreadyPinned = (settings.esriServiceUrls ?? []).includes(dem.url);
+                return (
+                  <div key={dem.url} className="rounded border border-cyan-700/40 bg-cyan-950/20 px-2.5 py-2">
+                    <div className="flex items-start gap-2">
+                      <div className="flex-1 min-w-0">
+                        <div className="text-xs font-medium text-cyan-200">{dem.name}</div>
+                        <div className="text-[10px] text-gray-400 mt-0.5">
+                          <span className="mr-2 text-cyan-300">{dem.resolutionLabel}</span>
+                          <span>{dem.attribution}</span>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (!alreadyPinned) {
+                            onSettingsChange({ ...settings, esriServiceUrls: [...(settings.esriServiceUrls ?? []), dem.url] });
+                          }
+                        }}
+                        disabled={alreadyPinned}
+                        className={`flex-shrink-0 text-[10px] px-2.5 py-1 rounded border transition-colors ${
+                          alreadyPinned
+                            ? 'bg-green-900/20 border-green-700/30 text-green-400 cursor-default'
+                            : 'bg-cyan-800/50 hover:bg-cyan-700/60 border-cyan-600/50 text-cyan-100'
+                        }`}
+                      >
+                        {alreadyPinned ? '✓ Pinned' : 'Pin DEM'}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           )}
         </div>

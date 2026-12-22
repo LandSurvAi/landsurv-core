@@ -28,5 +28,17 @@
     "allowImportingTsExtensions": true,
     "noEmit": true
   },
-  "include": ["**/*.ts", "**/*.tsx", "types/**/*.d.ts"]
+  "include": ["**/*.ts", "**/*.tsx", "types/**/*.d.ts"],
+  "exclude": [
+    "node_modules",
+    "dist",
+    "backend",
+    "backend-gnss",
+    "functions",
+    "civil3d-client/obj",
+    "civil3d-client/bin",
+    "intellicad-client/obj",
+    "intellicad-client/bin",
+    "WsTest"
+  ]
 }

@@ -36,6 +36,21 @@ export function esriSpatialReferenceWkid(sr: unknown): number | null {
   return null;
 }
 
+/**
+ * Native WKID for an ArcGIS layer/service metadata payload. Layer endpoints
+ * advertise their SR inside `extent`; service roots put it at the top level.
+ * Some layers (PASDA PAMAP North) return WKT only, so resolve that too —
+ * otherwise callers fall back to WGS84 and the geometry is silently shifted.
+ */
+export function esriServiceNativeWkid(info: unknown): number | null {
+  if (!info || typeof info !== 'object') return null;
+  const record = info as Record<string, unknown>;
+  const extent = record.extent && typeof record.extent === 'object'
+    ? record.extent as Record<string, unknown>
+    : null;
+  return esriSpatialReferenceWkid(record.spatialReference ?? extent?.spatialReference);
+}
+
 export function normalizeEsriWkid(wkid: number): number {
   switch (wkid) {
     case 102100:

@@ -76,6 +76,10 @@ interface UIState {
   setIsLegalPageVisible: (visible: boolean) => void;
   isDxfExportModalOpen: boolean;
   setIsDxfExportModalOpen: (open: boolean) => void;
+  /** Shared CAD / Open Standards export dialog request (format, source, preselection). */
+  exportDialogRequest: import('../types.ts').ExportDialogRequest | null;
+  openExportDialog: (request: import('../types.ts').ExportDialogRequest) => void;
+  closeExportDialog: () => void;
   
   // Mobile Menu
   isMobileMenuOpen: boolean;
@@ -137,6 +141,7 @@ interface UIState {
   navigationHistory: Array<{ agent: string; panel: VisualPanel }>;
   pushNavigation: (agent: string, panel: VisualPanel) => void;
   goBack: () => { agent: string; panel: VisualPanel } | null;
+  clearNavigationHistory: () => void;
   canGoBack: boolean;
 }
 
@@ -181,6 +186,15 @@ export function UIStateProvider({ children }: { children: ReactNode }) {
   const [isDisclaimerVisible, setIsDisclaimerVisible] = useState<boolean>(false);
   const [isLegalPageVisible, setIsLegalPageVisible] = useState<boolean>(false);
   const [isDxfExportModalOpen, setIsDxfExportModalOpen] = useState(false);
+  const [exportDialogRequest, setExportDialogRequest] = useState<import('../types.ts').ExportDialogRequest | null>(null);
+  const openExportDialog = useCallback((request: import('../types.ts').ExportDialogRequest) => {
+    setExportDialogRequest(request);
+    setIsDxfExportModalOpen(true);
+  }, []);
+  const closeExportDialog = useCallback(() => {
+    setExportDialogRequest(null);
+    setIsDxfExportModalOpen(false);
+  }, []);
 
   // Mobile Menu
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
@@ -235,6 +249,10 @@ export function UIStateProvider({ children }: { children: ReactNode }) {
     setNavigationHistory(history);
     return previous || null;
   }, [navigationHistory]);
+
+  const clearNavigationHistory = useCallback(() => {
+    setNavigationHistory([]);
+  }, []);
   
   const canGoBack = navigationHistory.length > 0;
 
@@ -284,6 +302,9 @@ export function UIStateProvider({ children }: { children: ReactNode }) {
     setIsLegalPageVisible,
     isDxfExportModalOpen,
     setIsDxfExportModalOpen,
+    exportDialogRequest,
+    openExportDialog,
+    closeExportDialog,
 
     // Mobile Menu
     isMobileMenuOpen,
@@ -344,6 +365,7 @@ export function UIStateProvider({ children }: { children: ReactNode }) {
     navigationHistory,
     pushNavigation,
     goBack,
+    clearNavigationHistory,
     canGoBack,
   };
 

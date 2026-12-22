@@ -15,8 +15,10 @@ export const TIMELINE_ICON_LABELS: Record<TimelineIcon, string> = {
   question: 'Question',
   shrinkwrap: 'Shrinkwrap',
   aoi: 'Area of interest',
-  surface: 'Surface',
+  surface: 'Surface created',
   contour: 'Contours',
+  calc: 'Calc take-off',
+  slope: 'Steep slope analysis',
   station: 'Stationing & centerline',
   export: 'Export',
   display: 'Display',
@@ -99,14 +101,27 @@ export const TimelineGlyph: React.FC<{
       )}
       {icon === 'surface' && (
         <>
-          <path d="M2 13 8 3l6 10H2Z" />
-          <path d="M5 8h6M8 3 7 13M8 3l3 10" />
+          <path d="M1.2 10.8 8 5.2l6.8 5.6-6.8 3.4-6.8-3.4Z" />
+          <path d="M8 5.2v9M1.2 10.8h13.6" />
+          <path d="M12.7 1v2.6M11.4 2.3h2.6" strokeWidth="1.25" />
         </>
       )}
       {icon === 'contour' && (
         <>
           <path d="M1.5 5.5c1.5-3 3.5 3 5 0s3.5 3 5 0 2 .8 3 .5" />
           <path d="M1.5 10.5c1.5-3 3.5 3 5 0s3.5 3 5 0 2 .8 3 .5" />
+        </>
+      )}
+      {icon === 'calc' && (
+        <>
+          <rect x="3" y="2" width="10" height="12" rx="1.5" />
+          <path d="M5.5 5h5M5.5 8h1.5M9 8h1.5M5.5 10.5h1.5M9 10.5h1.5" />
+        </>
+      )}
+      {icon === 'slope' && (
+        <>
+          <path d="M1.4 13.6 8.9 2.6l5.7 11H1.4Z" />
+          <path d="M5.9 7.4h4.2M3.6 10.4h9.2M2.3 12.4h11.4" strokeWidth="1.05" />
         </>
       )}
       {icon === 'station' && (

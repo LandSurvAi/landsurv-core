@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { type ContourSettings, type EsriServiceInfo } from '../types.ts';
-import { ESRI_STATE_SERVICES } from '../utils/esriStateServices.ts';
+import { ESRI_STATE_SERVICES, getDemSourcesForState } from '../utils/esriStateServices.ts';
 import {
   USGS_NATIONAL_CONTOUR_SOURCES,
   nationalContourFetchOptions,
@@ -106,58 +106,138 @@ export const ContourEsriPanel: React.FC<ContourEsriPanelProps> = ({
           <option value="">— Choose a state —</option>
           {ESRI_STATE_SERVICES.map(s => (
             <option key={s.abbr} value={s.abbr}>
-              {s.abbr} — {s.state}{s.layers.length > 0 ? ' ✓' : ''}
+              {s.abbr} — {s.state}{s.portalShortName ? ` (${s.portalShortName})` : ''} ✓
             </option>
           ))}
         </select>
 
-        {selectedStateEntry && selectedStateEntry.layers.length > 0 && (
+        {selectedStateEntry && (
           <div className="space-y-1.5">
             {selectedStateEntry.layers.map(layer => {
               const alreadyPinned = (settings.esriServiceUrls ?? []).includes(layer.url);
+              const key = `state-vec:${layer.url}`;
+              const isOpen = fetchOpenUrl === key;
               return (
-                <div key={layer.url} className="rounded border border-amber-700/40 bg-gray-700/40 px-2.5 py-2">
+                <div key={layer.url} className="rounded border border-amber-700/40 bg-gray-700/40 px-2.5 py-2 space-y-2">
                   <div className="flex items-start gap-2">
                     <div className="flex-1 min-w-0">
                       <div className="text-xs font-medium text-amber-200">{layer.name}</div>
                       <div className="text-[10px] text-gray-400 mt-0.5">
-                        {layer.intervalFt != null && <span className="mr-2">{layer.intervalFt}ft interval</span>}
+                        {layer.intervalFt != null && <span className="mr-2">{layer.intervalFt}ft vector</span>}
                         <span>{layer.attribution}</span>
                       </div>
                       {layer.notes && <div className="text-[10px] text-gray-500 mt-0.5 italic">{layer.notes}</div>}
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => { if (!alreadyPinned) onSettingsChange({ ...settings, esriServiceUrls: [...(settings.esriServiceUrls ?? []), layer.url] }); }}
-                      disabled={alreadyPinned}
-                      className={`flex-shrink-0 text-[10px] px-2.5 py-1 rounded border transition-colors ${
-                        alreadyPinned
-                          ? 'bg-green-900/20 border-green-700/30 text-green-400 cursor-default'
-                          : 'bg-amber-700/50 hover:bg-amber-600/60 border-amber-600/50 text-amber-200'
-                      }`}
-                    >
-                      {alreadyPinned ? '✓ Pinned' : 'Pin'}
-                    </button>
+                    <div className="flex items-center gap-1 flex-shrink-0">
+                      {onFetchEsriContours && (
+                        <button
+                          type="button"
+                          onClick={() => setFetchOpenUrl(isOpen ? null : key)}
+                          className="text-[10px] px-2 py-1 rounded border bg-teal-800/50 hover:bg-teal-700/60 border-teal-600/50 text-teal-200 transition-colors"
+                        >
+                          {isOpen ? 'Cancel' : '↓ Fetch'}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => { if (!alreadyPinned) onSettingsChange({ ...settings, esriServiceUrls: [...(settings.esriServiceUrls ?? []), layer.url] }); }}
+                        disabled={alreadyPinned}
+                        className={`text-[10px] px-2 py-1 rounded border transition-colors ${
+                          alreadyPinned
+                            ? 'bg-green-900/20 border-green-700/30 text-green-400 cursor-default'
+                            : 'bg-amber-700/50 hover:bg-amber-600/60 border-amber-600/50 text-amber-200'
+                        }`}
+                      >
+                        {alreadyPinned ? '✓ Pinned' : 'Pin'}
+                      </button>
+                    </div>
                   </div>
+                  {isOpen && onFetchEsriContours && (
+                    <ContourDownloadForm
+                      mode={fetchMode}
+                      onModeChange={setFetchMode}
+                      description={fetchDescription}
+                      onDescriptionChange={setFetchDescription}
+                      hasInclusionBoundary={hasInclusionBoundary}
+                      inclusionSegmentCount={inclusionSegmentCount}
+                      inclusionScope={fetchInclusionScope}
+                      onInclusionScopeChange={setFetchInclusionScope}
+                      hasProjectProjection={hasProjectProjection}
+                      hasProjectExtent={hasProjectExtent}
+                      isFetching={isFetchingEsri}
+                      onDownload={(mode, desc) =>
+                        onFetchEsriContours(layer.url, mode, desc, {
+                          ...(mode === 'inclusion' ? { inclusionScope: fetchInclusionScope } : {}),
+                        })
+                      }
+                    />
+                  )}
                 </div>
               );
             })}
-          </div>
-        )}
 
-        {selectedStateEntry && selectedStateEntry.layers.length === 0 && (
-          <div className="rounded border border-gray-600/50 bg-gray-800/50 px-2.5 py-2 space-y-1">
-            <div className="text-[10px] text-gray-400">
-              <span className="text-amber-400/80 font-medium">{selectedStateEntry.state}</span> — live service not yet configured.
-            </div>
-            {selectedStateEntry.portalUrl ? (
-              <div className="text-[10px] text-gray-500">
-                Browse their GIS portal then paste a MapServer URL in the custom URL field below.{' '}
-                <a href={selectedStateEntry.portalUrl} target="_blank" rel="noopener noreferrer"
-                  className="text-amber-400/80 hover:text-amber-300 underline">Open {selectedStateEntry.abbr} GIS Portal →</a>
+            {getDemSourcesForState(selectedStateEntry.abbr).map(dem => {
+              const key = `state-dem:${selectedStateEntry.abbr}:${dem.url}`;
+              const isOpen = fetchOpenUrl === key;
+              return (
+                <div key={dem.url} className="rounded border border-cyan-700/40 bg-cyan-950/20 px-2.5 py-2 space-y-2">
+                  <div className="flex items-start gap-2">
+                    <div className="flex-1 min-w-0">
+                      <div className="text-xs font-medium text-cyan-200">{dem.name}</div>
+                      <div className="text-[10px] text-gray-400 mt-0.5">
+                        <span className="mr-2 text-cyan-300">{dem.resolutionLabel}</span>
+                        <span>Generates {settings.contourInterval}ft contours + TIN · {dem.attribution}</span>
+                      </div>
+                      {dem.notes && <div className="text-[10px] text-gray-500 mt-0.5 italic">{dem.notes}</div>}
+                    </div>
+                    {onFetchEsriContours && (
+                      <button
+                        type="button"
+                        onClick={() => setFetchOpenUrl(isOpen ? null : key)}
+                        className="flex-shrink-0 text-[10px] px-2.5 py-1 rounded border bg-cyan-800/50 hover:bg-cyan-700/60 border-cyan-600/50 text-cyan-100 transition-colors"
+                      >
+                        {isOpen ? 'Cancel' : `↓ Extract ${settings.contourInterval}ft`}
+                      </button>
+                    )}
+                  </div>
+                  {isOpen && onFetchEsriContours && (
+                    <ContourDownloadForm
+                      mode={fetchMode}
+                      onModeChange={setFetchMode}
+                      description={fetchDescription}
+                      onDescriptionChange={setFetchDescription}
+                      hasInclusionBoundary={hasInclusionBoundary}
+                      inclusionSegmentCount={inclusionSegmentCount}
+                      inclusionScope={fetchInclusionScope}
+                      onInclusionScopeChange={setFetchInclusionScope}
+                      hasProjectProjection={hasProjectProjection}
+                      hasProjectExtent={hasProjectExtent}
+                      isFetching={isFetchingEsri}
+                      onDownload={(mode, desc) =>
+                        onFetchEsriContours(dem.url, mode, desc, {
+                          layerName: 'LIDAR-DEM-CONTOUR',
+                          clearPrefix: 'LIDAR-DEM-CONTOUR',
+                          ...(mode === 'inclusion' ? { inclusionScope: fetchInclusionScope } : {}),
+                        })
+                      }
+                    />
+                  )}
+                </div>
+              );
+            })}
+
+            {selectedStateEntry.portalUrl && (
+              <div className="text-[10px] text-gray-500 px-1">
+                Clearinghouse:{' '}
+                <a
+                  href={selectedStateEntry.portalUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-amber-400/80 hover:text-amber-300 underline"
+                >
+                  Open {selectedStateEntry.portalShortName ?? selectedStateEntry.abbr} GIS Portal →
+                </a>
               </div>
-            ) : (
-              <div className="text-[10px] text-gray-500">Use the custom URL field below to add a service manually.</div>
             )}
           </div>
         )}

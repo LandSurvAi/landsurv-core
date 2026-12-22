@@ -5,14 +5,18 @@ import { AgentType } from '../types';
  *
  * Roading can take road drawing away from Civil Drafter, and Stormwater is a
  * preliminary H&H tool that still needs jurisdiction review. Both are off until
- * the user explicitly enables them on this browser. Redline is experimental but
- * ships available so its homepage/sidebar entry opens the agent instead of
- * bouncing to Settings; it can be turned off in Settings. The flags are local:
- * one user opting in must not turn an agent on for everyone.
+ * the user explicitly enables them on this browser. RINEX, Drone, AR View, and
+ * Redline are experimental but ship available so their homepage/sidebar entries
+ * open the agent instead of bouncing to Settings; each can be turned off in
+ * Settings. The flags are local: one user opting in must not turn an agent on
+ * for everyone.
  */
 export const EXPERIMENTAL_ROADING_STORAGE_KEY = 'landsurv.experimental.roading.enabled';
 export const EXPERIMENTAL_STORMWATER_STORAGE_KEY = 'landsurv.experimental.stormwater.enabled';
 export const EXPERIMENTAL_REDLINE_STORAGE_KEY = 'landsurv.experimental.redline.enabled';
+export const EXPERIMENTAL_RINEX_STORAGE_KEY = 'landsurv.experimental.rinex.enabled';
+export const EXPERIMENTAL_DRONE_STORAGE_KEY = 'landsurv.experimental.drone.enabled';
+export const EXPERIMENTAL_AR_STORAGE_KEY = 'landsurv.experimental.ar-view.enabled';
 
 export const EXPERIMENTAL_ROADING_WARNING =
   'Roading Agent is experimental and disabled by default. When enabled it can take road drawing over from Civil Drafter and may produce inferior linework. Enable it only for evaluation.';
@@ -23,12 +27,24 @@ export const EXPERIMENTAL_STORMWATER_WARNING =
 export const EXPERIMENTAL_REDLINE_WARNING =
   'Redline Agent is experimental. It reads marked-up plan PDFs and can modify drawing text and linework. Markup interpretation and entity matching can be wrong; review every applied correction before issuing a drawing. It is available by default and can be turned off here.';
 
+export const EXPERIMENTAL_RINEX_WARNING =
+  'RINEX Agent is experimental. GNSS post-processing depends on observation quality, reference-station availability, and the processing service. Results are not a substitute for an independent network or OPUS check. It is available by default and can be turned off here.';
+
+export const EXPERIMENTAL_DRONE_WARNING =
+  'Drone Agent is experimental. Photogrammetry runs through NodeODM and staged imagery is stored transiently; outputs can contain geometric error. Verify control, scale, and deliverables before using them for boundary or design work. It is available by default and can be turned off here.';
+
+export const EXPERIMENTAL_AR_WARNING =
+  'AR View is experimental. Device tracking, alignment, and point registration can drift, and WebXR support varies by browser and headset. Use it for visualization only and verify stakeout values with the GPS Rover. It is available by default and can be turned off here.';
+
 const EXPERIMENTAL_AGENTS_CHANGED_EVENT = 'experimental-agents-changed';
 
 const STORAGE_KEY_BY_AGENT: Partial<Record<AgentType, string>> = {
   [AgentType.ROADING_AGENT]: EXPERIMENTAL_ROADING_STORAGE_KEY,
   [AgentType.STORMWATER_AGENT]: EXPERIMENTAL_STORMWATER_STORAGE_KEY,
   [AgentType.REDLINE_AGENT]: EXPERIMENTAL_REDLINE_STORAGE_KEY,
+  [AgentType.GNSS_AGENT]: EXPERIMENTAL_RINEX_STORAGE_KEY,
+  [AgentType.DRONE_AGENT]: EXPERIMENTAL_DRONE_STORAGE_KEY,
+  [AgentType.AR_AGENT]: EXPERIMENTAL_AR_STORAGE_KEY,
 };
 
 export interface ExperimentalAgentDetails {
@@ -73,6 +89,36 @@ export const EXPERIMENTAL_AGENT_DETAILS: Partial<Record<AgentType, ExperimentalA
       'Applies only approved corrections through the Civil Drafter, with per-item undo.',
     ],
   },
+  [AgentType.GNSS_AGENT]: {
+    label: 'RINEX Agent',
+    summary: 'Post-processes RINEX observations into high-precision GNSS positions.',
+    warning: EXPERIMENTAL_RINEX_WARNING,
+    capabilities: [
+      'Uploads observation and reference-station RINEX files for static or RTK processing.',
+      'Configures constellation, elevation mask, and processing mode before submitting.',
+      'Returns quality summaries and survey-ready GNSS coordinates.',
+    ],
+  },
+  [AgentType.DRONE_AGENT]: {
+    label: 'Drone Agent',
+    summary: 'Runs aerial photogrammetry through NodeODM and prepares orthomosaics, meshes, and vector layers.',
+    warning: EXPERIMENTAL_DRONE_WARNING,
+    capabilities: [
+      'Stages overlapping flight imagery in temporary processing storage.',
+      'Generates orthomosaics, point clouds, DSM surfaces, and textured meshes.',
+      'Prepares automated building, driveway, and road-centerline layers for review.',
+    ],
+  },
+  [AgentType.AR_AGENT]: {
+    label: 'AR View Agent',
+    summary: 'Places project points and linework in augmented reality for field visualization.',
+    warning: EXPERIMENTAL_AR_WARNING,
+    capabilities: [
+      'Renders project geometry in WebXR on compatible headsets and browsers.',
+      'Aligns survey coordinates with the device session for spatial review.',
+      'Prepares stakeout sets for field orientation without replacing GPS verification.',
+    ],
+  },
 };
 
 export function isExperimentalAgent(agent: AgentType): boolean {
@@ -84,11 +130,17 @@ export function getExperimentalAgentDetails(agent: AgentType): ExperimentalAgent
 }
 
 /**
- * Experimental agents that are available until the user opts out. Redline is
- * useful on first contact (its card should open the agent), so an absent flag
- * means enabled; Settings can still store an explicit `0` to turn it off.
+ * Experimental agents that are available until the user opts out. Redline,
+ * RINEX, Drone, and AR View are useful on first contact (their cards should
+ * open the agent), so an absent flag means enabled; Settings can still store an
+ * explicit `0` to turn one off.
  */
-const DEFAULT_ENABLED_AGENTS: ReadonlySet<AgentType> = new Set([AgentType.REDLINE_AGENT]);
+const DEFAULT_ENABLED_AGENTS: ReadonlySet<AgentType> = new Set([
+  AgentType.REDLINE_AGENT,
+  AgentType.GNSS_AGENT,
+  AgentType.DRONE_AGENT,
+  AgentType.AR_AGENT,
+]);
 
 const cachedEnabled = new Map<AgentType, boolean>();
 
@@ -138,7 +190,10 @@ export function subscribeExperimentalAgents(callback: () => void): () => void {
       event.key !== null &&
       event.key !== EXPERIMENTAL_ROADING_STORAGE_KEY &&
       event.key !== EXPERIMENTAL_STORMWATER_STORAGE_KEY &&
-      event.key !== EXPERIMENTAL_REDLINE_STORAGE_KEY
+      event.key !== EXPERIMENTAL_REDLINE_STORAGE_KEY &&
+      event.key !== EXPERIMENTAL_RINEX_STORAGE_KEY &&
+      event.key !== EXPERIMENTAL_DRONE_STORAGE_KEY &&
+      event.key !== EXPERIMENTAL_AR_STORAGE_KEY
     ) {
       return;
     }

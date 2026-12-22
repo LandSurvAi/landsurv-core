@@ -247,6 +247,24 @@ const FEATURE_ACCENTS: Record<TimelineIcon, FeatureAccent> = {
     title: 'text-cyan-100',
     ribbon: 'from-cyan-400 via-sky-300 to-blue-400',
   },
+  calc: {
+    chip: 'text-green-400',
+    pulse: '#4ade80',
+    group: 'border-green-500/40 bg-green-950/40',
+    card: 'border-green-400/40',
+    iconBox: 'border-green-400/40 bg-green-400/[0.13] text-green-200',
+    title: 'text-green-100',
+    ribbon: 'from-green-400 via-emerald-300 to-teal-400',
+  },
+  slope: {
+    chip: 'text-orange-400',
+    pulse: '#fb923c',
+    group: 'border-orange-500/40 bg-orange-950/40',
+    card: 'border-orange-400/40',
+    iconBox: 'border-orange-400/40 bg-orange-400/[0.13] text-orange-200',
+    title: 'text-orange-100',
+    ribbon: 'from-orange-400 via-amber-400 to-yellow-300',
+  },
   station: {
     chip: 'text-purple-300',
     pulse: '#d8b4fe',
@@ -675,11 +693,17 @@ export const TimelineDock: React.FC = () => {
         data-feature-id={feature.id}
         data-feature-icon={icon}
         aria-label={`${feature.label} — ${KIND_LABELS[feature.kind] ?? feature.kind}`}
+        aria-pressed={isCurrent}
+        onClick={() => {
+          if (busy) return;
+          closeHover();
+          timeline.moveCursor(feature.id);
+        }}
         onMouseEnter={event => openFeatureHover(feature, event.currentTarget)}
         onMouseLeave={scheduleHoverClose}
         onFocus={event => openFeatureHover(feature, event.currentTarget)}
         onBlur={scheduleHoverClose}
-        title={`${feature.label}${feature.detail ? ` — ${feature.detail}` : ''}${feature.error ? ` — ${feature.error.message}` : ''}${feature.stale ? ' — replayed against changed upstream geometry' : ''}`}
+        title={`${feature.label}${feature.detail ? ` — ${feature.detail}` : ''}${feature.error ? ` — ${feature.error.message}` : ''}${feature.stale ? ' — replayed against changed upstream geometry' : ''}${busy ? '' : ' — click to go to this step'}`}
         style={{ borderTopColor: 'currentColor' }}
         className={`group relative flex shrink-0 items-center justify-center rounded-md border border-transparent bg-transparent transition-colors duration-150 focus-visible:outline-none ${accent.chip} ${
           isChild ? 'h-7 w-7 border-t-2' : 'h-8 w-8 border-t-[3px]'

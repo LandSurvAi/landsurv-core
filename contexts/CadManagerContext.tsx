@@ -814,6 +814,8 @@ export const CadManagerProvider: React.FC<{ children: React.ReactNode }> = ({ ch
    */
   const reset = useCallback(() => {
     dispatch({ type: 'RESET' });
+    setCurrentProjectName(null);
+    setLastSavedTime(null);
   }, []);
 
   /**
@@ -849,9 +851,12 @@ export const CadManagerProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       setIsSaving(true);
       try {
         // Convert aliases object to array of CodeAlias
-        const confirmedAliases = Object.entries(state.aliases).map(([unknownCode, masterCode]) => ({
-          unknownCode,
-          masterCode,
+        const confirmedAliases = Object.entries(state.aliases).map(([raw, master]) => ({
+          raw,
+          master,
+          masterDescription: master,
+          confidence: 1,
+          learnedAt: new Date().toISOString(),
         }));
 
         await LsvzPersistence.saveProject(
@@ -893,7 +898,7 @@ export const CadManagerProvider: React.FC<{ children: React.ReactNode }> = ({ ch
       const aliasesObject = projectData.confirmedAliases.reduce(
         (acc, alias) => ({
           ...acc,
-          [alias.unknownCode]: alias.masterCode,
+          [alias.raw]: alias.master,
         }),
         {} as Record<string, string>
       );

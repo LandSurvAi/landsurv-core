@@ -1,5 +1,6 @@
 import proj4 from 'proj4';
 import { GLOBAL_CRS } from './crs/globalCatalog.ts';
+import { authoritativeSpcs83Zones } from './crs/spcs83Authoritative.ts';
 
 /** Real-world EPSG codes (wkid) that saved sessions and ArcGIS services
  *  actually carry, mapped to their state. The zone table below uses internal
@@ -12,6 +13,13 @@ export const projectionEpsgStates: Record<number, string> = {
     2260: 'NY', 2261: 'NY', 2262: 'NY', 2263: 'NY',
     2275: 'TX', 2276: 'TX', 2277: 'TX', 2278: 'TX', 2279: 'TX',
 };
+
+/** Authoritative NAD83 (SPCS83) EPSG codes for internal zone ids. Only zones
+ *  with an exact EPSG-published U.S. survey foot realization are listed; the
+ *  rest remain private SPCS83 ids and are never presented as EPSG codes. */
+export const authoritativeSpcs83Epsg: Record<number, number> = Object.fromEntries(
+    Object.entries(authoritativeSpcs83Zones).map(([id, zone]) => [Number(id), zone.epsg]),
+) as Record<number, number>;
 
 export const projectionStates = [
     { name: 'Alabama', code: 'AL' },
@@ -70,7 +78,8 @@ export const projectionStates = [
     { name: 'Puerto Rico & Virgin Islands', code: 'PRVI' },
 ];
 
-// All zones use NAD83 with US Survey Feet. EPSG codes and proj4 definitions from epsg.io
+// Stable internal SPCS83 zone keys — NOT EPSG codes. Definitions use NAD83 with
+// U.S. survey feet. Exact EPSG realizations live in crs/spcs83Authoritative.ts.
 export const projectionZones: { [key: string]: { name: string; epsg: number; proj4def: string }[] } = {
     AL: [
         { name: 'East', epsg: 26966, proj4def: '+proj=tmerc +lat_0=30.5 +lon_0=-85.83333333333333 +k=0.99996 +x_0=200000 +y_0=0 +datum=NAD83 +units=us-ft +no_defs' },
@@ -275,6 +284,100 @@ export const projectionZones: { [key: string]: { name: string; epsg: number; pro
     PRVI: [{ name: 'Single Zone', epsg: 27081, proj4def: '+proj=lcc +lat_1=18.03333333333333 +lat_2=18.43333333333333 +lat_0=17.83333333333333 +lon_0=-66.43333333333334 +x_0=200000 +y_0=0 +datum=NAD83 +units=us-ft +no_defs' }],
 };
 
+const internalSpcs83Ids = new Set<number>();
+Object.values(projectionZones).forEach(zoneList => {
+    zoneList.forEach(zone => internalSpcs83Ids.add(zone.epsg));
+});
+
+export function isInternalSpcs83Id(epsg: number | null | undefined): boolean {
+    return typeof epsg === 'number' && internalSpcs83Ids.has(epsg);
+}
+
+/** Real EPSG code for a stored projection, or null when it is a private zone. */
+export function authoritativeEpsgForProjection(epsg: number | null | undefined): number | null {
+    if (typeof epsg !== 'number') return null;
+    return authoritativeSpcs83Epsg[epsg] ?? (internalSpcs83Ids.has(epsg) ? null : epsg);
+}
+
+/** proj4 registry key for a stored project CRS. Private SPCS83 ids use a
+ *  namespaced key and are never registered as EPSG:27xxx. */
+export function projectionProj4Key(epsg: number | null | undefined): string {
+    if (typeof epsg !== 'number') return 'EPSG:4326';
+    const authoritative = authoritativeSpcs83Epsg[epsg];
+    if (authoritative) return `EPSG:${authoritative}`;
+    return internalSpcs83Ids.has(epsg) ? `SPCS83:${epsg}` : `EPSG:${epsg}`;
+}
+
+export function proj4DefinitionForProjection(
+    epsg: number | null | undefined,
+    fallback: string,
+): string {
+    if (typeof epsg === 'number') {
+        const authoritative = authoritativeSpcs83Zones[epsg];
+        if (authoritative) return authoritative.proj4;
+    }
+    return fallback;
+}
+
+/** Compact public label: real EPSG code when one exists, otherwise the private
+ *  registry id, explicitly prefixed so it is not mistaken for an EPSG code. */
+export function projectionDisplayCode(epsg: number | null | undefined): string {
+    if (typeof epsg !== 'number') return 'Not set';
+    const authoritative = authoritativeSpcs83Epsg[epsg];
+    if (authoritative) return `EPSG:${authoritative}`;
+    return internalSpcs83Ids.has(epsg) ? `SPCS83 ${epsg}` : `EPSG:${epsg}`;
+}
+
+/**
+ * Convert an axis-aligned bounding box in a project CRS to a WGS84
+ * [minLon, minLat, maxLon, maxLat] envelope. All four corners are projected so
+ * conic State Plane zones are covered correctly. Returns null when a
+ * coordinate is not finite, the projection has no definition, or the result is
+ * not a valid WGS84 extent — callers must not fall back to the raw projected
+ * numbers, which downstream GIS services would read as lon/lat.
+ *
+ * Internal SPCS83 ids (e.g. PA South 27049) resolve through
+ * projectionProj4Key, never through a raw EPSG:27xxx key.
+ */
+export function bboxToWgs84(
+    bbox: readonly [number, number, number, number],
+    epsg: number | null | undefined,
+): [number, number, number, number] | null {
+    const [xmin, ymin, xmax, ymax] = bbox;
+    if (![xmin, ymin, xmax, ymax].every(Number.isFinite)) return null;
+
+    let corners: [number, number][];
+    if (typeof epsg === 'number' && epsg !== 4326) {
+        initProjections();
+        try {
+            const key = projectionProj4Key(epsg);
+            corners = [
+                proj4(key, 'EPSG:4326', [xmin, ymin]) as [number, number],
+                proj4(key, 'EPSG:4326', [xmax, ymin]) as [number, number],
+                proj4(key, 'EPSG:4326', [xmax, ymax]) as [number, number],
+                proj4(key, 'EPSG:4326', [xmin, ymax]) as [number, number],
+            ];
+        } catch {
+            return null;
+        }
+    } else {
+        corners = [[xmin, ymin], [xmax, ymin], [xmax, ymax], [xmin, ymax]];
+    }
+
+    if (!corners.every(([lon, lat]) => Number.isFinite(lon) && Number.isFinite(lat))) return null;
+
+    const lons = corners.map(corner => corner[0]);
+    const lats = corners.map(corner => corner[1]);
+    const minLon = Math.min(...lons);
+    const minLat = Math.min(...lats);
+    const maxLon = Math.max(...lons);
+    const maxLat = Math.max(...lats);
+
+    if (minLon < -180 || maxLon > 180 || minLat < -90 || maxLat > 90) return null;
+    if (maxLon <= minLon || maxLat <= minLat) return null;
+    return [minLon, minLat, maxLon, maxLat];
+}
+
 let initialized = false;
 export const initProjections = () => {
     if (initialized) return;
@@ -293,60 +396,22 @@ export const initProjections = () => {
         if (!proj4.defs(key)) proj4.defs(key, def.proj4);
     });
 
-    // Define all State Plane zones
+    // Each zone is registered under a private SPCS83 key. The legacy 27xxx
+    // ids overlap real EPSG codes for other State Plane zones, so they must
+    // never be registered as EPSG:27xxx. Only exact EPSG-published ftUS
+    // realizations are also registered under their real EPSG code.
+    const authoritativeDefs = new Map<number, string>();
     Object.values(projectionZones).forEach(zoneList => {
         zoneList.forEach(zone => {
-            proj4.defs(`EPSG:${zone.epsg}`, zone.proj4def);
+            const authoritative = authoritativeSpcs83Zones[zone.epsg];
+            const def = authoritative?.proj4 ?? zone.proj4def;
+            proj4.defs(`SPCS83:${zone.epsg}`, def);
+            if (authoritative) authoritativeDefs.set(authoritative.epsg, authoritative.proj4);
         });
     });
-
-    // Real-world EPSG aliases — the zone table above uses internal ids, but
-    // public ArcGIS services report authoritative wkids (e.g. Chester County
-    // parcels are wkid 102729 / latestWkid 2272). Registering the real codes
-    // lets esriRestClient reproject service-native geometry into the project
-    // CRS instead of silently keeping native coordinates. Canonical defs from
-    // the EPSG registry (NAD83 State Plane, US survey feet).
-    const realEpsgDefs: Record<number, string> = {
-        // Pennsylvania North / South (ftUS)
-        2271: '+proj=lcc +lat_1=41.95 +lat_2=40.88333333333333 +lat_0=40.16666666666666 +lon_0=-77.75 +x_0=600000.0001016 +y_0=0 +ellps=GRS80 +towgs84=0,0,0,0,0,0,0 +units=us-ft +no_defs',
-        2272: '+proj=lcc +lat_1=40.96666666666667 +lat_2=39.93333333333333 +lat_0=39.33333333333334 +lon_0=-77.75 +x_0=600000.0001016001 +y_0=0 +ellps=GRS80 +towgs84=0,0,0,0,0,0,0 +units=us-ft +no_defs',
-        // New Jersey (ftUS)
-        3424: '+proj=tmerc +lat_0=38.83333333333334 +lon_0=-74.5 +k=0.9999 +x_0=150000.0000000001 +y_0=0 +ellps=GRS80 +towgs84=0,0,0,0,0,0,0 +units=us-ft +no_defs',
-        // Maryland (ftUS)
-        2248: '+proj=lcc +lat_1=39.45 +lat_2=38.3 +lat_0=37.66666666666666 +lon_0=-77 +x_0=399999.9998983998 +y_0=0 +ellps=GRS80 +towgs84=0,0,0,0,0,0,0 +units=us-ft +no_defs',
-        // Delaware (ftUS)
-        2235: '+proj=tmerc +lat_0=38 +lon_0=-75.41666666666667 +k=0.999995 +x_0=200000.0000101599 +y_0=0 +ellps=GRS80 +towgs84=0,0,0,0,0,0,0 +units=us-ft +no_defs',
-        // New York East / West / Central / Long Island (ftUS)
-        2260: '+proj=tmerc +lat_0=38.83333333333334 +lon_0=-74.5 +k=0.9999 +x_0=150000 +y_0=0 +ellps=GRS80 +towgs84=0,0,0,0,0,0,0 +units=us-ft +no_defs',
-        2263: '+proj=lcc +lat_1=41.03333333333333 +lat_2=40.66666666666666 +lat_0=40.16666666666666 +lon_0=-74 +x_0=300000.0000000001 +y_0=0 +ellps=GRS80 +towgs84=0,0,0,0,0,0,0 +units=us-ft +no_defs',
-    };
-    Object.entries(realEpsgDefs).forEach(([code, def]) => {
+    authoritativeDefs.forEach((def, code) => {
         proj4.defs(`EPSG:${code}`, def);
     });
-
-    // The internal 27xxx codes are valid NAD83(HARN) EPSG codes. Because every
-    // zone here uses NAD83 with US survey feet, a zone's proj4 def is
-    // numerically identical under its NAD83 (original) code — HARN shifted the
-    // datum tag, not the parameters proj4 uses. Register the common NAD83
-    // codes as aliases of the existing definitions so sessions that hold a
-    // 22xx/28xx code (e.g. from an external ArcGIS service or an older saved
-    // session) still project correctly instead of silently dropping geometry.
-    const defsByEpsg = new Map<number, string>();
-    Object.values(projectionZones).forEach(zoneList => {
-        zoneList.forEach(zone => defsByEpsg.set(zone.epsg, zone.proj4def));
-    });
-    const HARN_TO_NAD83: [number, number][] = [
-        [27031, 2235], // DE
-        [27034, 3424], // NJ
-        [27040, 2260], [27041, 2261], [27042, 2262], // NY East/Central/West
-        [27043, 2248], // MD (27043 is MD; NY Long Island 2263 has its own def below)
-        [27091, 2271], [27092, 2272], // PA
-        [27055, 2275], [27056, 2276], [27057, 2277], [27058, 2278], [27059, 2279], // TX
-    ];
-    for (const [harn, nad83] of HARN_TO_NAD83) {
-        const def = defsByEpsg.get(harn);
-        if (def) proj4.defs(`EPSG:${nad83}`, def);
-    }
 
     initialized = true;
 };

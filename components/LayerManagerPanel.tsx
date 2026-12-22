@@ -7,6 +7,8 @@ import {
     type TinSurface,
 } from '../types.ts';
 import { LayersIcon, ChevronDownIcon } from './icons.tsx';
+import { DockModeControl, type DockMode } from './DockModeControl.tsx';
+import { SurfaceHelpButton } from './help/SurfaceHelpButton.tsx';
 
 /** Layer entry shown in the dynamic "CAD Layers" section */
 export interface CadLayerEntry {
@@ -59,6 +61,17 @@ interface LayerManagerPanelProps {
     onToggleInclusionBoundary?: (id: string) => void;
     /** When true, suppress the built-in header (used when embedded in a floating dialog) */
     hideHeader?: boolean;
+    /** Current A2UI placement. Supplying it adds the Floating/Chat/Toolshelf control. */
+    dockMode?: DockMode;
+    /** Move this surface between Floating, Chat, and Toolshelf. */
+    onDockModeChange?: (mode: DockMode) => void;
+    /** Registered help topic for the Data Visibility surface. */
+    helpTopicId?: string;
+    /** Layer assigned to manually drawn linework (blank = AI selects). */
+    activeDrawingLayer?: string;
+    /** Layers offered by the drawing-layer picker. */
+    drawingLayerOptions?: string[];
+    onActiveDrawingLayerChange?: (layerName: string) => void;
 }
 
 const panelRowClass =
@@ -122,7 +135,8 @@ const CollapsibleSection: React.FC<{
     hint?: string;
     children: React.ReactNode;
 }> = ({ title, badge, hint, children }) => {
-    const [isOpen, setIsOpen] = useState(true);
+    /** Sections start collapsed so the surface opens as a compact index, not a wall of layers. */
+    const [isOpen, setIsOpen] = useState(false);
     return (
         <section className="overflow-hidden rounded-xl border border-white/[0.07] bg-white/[0.018] light-theme:border-gray-200 light-theme:bg-white">
             <button
@@ -250,6 +264,12 @@ const LayerManagerPanel: React.FC<LayerManagerPanelProps> = (props) => {
         inclusionBoundarySegmentCounts = {},
         onToggleInclusionBoundary,
         hideHeader = false,
+        dockMode,
+        onDockModeChange,
+        helpTopicId,
+        activeDrawingLayer = '',
+        drawingLayerOptions = [],
+        onActiveDrawingLayerChange,
     } = props;
 
     /** All CAD layer entries: standard-defined + built-ins used by active data but not in standard */
@@ -287,7 +307,7 @@ const LayerManagerPanel: React.FC<LayerManagerPanelProps> = (props) => {
                     <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-cyan-300/25 bg-cyan-400/10 text-cyan-200">
                         <LayersIcon className="h-4 w-4" />
                     </span>
-                    <div className="min-w-0">
+                    <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-1.5">
                             <h3 className="truncate text-sm font-semibold text-slate-100 light-theme:text-gray-800">
                                 Data Visibility
@@ -300,10 +320,54 @@ const LayerManagerPanel: React.FC<LayerManagerPanelProps> = (props) => {
                             Canvas layers, point labels &amp; overlays in one live surface.
                         </p>
                     </div>
+                    {(helpTopicId || onDockModeChange) && (
+                        <div className="flex shrink-0 items-center gap-1.5">
+                            {helpTopicId && (
+                                <SurfaceHelpButton
+                                    topicId={helpTopicId}
+                                    source="surface_chrome"
+                                    label="Open Data Visibility help"
+                                    testId="data-visibility-help"
+                                />
+                            )}
+                            {onDockModeChange && (
+                                <DockModeControl mode={dockMode ?? 'toolshelf'} onChange={onDockModeChange} />
+                            )}
+                        </div>
+                    )}
                 </header>
             )}
 
             <div className="min-h-0 flex-1 space-y-2 overflow-y-auto overscroll-contain p-2.5 [scrollbar-color:rgba(34,211,238,0.28)_transparent] [scrollbar-width:thin]">
+
+                {/* ── Drawing Layer (manual linework only; agents smart-select) ── */}
+                {onActiveDrawingLayerChange && (
+                    <div className="rounded-lg border border-white/[0.07] bg-black/20 px-2 py-1.5 light-theme:border-gray-200 light-theme:bg-gray-50">
+                        <div className="flex items-center gap-2">
+                            <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md border border-amber-300/20 bg-amber-400/10 text-amber-300">
+                                <svg viewBox="0 0 24 24" className="h-3 w-3" fill="none" stroke="currentColor" strokeWidth="2"><path d="M15.232 5.232l3.536 3.536m-2.036-5.036a2.5 2.5 0 113.536 3.536L6.5 21.036H3v-3.572L16.732 3.732z"/></svg>
+                            </span>
+                            <span className="shrink-0 text-[8.5px] font-bold uppercase tracking-[0.12em] text-slate-500">Drawing layer</span>
+                            {(drawingLayerOptions?.length ?? 0) > 0 ? (
+                                <select
+                                    value={activeDrawingLayer ?? ''}
+                                    onChange={event => onActiveDrawingLayerChange(event.target.value)}
+                                    className="h-6 min-w-0 flex-1 appearance-none rounded-md border border-amber-300/20 bg-amber-400/[0.06] px-1.5 font-mono text-[9.5px] text-amber-100 outline-none transition-colors focus:border-amber-300/50"
+                                    title="Layer assigned to manually drawn lines"
+                                    aria-label="Drawing layer"
+                                >
+                                    <option value="" className="bg-[#0a0f16]">(AI selects layer)</option>
+                                    {(drawingLayerOptions ?? []).map(layerName => (
+                                        <option key={layerName} value={layerName} className="bg-[#0a0f16]">{layerName}</option>
+                                    ))}
+                                </select>
+                            ) : (
+                                <span className="min-w-0 flex-1 truncate text-[9.5px] italic text-slate-500">No CAD standard loaded. AI selects layers.</span>
+                            )}
+                        </div>
+                        <p className="mt-1 pl-7 text-[8.5px] text-slate-600">Manual linework only. AI agents smart-select.</p>
+                    </div>
+                )}
 
                 {/* ── CAD Layers (SSOT from CAD Manager) ── */}
                 <CollapsibleSection title="CAD Layers" badge={cadLayerCount}>
@@ -471,11 +535,15 @@ const LayerManagerPanel: React.FC<LayerManagerPanelProps> = (props) => {
                     <LayerToggle label="Centerlines" isVisible={centerlinesVisible} onToggle={() => onSetCenterlinesVisible(!centerlinesVisible)} />
                 </CollapsibleSection>
 
-                {/* ── TIN Surfaces ── */}
-                <CollapsibleSection title="TIN Surfaces" badge={tinSurfaces.length}>
+                {/* ── Surface files (Ai-TIN .ait / LandXML) ── */}
+                <CollapsibleSection
+                    title="Surface Files (.ait)"
+                    badge={tinSurfaces.length}
+                    hint="Ai-TIN (.ait) and LandXML surface files. .ait is LandSurv.ai's own triangulated surface format, not a Carlson/Civil 3D .tin file."
+                >
                     {tinSurfaces.length === 0 && (
                         <p className="px-0.5 py-1 text-[9.5px] italic leading-snug text-slate-500 light-theme:text-gray-500">
-                            No imported TIN surfaces yet.
+                            No surface files in this session yet. Import an .ait (Ai-TIN) or LandXML surface, or build one from contours.
                         </p>
                     )}
                     {tinSurfaces.map(surface => (

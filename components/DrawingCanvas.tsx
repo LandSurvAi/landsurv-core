@@ -4,7 +4,7 @@
 // - Event handlers (`handleWheel`, `handleMouseDown`, etc.) manage user interaction. When modifying them, be very careful with dependency arrays in `useCallback` to avoid stale closures.
 // - The canvas toolbar docks in the header by default and can be dragged back out. Preserve its contents and functionality unless specifically asked to change it.
 
-import React, { useState, useRef, useEffect, useLayoutEffect, useCallback, forwardRef, useImperativeHandle, useMemo } from 'react';
+import React, { useState, useRef, useEffect, useLayoutEffect, useCallback, forwardRef, useImperativeHandle, useMemo, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
 import {
     AgentType,
@@ -48,10 +48,16 @@ import {
     type RedlineGhost,
     type GisFeature,
     type PointMarkerStyle,
+    type MarkupStroke,
+    type MarkupSnapshot,
+    type MarkupViewContext,
+    type Parcel,
     DEFAULT_ANNOTATION_TEXT_STYLES,
 } from '../types.ts';
 import type { ParcelFeatureSummary } from '../services/parcelGisService.ts';
 import { ContourBlendHighlightOverlay } from './ContourBlendHighlightOverlay.tsx';
+import { MarkupInkLayer } from './MarkupInkLayer.tsx';
+import { markupPenStore } from '../services/markupPenStore.ts';
 import { tinSurfaceDisplayMode } from '../services/TinService.ts';
 import {
     ALL_BUILT_IN_HATCHES,
@@ -78,9 +84,16 @@ import { findMatchingSymbol, libraryToSymbolDefinition } from '../data/surveySym
 import { buildAnnotationMatchers, resolveAnnotation, renderAnnotationTemplate } from '../utils/annotationResolver.ts';
 import { perBoundaryAnnotationLines, shouldRenderGlobalDeedAnnotation, bearingDistanceAnnotationHeight, boundaryReadingAngle, isBoundaryAnnotationLine, isManualBoundaryLine, createManualBoundaryPolylineId } from '../utils/boundaryAnnotations.ts';
 import { createAoiPolylineId } from '../utils/aoiBoundary.ts';
+import { createInclusionPolylineId } from '../utils/inclusionBoundary.ts';
 import { fetchImageBlobViaProxy } from '../utils/corsProxy.ts';
-import { getCachedBitmap, planMapTiles, mapWithConcurrency, decodeImageCached, trackTileLoad, type PlannedTile } from '../utils/mapTileCache.ts';
-import type { MapImageryStatus } from '../utils/mapImageryStatus.ts';
+import { authoritativeEpsgForProjection, projectionProj4Key } from '../utils/projections.ts';
+import { getCachedBitmap, planMapTiles, mapWithConcurrency, mergeTileLoadStates, filterTilesToPointArea, displayedTileFraction, decodeImageCached, trackTileLoad, recordDownloadedMapTile, type PlannedTile } from '../utils/mapTileCache.ts';
+import type { MapImageryStatus, MapTileScopeKind } from '../utils/mapImageryStatus.ts';
+import { buildMapScopeCatalog, type MapScopeCatalog } from '../utils/mapScopeGeometry.ts';
+import { buildDonutTilePlan, mergeAndSortTilesCoarseToFine, type DonutRingGroup } from '../utils/mapDonutPlanner.ts';
+import { MapTileProgress } from './MapTileProgress';
+import { MapTileDownloadOverlay, type MapTileLoadState } from './MapTileDownloadOverlay';
+import { MapDonutPromptOverlay, formatAreaScaleLabel, formatMapAreaBoxLabel, type MapAreaPickPreview } from './MapDonutPromptOverlay';
 import { WebGpuBasemap, GpuLineBatch, parseCssColor, isWebGpuEnabled, WEBGPU_PREF_EVENT, type BasemapLayer, type BasemapSource, type WorldQuad } from '../utils/webgpuBasemap.ts';
 import { buildParcelLabelLines, resolveParcelTextStyle } from '../utils/parcelLabelFormatter.ts';
 import { buildContourPathsFromLines, resolveContourLabelPath, slideContourLabelAlongPath } from '../utils/contourLabels.ts';
@@ -98,7 +111,13 @@ import {
 } from '../utils/pointEfficiency.ts';
 import { createPointStyleResolver, resolvePointLabelVisibility } from '../services/pointStyles.ts';
 import { findNearestPointInWorld, getPointSpatialIndex } from '../utils/pointSpatialIndex.ts';
-import { getStaticMap, type StaticMapRequest } from '../services/staticMapsService.ts';
+import { getStaticMap, type StaticMapRequest, type StaticMapResult } from '../services/staticMapsService.ts';
+import {
+    isMapImageryTrialLocked,
+    isMapImageryLockedError,
+    MAP_IMAGERY_LOCKED_MESSAGE,
+} from '../services/mapImageryAccess.ts';
+import { DEFAULT_PASDA_SOURCE } from '../utils/pasdaImagery.ts';
 import { useCadManager } from '../contexts/CadManagerContext.tsx';
 import { useAppState, useErrorReporter } from '../contexts/AppStateContext.tsx';
 import { useOptionalTimeline } from '../contexts/TimelineContext.tsx';
@@ -116,6 +135,7 @@ import {
     ToolbarSurfaceIcon,
     ToolbarSelectIcon,
     ToolbarDimensionIcon,
+    ToolbarInverseIcon,
     ToolbarStandardsIcon,
     ToolbarSymbolExclusionIcon,
     ToolbarShrinkwrapIcon,
@@ -294,6 +314,8 @@ interface MendPreviewState {
 
 export interface DrawingCanvasHandles {
   zoomExtents: () => void;
+  /** Renders the current view + ink for the Markup Pen. Never mutates drawing state. */
+  captureMarkupSnapshot?: (strokes: MarkupStroke[]) => (MarkupSnapshot & { view?: MarkupViewContext }) | null;
   /** Open/close the header Draw menu. */
   toggleDrawingToolsMenu: () => void;
   closeDrawingToolsMenu: () => void;
@@ -308,6 +330,8 @@ export interface DrawingCanvasHandles {
   ) => void;
   /** Zoom canvas to a specific bounding box in project coordinates. */
   zoomToBbox: (minE: number, maxE: number, minN: number, maxN: number, padding?: number) => void;
+  /** Center the current view on a world point without changing zoom. centerFraction 0.5 is the viewport center. */
+  panToWorld: (easting: number, northing: number, centerFraction?: number) => void;
   redraw: () => void;
   finishDrawing: () => void;
   /** Arm the Fusion-style project picker for the open sketch. */
@@ -321,6 +345,12 @@ export interface DrawingCanvasHandles {
   isBboxInView?: (minE: number, maxE: number, minN: number, maxN: number) => boolean;
   getViewportBboxWorld?: () => { minE: number; maxE: number; minN: number; maxN: number; minX: number; maxX: number; minY: number; maxY: number };
   getMapOverlayTiles?: () => Array<{ image: CanvasImageSource; bbox: [number, number, number, number]; quad?: WorldQuad; opacity?: number }>;
+  /** Approve and download the held-back surrounding area at the current zoom level. */
+  loadAvailableMapArea?: () => void;
+  /** Arm the non-blocking 2-point (opposite-corner) Define Area box picker on the canvas. */
+  startDefineMapAreaPick?: () => void;
+  /** Cancel an in-progress Define Area pick. */
+  cancelDefineMapAreaPick?: () => void;
   /** Snapshot of the currently selected lines/arcs with resolved endpoints. */
   getSelectedLineGeometry?: () => SurveyLine[];
   /** Enter canvas entity-selection mode for an agent-driven operation. */
@@ -353,6 +383,7 @@ export interface DrawingCanvasHandles {
 import { CanvasTerminal, type TerminalTone } from './CanvasTerminal';
 import { DecimalInput } from './DecimalInput.tsx';
 import { CanvasFlashLayer } from './CanvasFlashLayer.tsx';
+import { useCanvasDragHistory } from '../hooks/useCanvasDragHistory.ts';
 import { rememberCanvasPointer } from '../services/canvasFlashes.ts';
 import type { CommandReference } from './CommandHelpView';
 import { ArrayManipulator } from './ArrayManipulator';
@@ -360,13 +391,26 @@ import { PolarArrayManipulator } from './PolarArrayManipulator';
 import { PolygonInputHud } from './PolygonInputHud';
 import { CommandPromptHud } from './CommandPromptHud';
 import { PropertiesDialog } from './PropertiesDialog';
+import { AreaSummaryPanel, AREA_SUMMARY_SURFACE_KEY, openAreaSummarySurface } from './AreaSummaryPanel.tsx';
+import { calcStore } from '../services/calcStore.ts';
+import { a2uiSurfaceBus, closeA2UISurface } from '../services/a2uiSurfaces.ts';
+import { calcAreaLabelPoint, calcCategoryMeta, calcsVisibleAtTimelineCursor, formatCalcNumber } from '../utils/calc.ts';
+import type { CalcArea, CalcCategory, CalcObject } from '../types.ts';
 import { HatchPropertiesDialog } from './HatchPropertiesDialog.tsx';
 import { SelectionStyleToolbar } from './SelectionStyleToolbar.tsx';
 import { findHatchAtWorldPoint } from '../utils/hatchHitTest.ts';
 import { collectGenerationEntityIds } from '../utils/generationBlocks.ts';
 import { getHatchesBounds, getHatchWorldPoints, transformHatch } from '../utils/hatchGeometry.ts';
 import { explodeHatchToLines } from '../utils/hatchExplode.ts';
-import { parseCanvasCommand, executeCanvasCommand, parseCoordinateToken, measureDistanceBetweenPoints, MAX_RECTANGULAR_ARRAY_ITEMS, type CommandContext, type CommandPromptSpec } from '../utils/canvasCommands';
+import { parseCanvasCommand, executeCanvasCommand, parseCoordinateToken, measureDistanceBetweenPoints, measureInverseBetweenPoints, MAX_RECTANGULAR_ARRAY_ITEMS, type CommandContext, type CommandPromptSpec, type CommandResult } from '../utils/canvasCommands';
+import {
+    areaMeasurementFromRegion,
+    areaMeasurementKey,
+    measureAreaLocally,
+    measureSelectedAreaItems,
+    type AreaCommandScope,
+    type AreaMeasurementItem,
+} from '../utils/areaCommand.ts';
 import {
     buildClosedSegments,
     polygonVertices,
@@ -382,6 +426,7 @@ import {
 import { orderConnectedChain, offsetOrderedChain, offsetCircleRadius, resolveArcGeometry, type ChainSegment, type OffsetEntitySegment } from '../utils/offsetGeometry';
 import { resolveMendCandidates, type MendCandidate, type MendPoint } from '../utils/mendGeometry.ts';
 import { createLayerValueLookup, resolveCadEntityColor, resolveCadEntityLinetype } from '../utils/cadEntityStyle.ts';
+import { resolveSurveyLineStroke } from '../utils/lineStrokeStyle.ts';
 import {
     buildSketchLockedLineKeys,
     isLineLocked,
@@ -472,11 +517,51 @@ function drawShrinkwrapBadge(
     ctx.restore();
 }
 
+type ToolbarFlyoutRect = {
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+};
+
+/**
+ * Canvas-toolbar flyouts live above the Agent Tool Shelf. The toolbar itself
+ * stays in the canvas stacking context; only its open submenus are portalled.
+ */
+const ToolbarFlyoutLayer: React.FC<{
+    rect: ToolbarFlyoutRect | null;
+    maxHeight: number;
+    children: React.ReactNode;
+}> = ({ rect, maxHeight, children }) => {
+    if (typeof document === 'undefined' || !rect) return null;
+    return createPortal(
+        <div
+            data-testid="canvas-toolbar-flyout-layer"
+            className="pointer-events-none fixed z-[50] md:z-[9989]"
+            style={{
+                left: rect.left,
+                top: rect.top,
+                width: rect.width,
+                height: rect.height,
+                '--flyout-max-height': `${maxHeight}px`,
+            } as React.CSSProperties}
+            onPointerDown={event => event.stopPropagation()}
+            onMouseDown={event => event.stopPropagation()}
+            onClick={event => event.stopPropagation()}
+        >
+            {children}
+        </div>,
+        document.body,
+    );
+};
+
 interface DrawingCanvasProps {
     /** Initial 2D canvas transform (scale/zoom & pan offsets) restored from saved session state. */
     initialTransform?: { scale: number; offsetX: number; offsetY: number } | null;
     /** Notified whenever the viewport transform (scale/pan) changes. */
     onTransformChange?: (transform: { scale: number; offsetX: number; offsetY: number }) => void;
+    /** Called when the user pans or zooms the viewport (not programmatic follow). */
+    onUserViewportChange?: () => void;
     points: SurveyPoint[];
     lines: SurveyLine[];
     contourLabels: ContourLabel[];
@@ -575,6 +660,10 @@ interface DrawingCanvasProps {
     onOpenDxfExportModal: () => void;
     isLayerPanelOpen: boolean;
     setIsLayerPanelOpen: React.Dispatch<React.SetStateAction<boolean>>;
+    /** Open Data Visibility in its default tool-shelf home. */
+    onOpenDataVisibility?: () => void;
+    /** Whether Data Visibility is open in any placement (drives the toolbar highlight). */
+    isDataVisibilityOpen?: boolean;
     onLayerToggle: (layerName: "pointNumber" | "description" | "elevation") => void;
     activeAccent: string;
     currentPosition: GeolocationPosition | null;
@@ -654,6 +743,8 @@ interface DrawingCanvasProps {
     onComputeCurrentClosure?: (calls: Array<{ from: string; to: string; bearing: string; distance: string; isCurve?: boolean; curveRadius?: number; arcLength?: number; curveDirection?: 'left' | 'right'; tangentBearing?: string }>) => { precision: string; area: number; misclosureDistance: number; misclosureBearing: string } | null;
     // Convert selected canvas lines to a BoundaryFile in the boundary editor
     onConvertSelectionToBoundary?: (lines: SurveyLine[]) => void;
+    // Convert selected canvas lines into one managed inclusion boundary
+    onConvertSelectionToInclusion?: (lines: SurveyLine[]) => void;
     // Annotation dimensions
     dimensions: AnnotationDimension[];
     onAddDimension: (dim: AnnotationDimension) => void;
@@ -702,6 +793,16 @@ interface DrawingCanvasProps {
     mapAreaLabels?: import('../types.ts').MapAreaLabel[];
     /** Full parcel records, used to inspect metadata on selected parcel linework. */
     parcelSummaries?: ParcelFeatureSummary[];
+    /** Parcel record selected in the Parcel Data report; its boundary is spotlighted on the map. */
+    highlightedParcel?: Parcel | null;
+    /** Cached map tile selected in the Map panel; outlined on the canvas. */
+    highlightedMapTile?: { bbox: [number, number, number, number]; label?: string } | null;
+    /** Parcel linework picked on the map, reported with the county parcel ID. */
+    onParcelSelectionChange?: (parcelId: string) => void;
+    /** True while the Parcel Data sheet is armed to open the parcel under a click. */
+    parcelPickMode?: boolean;
+    /** Receives the world point of an armed parcel-pick click. */
+    onParcelPickAt?: (world: { easting: number; northing: number }) => void;
     /** Live GIS features, used to inspect full attributes on selected GIS linework. */
     gisFeatures?: GisFeature[];
     /** Parcel label field include/exclude and prefix controls. */
@@ -714,15 +815,24 @@ interface DrawingCanvasProps {
     tinSurfaces?: TinSurface[];
     // Boundary file overlays
     boundaryFiles?: BoundaryFile[];
+    /** Raw survey field data (for tight-bubble awareness of all file points even before canvas import). */
+    rawSurvey?: import('../services/rawReplay/types.ts').RawSurvey | null;
+    /** Full project linework (including hidden inclusion/AOI lines) for map scope recognition. */
+    allProjectLines?: SurveyLine[];
+    /** Named inclusion boundaries in the project. */
+    inclusionBoundaries?: import('../types.ts').InclusionBoundary[];
+    /** Held Areas of Interest in the project. */
+    aoiBoundaries?: import('../types.ts').AoiBoundary[];
+    /** Active held AOI boundary id. */
+    activeAoiBoundaryId?: string | null;
+    /** Active named inclusion boundary id. */
+    activeInclusionBoundaryId?: string | null;
+    /** Broad address-bar lookup envelope when no points/boundaries exist yet. */
+    addressBubble?: { label: string; bbox: [number, number, number, number] } | null;
     /** Id of the active boundary in the editor. Rendered in a distinct color
      *  (blue) so the user can tell at a glance which tract their transform/POB
      *  edits will apply to. Other (visible) tracts stay amber. */
     activeBoundaryFileId?: string;
-    /** When true, the BFOverlay bearing labels for the active boundary are
-     *  rendered as the rotated (as-drawn) bearing rather than the original
-     *  deed bearing. Only has an effect when the active file has a non-zero
-     *  rotationDeg. */
-    showRotatedBearings?: boolean;
     // Boundary call label interaction callbacks (Alt = rotate, Shift = swap direction)
     onToggleBoundaryCallLabelRotation?: (fileId: string, callId: string) => void;
     onSwapBoundaryCallBearingDirection?: (fileId: string, callId: string) => void;
@@ -838,6 +948,8 @@ interface DrawingCanvasProps {
     agentChatOpenSignal?: number;
     /** Increment to dismiss the visible Quick Thought preview (e.g. after a file load). */
     quickThoughtDismissSignal?: number;
+    /** Increment to focus the Quick Thought master input after arming markup. */
+    markupFocusSignal?: number;
     /** Boundary Agent deed-intake choices for the command bar quick thought. */
     boundaryQuickActions?: {
         onUpload: () => void;
@@ -852,6 +964,8 @@ interface DrawingCanvasProps {
     onCommandBarHeightChange?: (height: number) => void;
     /** Reports the quick-thought card's height so the sidebar can clear it. */
     onQuickThoughtHeightChange?: (height: number) => void;
+    /** Send the current Markup Pen ink + draft to its selected target. */
+    onMarkupSend?: () => void;
     /** Current measured quick-thought card height, used to keep the origin HUD clear. */
     quickThoughtHeight?: number;
     /** Pixels the command bar extends right, underneath the open agent tool shelf. */
@@ -860,7 +974,7 @@ interface DrawingCanvasProps {
     commandBarIntroPulse?: boolean;
 }
 
-type OsnapMode = 'endpoint' | 'midpoint' | 'intersection' | 'center' | 'nearest' | 'perpendicular' | 'tangent';
+type OsnapMode = 'endpoint' | 'point' | 'midpoint' | 'intersection' | 'center' | 'nearest' | 'perpendicular' | 'tangent';
 
 type StationLabelHitBox = {
     x: number;
@@ -1045,10 +1159,12 @@ export function calculateToolbarPushOutOfChat(params: {
 
 const RUNNING_OSNAP_STORAGE_KEY = 'landsurv.runningOsnaps.v1';
 const RUNNING_OSNAP_ENABLED_STORAGE_KEY = 'landsurv.runningOsnapsEnabled.v1';
+const MAP_TILE_DOWNLOADS_STORAGE_KEY = 'landsurv.mapTileDownloads.v1';
 const OSNP_MENU_WIDTH = 224;
 const OSNP_MENU_MAX_HEIGHT = 440;
 const OSNAP_LABELS: Record<OsnapMode, string> = {
     endpoint: 'Endpoint',
+    point: 'Point',
     midpoint: 'Midpoint',
     intersection: 'Intersection',
     center: 'Center',
@@ -1058,6 +1174,7 @@ const OSNAP_LABELS: Record<OsnapMode, string> = {
 };
 const OSNAP_GLYPHS: Record<OsnapMode, string> = {
     endpoint: 'E',
+    point: 'P',
     midpoint: 'M',
     intersection: 'X',
     center: 'C',
@@ -1065,7 +1182,11 @@ const OSNAP_GLYPHS: Record<OsnapMode, string> = {
     perpendicular: '⊥',
     tangent: 'T',
 };
-const OSNAP_ORDER: OsnapMode[] = ['endpoint', 'midpoint', 'intersection', 'center', 'nearest', 'perpendicular', 'tangent'];
+const OSNAP_ORDER: OsnapMode[] = ['endpoint', 'point', 'midpoint', 'intersection', 'center', 'nearest', 'perpendicular', 'tangent'];
+/** Fresh-install running snaps. Point is the survey-shot (node) snap. */
+const DEFAULT_RUNNING_OSNAPS: OsnapMode[] = ['endpoint', 'point', 'midpoint', 'intersection'];
+/** DIST / INVERSE picks always resolve these, whatever the running set holds. */
+const MEASURE_SNAP_MODES: OsnapMode[] = ['endpoint', 'point', 'midpoint', 'intersection'];
 
 const NorthArrow: React.FC<{ style: 'classic' | 'modern' | 'elegant', position: 'left' | 'right', isLightTheme: boolean, rotationRad?: number, onClick?: () => void }> = ({ style, position, isLightTheme, rotationRad = 0, onClick }) => {
     const positionClass = position === 'left' ? 'top-4 left-20' : 'top-4 right-4';
@@ -1444,12 +1565,13 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
     const { 
         initialTransform,
         onTransformChange,
+        onUserViewportChange,
         points, lines, contourLabels, contourGenerations = [], contourBlendPreview = null, onMoveContourLabel, centerlines, customSymbols, enabledBuiltinSymbolIds, pointLayers, attributeScale, setAttributeScale, lineLabelScale, setLineLabelScale, lineThickness, setLineThickness, contourLabelScale, onLayerColorChange, activeAgent, settings, zoomTarget, onZoomComplete,
         onUpdatePointLabelOffset, onAddLine, onDeleteLine, onDeletePoints, onDeleteCenterline, onUpsertCenterline, onBaselineFinish, onOpenStationingSettings, onOpenCenterlineTools, canUndo, canRedo, onUndo, onRedo, wmsServices, activeWmsLayers, offlineMapAreas, onRedrawAndShowAll, onOpenDxfExportModal, forcedAgent = null,
         onUpdatePointAnnotationOffset,
         isLayerPanelOpen, setIsLayerPanelOpen, onLayerToggle, activeAccent, currentPosition, projectedPosition, onZoomToPoint,
         linesVisible, onSetLinesVisible, centerlinesVisible, onSetCenterlinesVisible, pointLists, onTogglePointListVisibility, deedMetadata, onToolStateChange, onShowSettings, onMapStatusChange, onRequestProjection,
-        isC3DConnected, isGridVisible, tinShading, agentDrawMode, onCycleAgentDrawMode, agentAnnotMode, onCycleAgentAnnotMode, onAddBoundaryCall, onConvertSelectionToBoundary, onComputeCurrentClosure,
+        isC3DConnected, isGridVisible, tinShading, agentDrawMode, onCycleAgentDrawMode, agentAnnotMode, onCycleAgentAnnotMode, onAddBoundaryCall, onConvertSelectionToBoundary, onConvertSelectionToInclusion, onComputeCurrentClosure,
         dimensions, onAddDimension, onUpdateDimension, onDeleteDimension, onClearDimensions, onAddPoint, nextAvailablePointNumber, dimensionScale, setDimensionScale, symbolScale, setSymbolScale,
         hatches = [], onAddHatch, onUpdateHatch, onDeleteHatch, onOpenHatchManager, onOpenGeneration,
         rasterUnderlays = EMPTY_RASTER_UNDERLAYS, selectedRasterUnderlayId, onSelectRasterUnderlay, onUpdateRasterUnderlay,
@@ -1459,8 +1581,14 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
         parcelLabels, mapAreaLabels, annotationCategories,
         tinSurfaces = [],
         boundaryFiles,
+        rawSurvey = null,
+        allProjectLines,
+        inclusionBoundaries,
+        aoiBoundaries,
+        activeAoiBoundaryId,
+        activeInclusionBoundaryId,
+        addressBubble = null,
         activeBoundaryFileId,
-        showRotatedBearings,
         activeDrawingLayer,
         linetypes: standardLinetypes,
         globalLinetypeScale = 1,
@@ -1491,6 +1619,53 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
     const { addNotification, setSettings } = useAppState();
     const { reportError } = useErrorReporter();
     const timeline = useOptionalTimeline();
+    const markupPenSnapshot = useSyncExternalStore(
+        markupPenStore.subscribe,
+        markupPenStore.getSnapshot,
+        markupPenStore.getSnapshot,
+    );
+    const calcStoreSnapshot = useSyncExternalStore(
+        calcStore.subscribe,
+        calcStore.getSnapshot,
+        calcStore.getSnapshot,
+    );
+    // The draw callback reads through a ref so a visibility toggle repaints
+    // without adding the store snapshot to the already-large dependency list.
+    const initialVisibleCalcs = calcsVisibleAtTimelineCursor(
+        calcStoreSnapshot.calcs,
+        timeline?.document,
+    );
+    const calcObjectsRef = useRef<CalcObject[]>(initialVisibleCalcs);
+    // Calc-generated hatches follow their Calc through time travel even though
+    // the hatch entities themselves are not part of the timeline snapshot.
+    const calcVisibleIdsRef = useRef<Set<string>>(
+        new Set(initialVisibleCalcs.filter(calc => calc.visible).map(calc => calc.id)),
+    );
+    // Area value chips keep a constant on-screen size while the rings scale.
+    const calcLabelsVisibleRef = useRef(calcStoreSnapshot.showLabels);
+    // Live AREA picks are hatched before they are saved, so the take-off reads
+    // as a CAD region the moment an area is selected.
+    const calcDraftRef = useRef({
+        measuring: calcStoreSnapshot.measuring,
+        category: calcStoreSnapshot.draftCategory,
+        measurements: calcStoreSnapshot.currentMeasurements,
+    });
+    const markupArmedRef = useRef(false);
+    markupArmedRef.current = markupPenSnapshot.armed;
+    // Arming the pen parks the active CAD command instead of leaving a drawing
+    // mode alive underneath the ink layer. The previous tool is not restored.
+    useEffect(() => {
+        if (!markupPenSnapshot.armed) return;
+        setDrawingMode('none');
+        setIsSelectionMode(false);
+        setIsBoxSelectMode(false);
+        setPendingSelectionCommand(null);
+        setIsDeletingLines(false);
+        setIsTrimmingLines(false);
+        setIsExtendingLines(false);
+        setPolylinePoints([]);
+        setMendPickPreviewValue(null);
+    }, [markupPenSnapshot.armed]);
 
     // Helper to notify boundary errors to the notification bar instead of displaying inline
     const notifyBoundaryError = useCallback((message: string, isClosure: boolean = false) => {
@@ -1879,13 +2054,13 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
     const [runningOsnaps, setRunningOsnaps] = useState<Set<OsnapMode>>(() => {
         try {
             const raw = localStorage.getItem(RUNNING_OSNAP_STORAGE_KEY);
-            if (!raw) return new Set<OsnapMode>(['endpoint', 'midpoint', 'intersection']);
+            if (!raw) return new Set<OsnapMode>(DEFAULT_RUNNING_OSNAPS);
             const parsed = JSON.parse(raw);
-            if (!Array.isArray(parsed)) return new Set<OsnapMode>(['endpoint', 'midpoint', 'intersection']);
+            if (!Array.isArray(parsed)) return new Set<OsnapMode>(DEFAULT_RUNNING_OSNAPS);
             const valid = parsed.filter((m): m is OsnapMode => OSNAP_ORDER.includes(m));
-            return new Set<OsnapMode>(valid.length > 0 ? valid : ['endpoint', 'midpoint', 'intersection']);
+            return new Set<OsnapMode>(valid.length > 0 ? valid : DEFAULT_RUNNING_OSNAPS);
         } catch {
-            return new Set<OsnapMode>(['endpoint', 'midpoint', 'intersection']);
+            return new Set<OsnapMode>(DEFAULT_RUNNING_OSNAPS);
         }
     });
     const [isRunningOsnapsEnabled, setIsRunningOsnapsEnabled] = useState<boolean>(() => {
@@ -2027,6 +2202,9 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
     /** One AOI polyline id per drawn chain. AOI linework is inclusion-typed, so
      *  the shared clipping engine consumes it without a second geometry path. */
     const aoiPolylineIdRef = useRef<string | null>(null);
+    /** One inclusion polyline id per hand-drawn chain, so all of its segments
+     *  register as one named boundary instead of a pile of anonymous lines. */
+    const inclusionPolylineIdRef = useRef<string | null>(null);
     // Annotation mode: controls what is shown on line labels and boundary overlay labels.
     // Lifted to App.tsx (see props) so the toggle button can live in the app header.
 
@@ -2045,9 +2223,52 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
     const curveLabelBoxesRef = useRef<Map<string, { wx: number; wy: number; ww: number; wh: number }>>(new Map());
     const deedMetadataDragTarget = useRef<{startX: number, startY: number, startOffsetX: number, startOffsetY: number} | null>(null);
     const ownerNameDragTarget = useRef<{startX: number, startY: number, startOffsetX: number, startOffsetY: number} | null>(null);
+
+    // --- Drag history grouping ---------------------------------------------
+    // A pointer drag writes tracked canvas state on every move, and the history
+    // engine captures each render. Without grouping, one drag becomes dozens of
+    // micro-movement undo steps. A transaction opened when the gesture starts
+    // and closed when it ends folds the whole run into one entry, so the item
+    // travels from point A to point B as a single undo step.
+    const { beginDragHistory: beginHistoryDrag, endDragHistory: endHistoryDrag } = useCanvasDragHistory();
+
+    // Safety nets: close a drag transaction on every end path — release aside
+    // the canvas, place/cancel, or tool switch — so an open group can never
+    // swallow later edits into the same undo step.
+    useEffect(() => {
+        if (!isLabelDragging) return;
+        const finish = () => endHistoryDrag();
+        window.addEventListener('mouseup', finish);
+        window.addEventListener('blur', finish);
+        return () => {
+            window.removeEventListener('mouseup', finish);
+            window.removeEventListener('blur', finish);
+            finish();
+        };
+    }, [isLabelDragging, endHistoryDrag]);
+    useEffect(() => {
+        if (!isStationLabelDragging) return;
+        const finish = () => endHistoryDrag();
+        window.addEventListener('mouseup', finish);
+        window.addEventListener('blur', finish);
+        return () => {
+            window.removeEventListener('mouseup', finish);
+            window.removeEventListener('blur', finish);
+            finish();
+        };
+    }, [isStationLabelDragging, endHistoryDrag]);
+    useEffect(() => {
+        if (!contourLabelSlide) return;
+        return () => endHistoryDrag();
+    }, [contourLabelSlide, endHistoryDrag]);
+    useEffect(() => {
+        if (!boundaryAlignSliding) return;
+        return () => endHistoryDrag();
+    }, [boundaryAlignSliding, endHistoryDrag]);
     
     const [isDrawingToolsMenuOpen, setIsDrawingToolsMenuOpen] = useState(false);
     const [drawMenuAnchor, setDrawMenuAnchor] = useState<{ left: number; top: number } | null>(null);
+    const [toolbarFlyoutRect, setToolbarFlyoutRect] = useState<ToolbarFlyoutRect | null>(null);
     const [isSelectionMode, setIsSelectionMode] = useState(false);
     const [isBoxSelectMode, setIsBoxSelectMode] = useState(false);
     /** Project-pick mode: each click copies existing geometry into the sketch as a reference. */
@@ -2195,6 +2416,30 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
     const [terminalIncoming, setTerminalIncoming] = useState<{ text: string; tone?: 'normal' | 'ok' | 'error' | 'info' } | null>(null);
     /** Modify/array command waiting for canvas picks — left-click selects, Enter applies, Esc cancels. */
     const [pendingSelectionCommand, setPendingSelectionCommand] = useState<{ raw: string; label: string } | null>(null);
+    /** Interactive AREA session: selection objects and internal-point picks accumulate here. */
+    const [isAreaMeasureMode, setIsAreaMeasureMode] = useState(false);
+    const [areaMeasureItems, setAreaMeasureItems] = useState<AreaMeasurementItem[]>([]);
+    const [isAreaSummaryOpen, setIsAreaSummaryOpen] = useState(false);
+    // Track the floating A2UI presentation so the canvas can keep it fed with
+    // the latest session handlers as AREA picks change.
+    const areaSummarySurfaceOpen = useSyncExternalStore(
+        a2uiSurfaceBus.subscribe,
+        () => a2uiSurfaceBus.isOpen(AREA_SUMMARY_SURFACE_KEY),
+        () => a2uiSurfaceBus.isOpen(AREA_SUMMARY_SURFACE_KEY),
+    );
+    // Publish the live AREA summary so the Calc panel can save the latest take-off.
+    useEffect(() => {
+        calcStore.setCurrentMeasurements(areaMeasureItems);
+    }, [areaMeasureItems]);
+    // The canvas only hatches unsaved picks while the AREA session is collecting;
+    // finishing the session leaves the saved Calc hatch in charge of the region.
+    useEffect(() => {
+        calcStore.setMeasuring(isAreaMeasureMode);
+        // Ending or unmounting the session drops the unsaved hatch preview.
+        return () => {
+            if (isAreaMeasureMode) calcStore.setMeasuring(false);
+        };
+    }, [isAreaMeasureMode]);
     const runPendingSelectionCommandRef = useRef<() => void>(() => {});
     /** Bumped when a command finishes so the terminal can take the next typed command. */
     const [commandFocusRequest, setCommandFocusRequest] = useState(0);
@@ -2204,9 +2449,10 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
     /** Interactive MIRROR: two snapped axis points, with a live reflected ghost. */
     const [isMirroringSelection, setIsMirroringSelection] = useState(false);
     const [mirrorAxisStart, setMirrorAxisStart] = useState<{ easting: number; northing: number } | null>(null);
-    /** Interactive DIST: two snapped canvas picks, reported inline. */
+    /** Interactive DIST / INVERSE: two snapped canvas picks, reported inline. */
     const [isPickingDistance, setIsPickingDistance] = useState(false);
-    const [distancePickStart, setDistancePickStart] = useState<{ easting: number; northing: number } | null>(null);
+    const [measurePickKind, setMeasurePickKind] = useState<'distance' | 'inverse'>('distance');
+    const [distancePickStart, setDistancePickStart] = useState<{ easting: number; northing: number; pointNumber?: string } | null>(null);
     /** MIRROR [L] sub-mode: the next line pick becomes the mirror axis. */
     const [isPickingMirrorLine, setIsPickingMirrorLine] = useState(false);
     /** Interactive MOVE: snapped base point, then snapped destination. */
@@ -2325,7 +2571,14 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
         setSelectedCenterlineIds(prev => (prev.size === 0 ? prev : new Set()));
     }, [isSelectionMode]);
     const [isOverLine, setIsOverLine] = useState(false);
-    const [shiftBoxSelect, setShiftBoxSelect] = useState<{ startX: number; startY: number; endX: number; endY: number } | null>(null);
+    const [shiftBoxSelect, setShiftBoxSelect] = useState<{
+        startX: number;
+        startY: number;
+        endX: number;
+        endY: number;
+        /** Shift adds, Ctrl/Cmd removes, no modifier replaces. */
+        mode?: 'replace' | 'add' | 'remove';
+    } | null>(null);
     const [hoveredGrip, setHoveredGrip] = useState<EntityGrip | null>(null);
     const [activeGrip, setActiveGrip] = useState<EntityGrip | null>(null);
     const activeGripDragStartRef = useRef<{ clientX: number; clientY: number } | null>(null);
@@ -2388,29 +2641,226 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
         /** All tiles to draw; absent for single-image overlays. */
         tiles?: { image: HTMLImageElement; bbox: [number, number, number, number]; quad?: WorldQuad }[];
         opacity: number;
-        source: 'user-maps' | 'user-gemini' | 'proxy' | 'naip-proxy';
+        source: 'user-maps' | 'user-gemini' | 'proxy' | 'naip-proxy' | 'pasda-proxy' | 'state-imagery-proxy';
         mapType: NonNullable<StaticMapRequest['maptype']>;
     } | null>(null);
-    const [googleOverlayDiagnostic, setGoogleOverlayDiagnostic] = useState<{ tone: 'info' | 'error'; message: string } | null>(null);
+    const [googleOverlayDiagnostic, setGoogleOverlayDiagnostic] = useState<{ tone: 'info' | 'error'; message: string; locked?: boolean } | null>(null);
     const googleOverlaySeqRef = useRef(0);
-    const overlayTilesRef = useRef<{ image: HTMLImageElement; bbox: [number, number, number, number]; quad?: WorldQuad; source: 'user-maps' | 'user-gemini' | 'proxy' | 'naip-proxy' }[]>([]);
+    const overlayTilesRef = useRef<{ image: HTMLImageElement; bbox: [number, number, number, number]; quad?: WorldQuad; source: 'user-maps' | 'user-gemini' | 'proxy' | 'naip-proxy' | 'pasda-proxy' | 'state-imagery-proxy' }[]>([]);
     const [googleOverlayProgress, setGoogleOverlayProgress] = useState<{
         active: boolean;
         completed: number;
         total: number;
         label: string;
     } | null>(null);
+    const overlayTileLoadsRef = useRef<Map<string, MapTileLoadState>>(new Map());
+    /** Canvas-level switch for map downloads; tiles already drawn stay visible. */
+    const mapTileDownloadsEnabled = useMemo(() => {
+        if (typeof settings.googleMaps?.tileDownloadsEnabled === 'boolean') {
+            return settings.googleMaps.tileDownloadsEnabled;
+        }
+        try {
+            return localStorage.getItem(MAP_TILE_DOWNLOADS_STORAGE_KEY) !== 'false';
+        } catch {
+            return true;
+        }
+    }, [settings.googleMaps?.tileDownloadsEnabled]);
+    const mapTileDownloadsEnabledRef = useRef(mapTileDownloadsEnabled);
+    mapTileDownloadsEnabledRef.current = mapTileDownloadsEnabled;
+    /** One abort handle per tile request so a badge can pause just that tile. */
+    const overlayTileAbortsRef = useRef<Map<string, AbortController>>(new Map());
+    /** In-flight tile requests, shared across view changes instead of restarted. */
+    const overlayTileRequestsRef = useRef<Map<string, Promise<StaticMapResult>>>(new Map());
+    /** Loader for the current view, used to resume a paused badge. */
+    const naipTileResumeRef = useRef<((bbox: [number, number, number, number]) => void) | null>(null);
+    /** Identifies the active imagery provider so switching sources cannot reuse another provider's tiles. */
+    const lastOverlaySourceKeyRef = useRef<string | null>(null);
+    /** Latest points, readable from the debounced tile loader without recreating it. */
+    const pointsRef = useRef(points);
+    pointsRef.current = points;
     const lastOverlayDiagnosticNotificationRef = useRef<string | null>(null);
+    /** Level-locked coarse-to-fine donut cells explicitly unlocked by clicking shaded rings (`${exp}:${ix}:${iy}`). */
+    const unlockedDonutCellsRef = useRef<Set<string>>(new Set());
+    const [donutUnlockEpoch, setDonutUnlockEpoch] = useState(0);
+    const [donutPromptRings, setDonutPromptRings] = useState<DonutRingGroup[]>([]);
+    /** Non-blocking 2-point Define Area box picker state (runs independently while tiles stream and CAD tools remain usable). */
+    const [isDefiningMapArea, setIsDefiningMapArea] = useState(false);
+    const [defineMapAreaFirstCorner, setDefineMapAreaFirstCorner] = useState<{ easting: number; northing: number } | null>(null);
+    const [defineMapAreaCursor, setDefineMapAreaCursor] = useState<{ easting: number; northing: number } | null>(null);
+    const isDefiningMapAreaRef = useRef(false);
+    isDefiningMapAreaRef.current = isDefiningMapArea;
+    const defineMapAreaFirstCornerRef = useRef<{ easting: number; northing: number } | null>(null);
+    defineMapAreaFirstCornerRef.current = defineMapAreaFirstCorner;
+
+    const tileRadiusProjectUnits = useMemo(() => {
+        const tileRadiusFt = Math.max(0, settings.googleMaps?.tileRadiusFt ?? 250);
+        const geographicProject = settings.projection?.epsg === 4326;
+        return geographicProject
+            ? convertLinearUnits(tileRadiusFt, 'foot', 'meter') / 111_320
+            : convertLinearUnits(tileRadiusFt, 'foot', settings.linearUnits ?? 'usSurveyFoot');
+    }, [settings.googleMaps?.tileRadiusFt, settings.projection?.epsg, settings.linearUnits]);
+
+    const mapScopeCatalog = useMemo<MapScopeCatalog>(() => buildMapScopeCatalog({
+        points,
+        pointLists,
+        rawSurvey,
+        lines: allProjectLines ?? lines,
+        boundaryFiles,
+        inclusionBoundaries,
+        aoiBoundaries,
+        activeAoiBoundaryId,
+        addressBubble,
+        definedAreaBox: settings.googleMaps?.definedAreaBox ?? null,
+        radiusProjectUnits: tileRadiusProjectUnits,
+        requestedScope: settings.googleMaps?.tileScopeMode ?? 'points',
+    }), [
+        points,
+        pointLists,
+        rawSurvey,
+        allProjectLines,
+        lines,
+        boundaryFiles,
+        inclusionBoundaries,
+        aoiBoundaries,
+        activeAoiBoundaryId,
+        addressBubble,
+        settings.googleMaps?.definedAreaBox,
+        tileRadiusProjectUnits,
+        settings.googleMaps?.tileScopeMode,
+    ]);
+    const mapScopeCatalogRef = useRef(mapScopeCatalog);
+    mapScopeCatalogRef.current = mapScopeCatalog;
+
+    const handlePromoteMapScope = useCallback((nextScope: MapTileScopeKind) => {
+        setSettings(prev => ({
+            ...prev,
+            googleMaps: {
+                ...prev.googleMaps,
+                tileScopeMode: nextScope,
+            },
+        }));
+    }, [setSettings]);
+
+    const handleDownloadDonutRing = useCallback((ring: DonutRingGroup) => {
+        let added = 0;
+        for (const cell of ring.tiles) {
+            if (!unlockedDonutCellsRef.current.has(cell.cellKey)) {
+                unlockedDonutCellsRef.current.add(cell.cellKey);
+                added++;
+            }
+        }
+        if (added > 0) {
+            setDonutUnlockEpoch(n => n + 1);
+        }
+    }, []);
+
+    const handleLoadNextAvailableArea = useCallback(() => {
+        const primary = donutPromptRings[0];
+        if (!primary) return;
+        handleDownloadDonutRing(primary);
+    }, [donutPromptRings, handleDownloadDonutRing]);
+
+    const abortOverlayTileDownloads = useCallback(() => {
+        for (const controller of overlayTileAbortsRef.current.values()) controller.abort();
+        overlayTileAbortsRef.current.clear();
+        overlayTileRequestsRef.current.clear();
+        naipTileResumeRef.current = null;
+    }, []);
+
+    const handleStopMapTile = useCallback((key: string) => {
+        const entry = overlayTileLoadsRef.current.get(key);
+        if (!entry || entry.status === 'ready' || entry.status === 'error' || entry.status === 'paused') return;
+        // Freeze the number the badge was showing, not just the bytes that
+        // arrived; the missing share is the time-based estimate for the wait.
+        entry.fraction = displayedTileFraction(entry, Date.now());
+        entry.status = 'paused';
+        const controller = overlayTileAbortsRef.current.get(key);
+        overlayTileAbortsRef.current.delete(key);
+        overlayTileRequestsRef.current.delete(key);
+        controller?.abort();
+        setGoogleOverlayProgress(previous => previous && previous.active
+            ? { ...previous, label: 'Map tile paused — hover the tile to resume' }
+            : previous);
+    }, []);
+
+    const handleResumeMapTile = useCallback((key: string) => {
+        const entry = overlayTileLoadsRef.current.get(key);
+        if (!entry || entry.status !== 'paused') return;
+        const resume = naipTileResumeRef.current;
+        if (!resume) {
+            entry.status = 'queued';
+            return;
+        }
+        entry.status = 'loading';
+        entry.startedAt = Date.now();
+        resume(entry.bbox);
+    }, []);
+
+    useEffect(() => () => {
+        for (const controller of overlayTileAbortsRef.current.values()) controller.abort();
+    }, []);
+
+    useEffect(() => {
+        try {
+            localStorage.setItem(MAP_TILE_DOWNLOADS_STORAGE_KEY, String(mapTileDownloadsEnabled));
+        } catch {
+            // Ignore localStorage failures (private mode / quota).
+        }
+    }, [mapTileDownloadsEnabled]);
+
+    useEffect(() => {
+        if (mapTileDownloadsEnabled) return;
+        // Invalidate any running loader before aborting so its progress
+        // callbacks cannot bring the download overlay back after it is off.
+        googleOverlaySeqRef.current += 1;
+        abortOverlayTileDownloads();
+        overlayTileLoadsRef.current.clear();
+        setDonutPromptRings([]);
+        setGoogleOverlayProgress(null);
+        setGoogleOverlayDiagnostic(null);
+    }, [mapTileDownloadsEnabled, abortOverlayTileDownloads]);
 
     const mapImageryStatus = useMemo<MapImageryStatus>(() => {
+        const primaryArea = donutPromptRings[0];
+        const unitAbbr = getLinearUnitAbbreviation(settings.linearUnits ?? 'usSurveyFoot');
+        const activeBox = mapScopeCatalog.definedAreaBox;
+        const scopeFields = {
+            activeScope: mapScopeCatalog.effectiveScope,
+            availableScopes: mapScopeCatalog.availableScopes,
+            availableAreaTiles: primaryArea?.tiles.length ?? 0,
+            availableAreaScaleLabel: primaryArea ? formatAreaScaleLabel(primaryArea.cellSize, unitAbbr) : undefined,
+            suggestedScopeUpgrade: mapScopeCatalog.suggestedUpgrade,
+            isDefiningArea: isDefiningMapArea,
+            defineAreaStep: isDefiningMapArea ? (defineMapAreaFirstCorner ? ('opposite-corner' as const) : ('first-corner' as const)) : null,
+            definedAreaLabel: activeBox
+                ? formatMapAreaBoxLabel(activeBox, unitAbbr)
+                : null,
+        };
         if (!settings.googleMaps?.enabled) {
-            return { kind: 'disabled', message: 'Map imagery is off.' };
+            return { kind: 'disabled', message: 'Map imagery is off.', ...scopeFields };
         }
         if (!settings.projection?.epsg) {
             return {
                 kind: 'no-projection',
                 message: 'Map imagery needs a project coordinate system. Select a State Plane zone or EPSG code so aerial tiles can be placed on the drawing.',
+                ...scopeFields,
             };
+        }
+        // LandSurv-funded imagery is a Business CAD perk. Say so plainly
+        // instead of showing an idle "pan to load" state that never loads.
+        // A personal Google key only covers the Google providers; NAIP and
+        // the other clearinghouse proxies have no customer-supplied key.
+        const statusMapType = settings.googleMaps?.mapType ?? 'naip';
+        const statusUsesGoogle = statusMapType === 'roadmap' || statusMapType === 'satellite'
+            || statusMapType === 'hybrid' || statusMapType === 'terrain';
+        const statusHasOwnGoogleKey = Boolean(
+            settings.googleMaps?.apiKey?.trim() || settings.userApiKey?.trim(),
+        );
+        if (isMapImageryTrialLocked() && (!statusUsesGoogle || !statusHasOwnGoogleKey)) {
+            return { kind: 'locked', message: MAP_IMAGERY_LOCKED_MESSAGE, ...scopeFields };
+        }
+        if (googleOverlayDiagnostic?.locked) {
+            return { kind: 'locked', message: googleOverlayDiagnostic.message, ...scopeFields };
         }
         if (googleOverlayProgress?.active) {
             return {
@@ -2418,10 +2868,11 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
                 message: googleOverlayProgress.label,
                 completed: googleOverlayProgress.completed,
                 total: googleOverlayProgress.total,
+                ...scopeFields,
             };
         }
         if (googleOverlayDiagnostic?.tone === 'error') {
-            return { kind: 'error', message: googleOverlayDiagnostic.message };
+            return { kind: 'error', message: googleOverlayDiagnostic.message, ...scopeFields };
         }
         if (googleOverlayImage) {
             return {
@@ -2430,15 +2881,27 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
                 source: googleOverlayImage.source,
                 mapType: googleOverlayImage.mapType,
                 tileCount: googleOverlayImage.tiles?.length ?? 1,
+                ...scopeFields,
             };
         }
-        return { kind: 'idle', message: 'Map imagery is on. Pan or zoom to load tiles.' };
+        return { kind: 'idle', message: 'Map imagery is on. Pan or zoom to load tiles.', ...scopeFields };
     }, [
         settings.googleMaps?.enabled,
         settings.projection?.epsg,
         googleOverlayProgress,
         googleOverlayDiagnostic,
         googleOverlayImage,
+        mapScopeCatalog.effectiveScope,
+        mapScopeCatalog.availableScopes,
+        mapScopeCatalog.suggestedUpgrade,
+        mapScopeCatalog.definedAreaBox,
+        isDefiningMapArea,
+        defineMapAreaFirstCorner,
+        settings.linearUnits,
+        settings.googleMaps?.apiKey,
+        settings.googleMaps?.mapType,
+        settings.userApiKey,
+        donutPromptRings,
     ]);
 
     useEffect(() => {
@@ -2454,15 +2917,24 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
             lastOverlayDiagnosticNotificationRef.current = null;
             return;
         }
-        const key = `${googleOverlayDiagnostic.tone}:${googleOverlayDiagnostic.message}`;
+        const rawMsg = googleOverlayDiagnostic.message;
+        const cleanMsg = rawMsg.includes('<html') || rawMsg.includes('NAIP image fetch failed')
+            ? 'Upstream map imagery server had a brief hiccup — tiles will finish loading automatically.'
+            : rawMsg.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+        const key = `${googleOverlayDiagnostic.tone}:${cleanMsg}`;
         if (lastOverlayDiagnosticNotificationRef.current === key) return;
-        lastOverlayDiagnosticNotificationRef.current = key;
-        addNotification({
-            kind: 'map-imagery-overlay',
-            severity: googleOverlayDiagnostic.tone === 'error' ? 'error' : 'warning',
-            title: 'Map Imagery Overlay',
-            message: googleOverlayDiagnostic.message,
-        });
+        // Loading diagnostics can flicker between attempts. Route softly to the
+        // NotificationCenter as non-alarming info only when a condition lingers.
+        const timer = window.setTimeout(() => {
+            lastOverlayDiagnosticNotificationRef.current = key;
+            addNotification({
+                kind: 'map-imagery-overlay',
+                severity: 'info',
+                title: 'Map Imagery',
+                message: cleanMsg,
+            });
+        }, 5000);
+        return () => window.clearTimeout(timer);
     }, [settings.googleMaps?.enabled, googleOverlayDiagnostic, addNotification]);
 
     useEffect(() => {
@@ -2510,6 +2982,11 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
 
 
     const pointMap = useMemo(() => new Map(points.map(p => [p.pointNumber, p])), [points]);
+    /** Survey point lookup for typed commands such as `INVERSE 102 105`. */
+    const findPointByNumber = useCallback((pointNumber: string) => {
+        const point = pointMap.get(pointNumber);
+        return point ? { easting: point.easting, northing: point.northing } : null;
+    }, [pointMap]);
 
     // Decoded raster underlays, cached by id + data URL so panning does not
     // recreate image elements. `rasterUnderlayImages` feeds the draw pass.
@@ -2730,6 +3207,9 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
         requestSketchForDrawing(() => {
         boundaryLinePolylineIdRef.current = mode === 'boundary-line'
             ? createManualBoundaryPolylineId()
+            : null;
+        inclusionPolylineIdRef.current = mode === 'inclusion'
+            ? createInclusionPolylineId()
             : null;
         if (mode === 'aoi') aoiPolylineIdRef.current = createAoiPolylineId();
         const label = mode === 'boundary-line' ? 'BOUNDARY LINE'
@@ -3992,10 +4472,13 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
         modes: Set<OsnapMode>,
         thresholdPx: number,
         anchorPoint?: { easting: number; northing: number } | null,
+        ignoreRunningSnapSwitch = false,
     ): OsnapResult | null => {
         // The global SNAP switch disables running snaps. An inline override is
         // still a deliberate one-pick snap, so it remains available while off.
-        if (!isRunningOsnapsEnabled && !inlineOsnapOverride) return null;
+        // DIST / INVERSE passes `ignoreRunningSnapSwitch`: a survey inverse
+        // between raw cursor positions is meaningless, so it always snaps.
+        if (!isRunningOsnapsEnabled && !inlineOsnapOverride && !ignoreRunningSnapSwitch) return null;
         if (modes.size === 0) return null;
 
         let best: OsnapResult | null = null;
@@ -4015,10 +4498,16 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
         };
 
         const mouseWorld = screenToWorld(screenX, screenY);
-        if (modes.has('endpoint')) {
-            // Only the single nearest survey point can win the endpoint
-            // candidate, so ask the spatial index instead of projecting every
-            // point on every mouse move.
+        // Survey points are the Point (node) snap. Endpoint still covers them so
+        // a legacy running set without Point keeps snapping to shots.
+        const surveyPointMode: OsnapMode | null = modes.has('point')
+            ? 'point'
+            : modes.has('endpoint')
+                ? 'endpoint'
+                : null;
+        if (surveyPointMode) {
+            // Only the single nearest survey point can win, so ask the spatial
+            // index instead of projecting every point on every mouse move.
             const scale = transform.scale;
             if (scale > 0 && thresholdPx > 0) {
                 const nearest = findNearestPointInWorld(
@@ -4027,7 +4516,7 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
                     mouseWorld.northing,
                     thresholdPx / scale,
                 );
-                if (nearest) tryCandidate('endpoint', nearest.easting, nearest.northing, nearest);
+                if (nearest) tryCandidate(surveyPointMode, nearest.easting, nearest.northing, nearest);
             }
         }
         const worldMouseE = mouseWorld.easting;
@@ -4496,6 +4985,27 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
         return best;
     }, [lines, pointMap, points, centerlines, transform, worldToScreen, screenToWorld, boundaryFiles, isRunningOsnapsEnabled, inlineOsnapOverride]);
 
+    /**
+     * Snap for a DIST / INVERSE pick. The command is a measurement between
+     * geometry, so it uses the running snaps unconditionally — including the
+     * Point (survey-shot) snap — even when the SNAP switch is off and even when
+     * the user's running set excludes the geometric modes.
+     */
+    const resolveMeasurePick = useCallback((screenX: number, screenY: number, hoveredSnap: OsnapResult | null): OsnapResult | null => {
+        const activeModes = inlineOsnapOverride
+            ? new Set<OsnapMode>([inlineOsnapOverride])
+            : new Set<OsnapMode>([
+                ...(runningOsnaps.size > 0 ? runningOsnaps : new Set<OsnapMode>(DEFAULT_RUNNING_OSNAPS)),
+                ...MEASURE_SNAP_MODES,
+            ]);
+        const snapped = hoveredSnap || resolveOsnapAtScreen(screenX, screenY, activeModes, 25, null, true);
+        if (snapped) return snapped;
+        const nearest = findNearestSurveyPoint(screenX, screenY, 25, true);
+        return nearest
+            ? { easting: nearest.easting, northing: nearest.northing, mode: 'point', sourcePoint: nearest }
+            : null;
+    }, [inlineOsnapOverride, runningOsnaps, resolveOsnapAtScreen, findNearestSurveyPoint]);
+
     const symbolMatchers = useMemo(() => buildSymbolMatchers(customSymbols), [customSymbols]);
 
     // CAD Manager standards: when a point's field code (or a surveyor alias
@@ -4509,25 +5019,17 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
     // Per-description symbol exclusion: when the user clicks a point in this
     // mode, the point's description (normalized) is added/removed from the set.
     // All points sharing that description have their symbol suppressed, so
-    // disassociating one disassociates the entire group. Persisted to
-    // localStorage so exclusions survive loading a new point set.
+    // disassociating one disassociates the entire group within the current session.
     const SYMBOL_EXCLUSION_STORAGE_KEY = 'landsurv.excludedSymbolDescriptions.v1';
     const [symbolExclusionMode, setSymbolExclusionMode] = useState(false);
     const [excludedSymbolDescriptions, setExcludedSymbolDescriptions] = useState<Set<string>>(() => {
         try {
-            const raw = localStorage.getItem(SYMBOL_EXCLUSION_STORAGE_KEY);
-            if (!raw) return new Set();
-            const arr = JSON.parse(raw);
-            return Array.isArray(arr) ? new Set(arr.filter((s): s is string => typeof s === 'string')) : new Set();
+            localStorage.removeItem(SYMBOL_EXCLUSION_STORAGE_KEY);
         } catch {
-            return new Set();
+            /* ignore */
         }
+        return new Set();
     });
-    useEffect(() => {
-        try {
-            localStorage.setItem(SYMBOL_EXCLUSION_STORAGE_KEY, JSON.stringify([...excludedSymbolDescriptions]));
-        } catch { /* quota / privacy mode — ignore */ }
-    }, [excludedSymbolDescriptions]);
     // Hover tooltip shown while in symbol-exclusion mode: explains why the
     // hovered point's description currently resolves to its symbol (or not).
     const [exclusionHover, setExclusionHover] = useState<{
@@ -6761,6 +7263,21 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
         setTransform({ scale, offsetX, offsetY });
     }, []);
 
+    /** Center the existing zoom level on a world point; used by live replay follow. */
+    const panToWorld = useCallback((easting: number, northing: number, centerFraction = 0.5) => {
+        const container = containerRef.current;
+        if (!container) return;
+        const width = container.clientWidth;
+        const height = container.clientHeight;
+        if (width <= 0 || height <= 0) return;
+        const center = Math.min(1, Math.max(0, centerFraction));
+        setTransform(prev => ({
+            ...prev,
+            offsetX: width * center - easting * prev.scale,
+            offsetY: height / 2 + northing * prev.scale,
+        }));
+    }, []);
+
     const openTextEditorForAnnotation = useCallback((annotation: CanvasTextAnnotation) => {
         const screen = worldToScreen(annotation.x, annotation.y);
         setEditingText({
@@ -6846,9 +7363,161 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
         setRenderRevision(prev => prev + 1);
     }, []);
 
+    const captureMarkupSnapshot = useCallback((strokes: MarkupStroke[]): MarkupSnapshot | null => {
+        const source = canvasRef.current;
+        if (!source) return null;
+        const width = source.clientWidth || source.width;
+        const height = source.clientHeight || source.height;
+        if (!(width > 0) || !(height > 0)) return null;
+
+        const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+        const ratio = Math.min(2, 1536 / Math.max(width, height));
+        const outWidth = Math.max(1, Math.round(width * ratio));
+        const outHeight = Math.max(1, Math.round(height * ratio));
+        const canvas = document.createElement('canvas');
+        canvas.width = outWidth;
+        canvas.height = outHeight;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return null;
+        ctx.fillStyle = '#0d1117';
+        ctx.fillRect(0, 0, outWidth, outHeight);
+        try {
+            ctx.drawImage(source, 0, 0, outWidth, outHeight);
+        } catch {
+            // A tainted or detached canvas still yields a usable ink-only frame.
+        }
+
+        const scaleX = outWidth / width;
+        const scaleY = outHeight / height;
+        const toOut = (point: { easting: number; northing: number }) => {
+            const screen = worldToScreen(point.easting, point.northing);
+            return { x: screen.x * scaleX, y: screen.y * scaleY };
+        };
+
+        for (const stroke of strokes) {
+            if (stroke.points.length === 0) continue;
+            const screen = stroke.points.map(toOut);
+            ctx.save();
+            ctx.lineCap = 'round';
+            ctx.lineJoin = 'round';
+            ctx.beginPath();
+            ctx.moveTo(screen[0].x, screen[0].y);
+            for (let index = 1; index < screen.length; index += 1) ctx.lineTo(screen[index].x, screen[index].y);
+            ctx.strokeStyle = 'rgba(2,6,23,0.55)';
+            ctx.lineWidth = Math.max(2, stroke.widthWorld * Math.abs(transform.scale) * ratio) + 2;
+            ctx.stroke();
+            ctx.strokeStyle = stroke.color;
+            ctx.lineWidth = Math.max(1, stroke.widthWorld * Math.abs(transform.scale) * ratio);
+            ctx.stroke();
+            if (stroke.kind === 'arrow' && screen.length >= 2) {
+                const tip = screen[screen.length - 1];
+                const previous = screen[screen.length - 2];
+                const angle = Math.atan2(tip.y - previous.y, tip.x - previous.x);
+                const size = 12 * ratio;
+                ctx.fillStyle = stroke.color;
+                ctx.beginPath();
+                ctx.moveTo(tip.x, tip.y);
+                ctx.lineTo(tip.x - size * Math.cos(angle - 0.45), tip.y - size * Math.sin(angle - 0.45));
+                ctx.lineTo(tip.x - size * Math.cos(angle + 0.45), tip.y - size * Math.sin(angle + 0.45));
+                ctx.closePath();
+                ctx.fill();
+            }
+            ctx.restore();
+        }
+
+        const viewportDataUrl = canvas.toDataURL('image/png');
+        const inkBounds = strokes.reduce((acc, stroke) => ({
+            minE: Math.min(acc.minE, stroke.bounds.minE),
+            minN: Math.min(acc.minN, stroke.bounds.minN),
+            maxE: Math.max(acc.maxE, stroke.bounds.maxE),
+            maxN: Math.max(acc.maxN, stroke.bounds.maxN),
+        }), { minE: Infinity, minN: Infinity, maxE: -Infinity, maxN: -Infinity });
+
+        let cropDataUrl = viewportDataUrl;
+        let cropSize = { width: outWidth, height: outHeight };
+        let cropWorldBounds = {
+            minE: inkBounds.minE,
+            minN: inkBounds.minN,
+            maxE: inkBounds.maxE,
+            maxN: inkBounds.maxN,
+        };
+        const viewportWorldPadding = 0;
+        if (Number.isFinite(inkBounds.minE) && Number.isFinite(inkBounds.minN)) {
+            const topLeft = worldToScreen(inkBounds.minE, inkBounds.maxN);
+            const bottomRight = worldToScreen(inkBounds.maxE, inkBounds.minN);
+            const minX = Math.min(topLeft.x, bottomRight.x) * scaleX;
+            const maxX = Math.max(topLeft.x, bottomRight.x) * scaleX;
+            const minY = Math.min(topLeft.y, bottomRight.y) * scaleY;
+            const maxY = Math.max(topLeft.y, bottomRight.y) * scaleY;
+            const span = Math.max(maxX - minX, maxY - minY, 1);
+            const pad = span * 0.15;
+            const cropX = Math.max(0, Math.floor(minX - pad));
+            const cropY = Math.max(0, Math.floor(minY - pad));
+            const cropW = Math.min(outWidth - cropX, Math.ceil(maxX - minX + pad * 2));
+            const cropH = Math.min(outHeight - cropY, Math.ceil(maxY - minY + pad * 2));
+            const covered = (maxX - minX) * (maxY - minY) / Math.max(1, outWidth * outHeight);
+            if (cropW > 2 && cropH > 2 && covered <= 0.7) {
+                const longEdge = Math.max(cropW, cropH);
+                const upscale = longEdge < 1024 ? Math.min(2.4, 1024 / longEdge) : 1;
+                const cropCanvas = document.createElement('canvas');
+                cropCanvas.width = Math.round(cropW * upscale);
+                cropCanvas.height = Math.round(cropH * upscale);
+                const cropCtx = cropCanvas.getContext('2d');
+                if (cropCtx) {
+                    cropCtx.fillStyle = '#0d1117';
+                    cropCtx.fillRect(0, 0, cropCanvas.width, cropCanvas.height);
+                    cropCtx.drawImage(canvas, cropX, cropY, cropW, cropH, 0, 0, cropCanvas.width, cropCanvas.height);
+                    cropDataUrl = cropCanvas.toDataURL('image/png');
+                    cropSize = { width: cropCanvas.width, height: cropCanvas.height };
+                    const worldTopLeft = screenToWorld(cropX / scaleX, cropY / scaleY);
+                    const worldBottomRight = screenToWorld((cropX + cropW) / scaleX, (cropY + cropH) / scaleY);
+                    cropWorldBounds = {
+                        minE: Math.min(worldTopLeft.easting, worldBottomRight.easting),
+                        minN: Math.min(worldTopLeft.northing, worldBottomRight.northing),
+                        maxE: Math.max(worldTopLeft.easting, worldBottomRight.easting),
+                        maxN: Math.max(worldTopLeft.northing, worldBottomRight.northing),
+                    };
+                }
+            }
+        }
+        const topLeftWorld = screenToWorld(0, 0);
+        const bottomRightWorld = screenToWorld(width, height);
+        return {
+            viewportDataUrl,
+            cropDataUrl,
+            viewportSize: { width: outWidth, height: outHeight },
+            cropSize,
+            cropWorldBounds: {
+                minE: Math.min(cropWorldBounds.minE, cropWorldBounds.maxE) - viewportWorldPadding,
+                minN: Math.min(cropWorldBounds.minN, cropWorldBounds.maxN) - viewportWorldPadding,
+                maxE: Math.max(cropWorldBounds.minE, cropWorldBounds.maxE) + viewportWorldPadding,
+                maxN: Math.max(cropWorldBounds.minN, cropWorldBounds.maxN) + viewportWorldPadding,
+            },
+            ...(Number.isFinite(topLeftWorld.easting) ? {
+                view: {
+                    scale: transform.scale,
+                    offsetX: transform.offsetX,
+                    offsetY: transform.offsetY,
+                    width,
+                    height,
+                    devicePixelRatio: dpr,
+                    worldBounds: {
+                        minE: Math.min(topLeftWorld.easting, bottomRightWorld.easting),
+                        minN: Math.min(topLeftWorld.northing, bottomRightWorld.northing),
+                        maxE: Math.max(topLeftWorld.easting, bottomRightWorld.easting),
+                        maxN: Math.max(topLeftWorld.northing, bottomRightWorld.northing),
+                    },
+                    rotation: 0,
+                },
+            } : {}),
+        } as MarkupSnapshot & { view?: MarkupViewContext };
+    }, [screenToWorld, transform.offsetX, transform.offsetY, transform.scale, worldToScreen]);
+
     useImperativeHandle(ref, () => ({
         zoomExtents,
+        captureMarkupSnapshot,
         zoomToBbox,
+        panToWorld,
         redraw,
         startTextPlacement,
         startTextEdit,
@@ -7027,22 +7696,41 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
         },
         getMapOverlayTiles: () => {
             const tiles: Array<{ image: CanvasImageSource; bbox: [number, number, number, number]; quad?: WorldQuad; opacity?: number }> = [];
-            if (googleOverlayImage) {
-                const sourceTiles = googleOverlayImage.tiles && googleOverlayImage.tiles.length > 0
-                    ? googleOverlayImage.tiles
-                    : [{ image: googleOverlayImage.image, bbox: googleOverlayImage.bbox, quad: undefined }];
-                for (const t of sourceTiles) {
-                    tiles.push({ image: t.image, bbox: t.bbox, quad: t.quad, opacity: googleOverlayImage.opacity });
-                }
-            } else if (overlayTilesRef.current.length > 0) {
-                for (const t of overlayTilesRef.current) {
-                    tiles.push({ image: t.image, bbox: t.bbox, quad: t.quad, opacity: 0.95 });
+            if (settings.googleMaps?.enabled) {
+                if (googleOverlayImage) {
+                    const sourceTiles = googleOverlayImage.tiles && googleOverlayImage.tiles.length > 0
+                        ? googleOverlayImage.tiles
+                        : [{ image: googleOverlayImage.image, bbox: googleOverlayImage.bbox, quad: undefined }];
+                    for (const t of sourceTiles) {
+                        tiles.push({ image: t.image, bbox: t.bbox, quad: t.quad, opacity: googleOverlayImage.opacity });
+                    }
+                } else if (overlayTilesRef.current.length > 0) {
+                    for (const t of overlayTilesRef.current) {
+                        tiles.push({ image: t.image, bbox: t.bbox, quad: t.quad, opacity: 0.95 });
+                    }
                 }
             }
             for (const w of wmsImages) {
                 tiles.push({ image: w.image, bbox: w.bbox, quad: w.quad, opacity: w.opacity });
             }
             return tiles;
+        },
+        loadAvailableMapArea: () => {
+            handleLoadNextAvailableArea();
+        },
+        startDefineMapAreaPick: () => {
+            setIsDefiningMapArea(true);
+            setDefineMapAreaFirstCorner(null);
+            setDefineMapAreaCursor(null);
+            setTerminalIncoming({
+                text: 'DEFINE MAP AREA: Click the first corner on canvas, then the opposite corner (Esc to cancel)',
+                tone: 'info',
+            });
+        },
+        cancelDefineMapAreaPick: () => {
+            setIsDefiningMapArea(false);
+            setDefineMapAreaFirstCorner(null);
+            setDefineMapAreaCursor(null);
         },
     }));
     
@@ -7103,7 +7791,10 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
         const maxN_view = -(0 - offsetY) / scale;
         const minN_view = -(height - offsetY) / scale;
         const viewBboxArray: [number, number, number, number] = [minE_view, minN_view, maxE_view, maxN_view];
-        const projectCrs = `EPSG:${currentSettings.projection.epsg}`;
+        const projectEpsg = currentSettings.projection.epsg;
+        const projectCrs = projectionProj4Key(projectEpsg);
+        const publicProjectEpsg = authoritativeEpsgForProjection(projectEpsg);
+        const publicProjectCrs = publicProjectEpsg != null ? `EPSG:${publicProjectEpsg}` : 'EPSG:3857';
 
         const activeVisibleLayers = currentActiveWmsLayers.filter(l => l.isVisible);
         if (activeVisibleLayers.length === 0) {
@@ -7112,7 +7803,23 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
         }
 
         const dpr = Math.min(2, window.devicePixelRatio || 1);
-        const tiles = planMapTiles(viewBboxArray, width * dpr, { maxTiles: 24 });
+        const scopeCat = mapScopeCatalogRef.current;
+        const wmsPlan = buildDonutTilePlan(
+            viewBboxArray,
+            width * dpr,
+            {
+                hasConstraint: scopeCat.hasAnyConstraint,
+                intersectsBubble: scopeCat.intersectsActiveBubble,
+                activeEnvelope: scopeCat.activeEnvelope,
+                unlockedCellKeys: unlockedDonutCellsRef.current,
+                intersectsHardLimit: scopeCat.intersectsHardLimit,
+            },
+            { tilePx: 1024, maxViewportCells: 24, maxAutoTiles: 12 },
+        );
+        const tiles = wmsPlan.activeTiles;
+        if (tiles.length === 0) {
+            return;
+        }
 
         type WmsTileJob = { layer: ActiveWmsLayer; service: WmsService; crs: string; url: string; key: string; bbox: [number, number, number, number]; quad?: WorldQuad };
         const jobs: WmsTileJob[] = [];
@@ -7122,8 +7829,9 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
             const layerInfo = service?.layers.find(l => l.name === layer.layerName);
             if (!service || !layerInfo) continue;
 
-            const isProjectCrsSupported = layerInfo.supportedCrs.some(crs => crs.includes(String(currentSettings.projection.epsg)));
-            let requestCrs = projectCrs;
+            const isProjectCrsSupported = publicProjectEpsg != null
+                && layerInfo.supportedCrs.some(crs => crs.includes(String(publicProjectEpsg)));
+            let requestCrs = isProjectCrsSupported ? publicProjectCrs : 'EPSG:3857';
             if (!isProjectCrsSupported) {
                 const fallback = ['EPSG:3857', 'EPSG:4326'].find(crs =>
                     layerInfo.supportedCrs.some(supported => supported.includes(crs.split(':')[1]))
@@ -7194,7 +7902,7 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
             }
         }
 
-        const loaded = await mapWithConcurrency(jobs, 6, async job => {
+        const loaded = await mapWithConcurrency(jobs, 4, async job => {
             if (seq !== wmsSeqRef.current) return null;
             try {
                 const bitmap = await getCachedBitmap(job.key, () => fetchImageBlobViaProxy(job.url));
@@ -7206,13 +7914,15 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
         });
 
         if (seq !== wmsSeqRef.current) return;
-        setWmsImages(loaded.filter((t): t is Exclude<(typeof loaded)[number], null> => t !== null));
-    }, 300), []);
+        const arrivedWms = loaded.filter((t): t is Exclude<(typeof loaded)[number], null> => t !== null);
+        setWmsImages(prev => mergeAndSortTilesCoarseToFine(prev, arrivedWms, 64));
+    }, 380), []);
 
 
     useEffect(() => {
+        if (isPanning) return;
         fetchWmsImages(transform, activeWmsLayers, wmsServices, settings, canvasRef.current);
-    }, [transform, activeWmsLayers, wmsServices, settings, fetchWmsImages]);
+    }, [transform, isPanning, activeWmsLayers, wmsServices, settings, mapScopeCatalog, donutUnlockEpoch, fetchWmsImages]);
 
     const fetchGoogleOverlayImage = useMemo(() => debounce(async (
         currentTransform: typeof transform,
@@ -7221,13 +7931,36 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
     ) => {
         const seq = ++googleOverlaySeqRef.current;
         const gm = currentSettings.googleMaps;
-        if (!canvasElement || !gm?.enabled) {
+        if (!canvasElement) {
+            abortOverlayTileDownloads();
+            overlayTileLoadsRef.current.clear();
+            setDonutPromptRings([]);
             setGoogleOverlayImage(null);
             setGoogleOverlayDiagnostic(null);
             setGoogleOverlayProgress(null);
             return;
         }
+        if (!gm?.enabled) {
+            // Hiding the map is a visibility change, not a cache flush. Keep
+            // the decoded overlay and let any in-flight tiles finish so a quick
+            // off/on reuses the same imagery instead of restarting downloads.
+            setDonutPromptRings([]);
+            setGoogleOverlayDiagnostic(null);
+            setGoogleOverlayProgress(null);
+            return;
+        }
+        if (!mapTileDownloadsEnabledRef.current) {
+            abortOverlayTileDownloads();
+            overlayTileLoadsRef.current.clear();
+            setDonutPromptRings([]);
+            setGoogleOverlayProgress(null);
+            setGoogleOverlayDiagnostic(null);
+            return;
+        }
         if (!currentSettings.projection.epsg) {
+            abortOverlayTileDownloads();
+            overlayTileLoadsRef.current.clear();
+            setDonutPromptRings([]);
             setGoogleOverlayImage(null);
             setGoogleOverlayDiagnostic({
                 tone: 'info',
@@ -7236,26 +7969,103 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
             setGoogleOverlayProgress(null);
             return;
         }
+        // A personal Google key funds its own requests, so it keeps Google
+        // imagery available; the public NAIP/PASDA/State proxies pause with the
+        // trial inference allowance because no customer key can serve them.
+        const usesGoogleProvider = gm.mapType === 'roadmap' || gm.mapType === 'satellite'
+            || gm.mapType === 'hybrid' || gm.mapType === 'terrain';
+        const hasOwnGoogleKey = Boolean(gm.apiKey?.trim() || currentSettings.userApiKey?.trim());
+        if (isMapImageryTrialLocked() && (!usesGoogleProvider || !hasOwnGoogleKey)) {
+            abortOverlayTileDownloads();
+            overlayTileLoadsRef.current.clear();
+            setDonutPromptRings([]);
+            setGoogleOverlayProgress(null);
+            setGoogleOverlayDiagnostic({
+                tone: 'info',
+                locked: true,
+                message: MAP_IMAGERY_LOCKED_MESSAGE,
+            });
+            return;
+        }
+        // Per-tile progress is deliberately NOT cleared here: tiles shared by
+        // consecutive views keep their fraction and start time (see the NAIP
+        // merge below), so panning away and back resumes instead of resetting.
+        // A previous slow/failed attempt must not leave its error banner over
+        // the new download. Clear it as soon as another load starts.
+        setGoogleOverlayDiagnostic(null);
         setGoogleOverlayProgress({ active: true, completed: 0, total: 0, label: 'Preparing map imagery' });
 
         const { scale, offsetX, offsetY } = currentTransform;
-        const { width, height } = canvasElement;
+        const dprView = window.devicePixelRatio || 1;
+        const cssWidth = canvasElement.clientWidth || (canvasElement.width / dprView) || canvasElement.width;
+        const cssHeight = canvasElement.clientHeight || (canvasElement.height / dprView) || canvasElement.height;
         const minEView = (0 - offsetX) / scale;
-        const maxEView = (width - offsetX) / scale;
+        const maxEView = (cssWidth - offsetX) / scale;
         const maxNView = -(0 - offsetY) / scale;
-        const minNView = -(height - offsetY) / scale;
+        const minNView = -(cssHeight - offsetY) / scale;
 
-        const projectCrs = `EPSG:${currentSettings.projection.epsg}`;
+        const clearTransientTileLoads = () => {
+            for (const [k, st] of overlayTileLoadsRef.current.entries()) {
+                if (st.status !== 'paused') overlayTileLoadsRef.current.delete(k);
+            }
+        };
+
+        const projectEpsg = currentSettings.projection.epsg;
+        const projectCrs = projectionProj4Key(projectEpsg);
+        const geographicProject = projectEpsg === 4326;
+        const selectedMapType = gm.mapType ?? 'naip';
+        const resolvedMapType: StaticMapRequest['maptype'] =
+            selectedMapType === 'hybrid'
+                ? ((gm.showLabels ?? true) ? 'hybrid' : 'satellite')
+                : selectedMapType;
+        const pasdaSource = gm.pasdaSource ?? DEFAULT_PASDA_SOURCE;
+        const stateImagerySourceId = gm.stateImagerySourceId ?? 'usgs-naip';
+        const imagerySourceKey = resolvedMapType === 'pasda'
+            ? `pasda:${pasdaSource}`
+            : resolvedMapType === 'state-imagery'
+                ? `state:${stateImagerySourceId}`
+                : resolvedMapType;
+        if (lastOverlaySourceKeyRef.current !== null && lastOverlaySourceKeyRef.current !== imagerySourceKey) {
+            // NAIP, PASDA, and Google tiles use different URLs and extents. Keep
+            // an in-flight request from the previous source out of the new view.
+            abortOverlayTileDownloads();
+            overlayTileLoadsRef.current.clear();
+            overlayTilesRef.current = [];
+            setGoogleOverlayImage(null);
+        }
+        lastOverlaySourceKeyRef.current = imagerySourceKey;
+
+        // Reproject a safe reference window (clamped to the active survey envelope
+        // when zoomed way out past State Plane's Transverse Mercator valid domain)
+        // so extreme zoom-out never triggers NaN singularities, never wipes loaded
+        // survey tiles, and never leaves frozen halos on screen.
+        const scopeCatForProj = mapScopeCatalogRef.current;
+        const refBox: [number, number, number, number] = (() => {
+            const env = scopeCatForProj.activeEnvelope;
+            const viewSpan = Math.max(maxEView - minEView, maxNView - minNView);
+            const maxSafeSpan = geographicProject ? 20 : 1_500_000; // ~280 miles in State Plane ft
+            if (viewSpan > maxSafeSpan && env) {
+                return env;
+            }
+            if (viewSpan > maxSafeSpan) {
+                const ce = (minEView + maxEView) * 0.5;
+                const cn = (minNView + maxNView) * 0.5;
+                const half = maxSafeSpan * 0.5;
+                return [ce - half, cn - half, ce + half, cn + half];
+            }
+            return [minEView, minNView, maxEView, maxNView];
+        })();
+
         let cornersWgs84: Array<[number, number]>;
         try {
             cornersWgs84 = [
-                proj4(projectCrs, 'EPSG:4326', [minEView, minNView]) as [number, number],
-                proj4(projectCrs, 'EPSG:4326', [maxEView, minNView]) as [number, number],
-                proj4(projectCrs, 'EPSG:4326', [maxEView, maxNView]) as [number, number],
-                proj4(projectCrs, 'EPSG:4326', [minEView, maxNView]) as [number, number],
+                proj4(projectCrs, 'EPSG:4326', [refBox[0], refBox[1]]) as [number, number],
+                proj4(projectCrs, 'EPSG:4326', [refBox[2], refBox[1]]) as [number, number],
+                proj4(projectCrs, 'EPSG:4326', [refBox[2], refBox[3]]) as [number, number],
+                proj4(projectCrs, 'EPSG:4326', [refBox[0], refBox[3]]) as [number, number],
             ];
             if (cornersWgs84.some(([lon, latVal]) => !Number.isFinite(lon) || !Number.isFinite(latVal))) {
-                setGoogleOverlayImage(null);
+                clearTransientTileLoads();
                 setGoogleOverlayDiagnostic({
                     tone: 'error',
                     message: 'Map imagery reprojection failed: non-finite coordinates. Verify EPSG and georeferenced point values.',
@@ -7265,7 +8075,7 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
             }
         } catch (e) {
             console.warn('[GoogleOverlay] View reprojection to WGS84 failed:', e);
-            setGoogleOverlayImage(null);
+            clearTransientTileLoads();
             setGoogleOverlayDiagnostic({
                 tone: 'error',
                 message: 'Map imagery reprojection failed. Verify project EPSG and coordinate units.',
@@ -7285,7 +8095,7 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
         const lat = (wgsBbox[1] + wgsBbox[3]) / 2;
         const lng = (wgsBbox[0] + wgsBbox[2]) / 2;
         if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
-            setGoogleOverlayImage(null);
+            clearTransientTileLoads();
             setGoogleOverlayDiagnostic({
                 tone: 'error',
                 message: 'Map imagery is out of range after reprojection. Verify EPSG matches your drawing coordinates.',
@@ -7295,38 +8105,106 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
         }
         const zoom = zoomForBboxWgs84(wgsBbox);
 
-        const selectedMapType = gm.mapType ?? 'naip';
-        const resolvedMapType: StaticMapRequest['maptype'] =
-            selectedMapType === 'hybrid'
-                ? ((gm.showLabels ?? true) ? 'hybrid' : 'satellite')
-                : selectedMapType;
-
-        // ── CRS-native NAIP path ──────────────────────────────────────────
+        // ── CRS-native public imagery path (NAIP / PASDA / State GIS / USGS Topo / 3DEP) ──
         // Request the imagery already reprojected into the project CRS for the
         // exact current view, then draw it 1:1. This removes the zoom-dependent
         // misalignment caused by stretching a geographic (lat/lng) tile onto a
-        // grid-coordinate rectangle. Only NAIP can be reprojected server-side;
-        // Google static tiles stay on the legacy center/zoom path below.
-        if (resolvedMapType === 'naip') {
+        // grid-coordinate rectangle. Google static tiles stay on the legacy
+        // center/zoom path below.
+        if (
+            resolvedMapType === 'naip' ||
+            resolvedMapType === 'pasda' ||
+            resolvedMapType === 'state-imagery' ||
+            resolvedMapType === 'usgs-topo' ||
+            resolvedMapType === 'usgs-3dep-hillshade'
+        ) {
+            const proxyLabel =
+                resolvedMapType === 'pasda'
+                    ? 'PASDA'
+                    : resolvedMapType === 'usgs-topo'
+                        ? 'USGS Topo'
+                        : resolvedMapType === 'usgs-3dep-hillshade'
+                            ? '3DEP Hillshade'
+                            : resolvedMapType === 'state-imagery'
+                                ? 'State GIS'
+                                : 'NAIP';
             const projWidth = maxEView - minEView;
             const projHeight = maxNView - minNView;
             if (!(projWidth > 0) || !(projHeight > 0)) {
+                abortOverlayTileDownloads();
+                overlayTileLoadsRef.current.clear();
                 setGoogleOverlayImage(null);
                 setGoogleOverlayProgress(null);
                 return;
             }
 
-            // Fixed power-of-two tiles in project coordinates: zooming back to an
-            // earlier level asks for the same tiles, which come from the cache.
+            // Fixed power-of-two tiles locked to the current zoom level:
+            // Auto-downloads stay inside the tight survey bubble; outside areas
+            // aggregate into concentric coarse-to-fine donut rings on demand.
             const naipPxWidth = Math.min(canvasElement.width, (canvasElement.clientWidth || canvasElement.width) * 2);
-            const naipTiles = planMapTiles([minEView, minNView, maxEView, maxNView], naipPxWidth, { tilePx: 1024, maxTiles: 16 });
+            const tileRadiusFt = Math.max(0, gm.tileRadiusFt ?? 250);
+            const scopeCat = mapScopeCatalogRef.current;
+            const donutPlan = buildDonutTilePlan(
+                [minEView, minNView, maxEView, maxNView],
+                naipPxWidth,
+                {
+                    hasConstraint: scopeCat.hasAnyConstraint,
+                    intersectsBubble: scopeCat.intersectsActiveBubble,
+                    activeEnvelope: scopeCat.activeEnvelope,
+                    unlockedCellKeys: unlockedDonutCellsRef.current,
+                    intersectsHardLimit: scopeCat.intersectsHardLimit,
+                },
+                {
+                    tilePx: 1024,
+                    maxViewportCells: 25,
+                    maxAutoTiles: 12,
+                    maxDonutRings: 2,
+                    minExp: geographicProject ? -10 : 6,
+                    maxExp: geographicProject ? -1 : 16,
+                },
+            );
+            setDonutPromptRings(donutPlan.donutRings);
+            const naipTiles = donutPlan.activeTiles;
+
+            // Cancel any in-flight tile requests that are no longer part of the
+            // active tight-bubble / unlocked plan so rapid zoom-outs or pans
+            // never clog bandwidth with superseded tiles.
+            const activePlanKeys = new Set(naipTiles.map(t => t.bbox.join(',')));
+            for (const [reqKey, controller] of overlayTileAbortsRef.current.entries()) {
+                if (!activePlanKeys.has(reqKey)) {
+                    const entry = overlayTileLoadsRef.current.get(reqKey);
+                    if (entry && entry.status !== 'paused') {
+                        overlayTileLoadsRef.current.delete(reqKey);
+                    }
+                    overlayTileAbortsRef.current.delete(reqKey);
+                    overlayTileRequestsRef.current.delete(reqKey);
+                    controller.abort();
+                }
+            }
+
+            if (naipTiles.length === 0) {
+                setGoogleOverlayProgress(null);
+                if (donutPlan.donutRings.length === 0) {
+                    setGoogleOverlayDiagnostic({
+                        tone: 'info',
+                        message: `No map tiles are within ${Math.round(tileRadiusFt)} ft of the project bubble. Pan toward the survey or use Load area in the Map menu.`,
+                    });
+                }
+                return;
+            }
             const naipOpacity = gm.opacity ?? 1.0;
-            type NaipTile = { image: HTMLImageElement; bbox: [number, number, number, number]; quad?: WorldQuad; source: 'user-maps' | 'user-gemini' | 'proxy' | 'naip-proxy' };
+            type NaipTile = { image: HTMLImageElement; bbox: [number, number, number, number]; quad?: WorldQuad; source: 'user-maps' | 'user-gemini' | 'proxy' | 'naip-proxy' | 'pasda-proxy' | 'state-imagery-proxy' };
+            const pausedTileError = (): Error => {
+                const error = new Error('Map tile download paused');
+                error.name = 'AbortError';
+                return error;
+            };
 
             const loadNaipTile = async (
                 reqBbox: [number, number, number, number],
                 reqSr: number,
                 extentToProject: boolean,
+                progressKey: string,
             ): Promise<NaipTile> => {
                 const reqW = reqBbox[2] - reqBbox[0];
                 const reqH = reqBbox[3] - reqBbox[1];
@@ -7334,16 +8212,68 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
                 const long = 1024;
                 const outW = aspect >= 1 ? long : Math.max(1, Math.round(long * aspect));
                 const outH = aspect >= 1 ? Math.max(1, Math.round(long / aspect)) : long;
-                const staticMap = await trackTileLoad(() => getStaticMap({
-                    lat,
-                    lng,
-                    width: outW,
-                    height: outH,
-                    maptype: 'naip',
-                    projectedBbox: reqBbox,
-                    sr: reqSr,
-                }));
+                // A view change can re-ask for a tile that is still streaming.
+                // Reuse that request instead of aborting it and starting over.
+                let request = overlayTileRequestsRef.current.get(progressKey);
+                if (!request) {
+                    const controller = new AbortController();
+                    overlayTileAbortsRef.current.get(progressKey)?.abort();
+                    overlayTileAbortsRef.current.set(progressKey, controller);
+                    const created = trackTileLoad(() => getStaticMap({
+                        lat,
+                        lng,
+                        width: outW,
+                        height: outH,
+                        maptype: resolvedMapType,
+                        pasdaSource: resolvedMapType === 'pasda' ? pasdaSource : undefined,
+                        stateImagerySourceId:
+                            resolvedMapType === 'state-imagery' ||
+                            resolvedMapType === 'usgs-topo' ||
+                            resolvedMapType === 'usgs-3dep-hillshade'
+                                ? stateImagerySourceId
+                                : undefined,
+                        projectedBbox: reqBbox,
+                        sr: reqSr,
+                    }, {
+                        geminiKey: currentSettings.userApiKey || undefined,
+                        mapsKey: gm.apiKey || undefined,
+                    }, {
+                        timeoutMs: 60_000,
+                        signal: controller.signal,
+                        onProgress: fraction => {
+                            const entry = overlayTileLoadsRef.current.get(progressKey);
+                            if (!entry || entry.status === 'paused' || entry.status === 'ready') return;
+                            entry.status = 'loading';
+                            entry.fraction = Math.max(entry.fraction, fraction);
+                        },
+                    }));
+                    const cleanupRequest = () => {
+                        if (overlayTileAbortsRef.current.get(progressKey) === controller) {
+                            overlayTileAbortsRef.current.delete(progressKey);
+                        }
+                        if (overlayTileRequestsRef.current.get(progressKey) === created) {
+                            overlayTileRequestsRef.current.delete(progressKey);
+                        }
+                    };
+                    void created.then(cleanupRequest, cleanupRequest);
+                    overlayTileRequestsRef.current.set(progressKey, created);
+                    request = created;
+                }
+                const staticMap = await request;
+                if (overlayTileLoadsRef.current.get(progressKey)?.status === 'paused') throw pausedTileError();
                 const image = await decodeImageCached(staticMap.dataUrl);
+                // Feed the Map panel's downloaded-tiles card even if the
+                // IndexedDB persist write is delayed or unavailable.
+                recordDownloadedMapTile({
+                    key: `live|${resolvedMapType}|${progressKey}`,
+                    at: Date.now(),
+                    bytes: Math.round((staticMap.base64?.length ?? 0) * 0.75),
+                    provider: proxyLabel,
+                    previewUrl: staticMap.dataUrl,
+                    bbox: staticMap.extent ?? reqBbox,
+                    epsg: 3857,
+                });
+                if (overlayTileLoadsRef.current.get(progressKey)?.status === 'paused') throw pausedTileError();
                 let drawBbox: [number, number, number, number] = staticMap.extent ?? reqBbox;
                 let quad: WorldQuad | undefined;
                 if (extentToProject) {
@@ -7367,7 +8297,7 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
             // 27048/27049) with "imageSR parameter is invalid". Request Web
             // Mercator, which it supports for every project, then reproject the
             // returned extent back into project coordinates for drawing.
-            const fetchNaipTile = async (tile: PlannedTile): Promise<NaipTile> => {
+            const fetchNaipTileAttempt = async (tile: PlannedTile, progressKey: string): Promise<NaipTile> => {
                 const [x0, y0, x1, y1] = tile.bbox;
                 const c = [
                     proj4(projectCrs, 'EPSG:3857', [x0, y0]) as [number, number],
@@ -7380,7 +8310,47 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
                 }
                 const xs = c.map(p => p[0]);
                 const ys = c.map(p => p[1]);
-                return loadNaipTile([Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)], 3857, true);
+                return loadNaipTile([Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)], 3857, true, progressKey);
+            };
+
+            // A slow NAIP export used to look like a hard failure: the client
+            // aborted at 20 s and reported an error while USGS was still
+            // rendering. Allow a realistic window, then retry a timed-out tile
+            // once before treating it as failed.
+            const fetchNaipTile = async (tile: PlannedTile): Promise<NaipTile> => {
+                const progressKey = tile.bbox.join(',');
+                const entry = overlayTileLoadsRef.current.get(progressKey);
+                const beginAttempt = (resetFraction: boolean): boolean => {
+                    if (!entry || seq !== googleOverlaySeqRef.current) return false;
+                    // Paused is sticky until Resume: a worker that already
+                    // picked this tile up must not start it back up.
+                    if (entry.status === 'paused') return false;
+                    entry.status = 'loading';
+                    // The displayed percentage ramps with elapsed time, so a
+                    // re-attach must keep the original start: resetting it
+                    // here is what made a resumed tile look like a restart.
+                    if (entry.startedAt <= 0) entry.startedAt = Date.now();
+                    if (resetFraction) entry.fraction = 0;
+                    return true;
+                };
+                if (!beginAttempt(false)) throw pausedTileError();
+                try {
+                    return await fetchNaipTileAttempt(tile, progressKey);
+                } catch (firstError) {
+                    if (seq !== googleOverlaySeqRef.current) throw firstError;
+                    const wasAbort = firstError instanceof Error && firstError.name === 'AbortError';
+                    if (wasAbort) throw firstError;
+                    // A trial lock is final for this view; retrying only burns time.
+                    if (isMapImageryLockedError(firstError)) throw firstError;
+                    // Retry transient upstream hiccups (timeouts, USGS 400 Invalid URL
+                    // scratch-output races, 502s) without resetting the badge so tiles
+                    // finish cleanly instead of raising false alarms.
+                    if (!beginAttempt(false)) throw pausedTileError();
+                    await new Promise(resolve => setTimeout(resolve, 1200));
+                    if (seq !== googleOverlaySeqRef.current) throw firstError;
+                    if (!beginAttempt(false)) throw pausedTileError();
+                    return await fetchNaipTileAttempt(tile, progressKey);
+                }
             };
 
             const arrived: NaipTile[] = [];
@@ -7389,11 +8359,10 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
                 if (seq !== googleOverlaySeqRef.current) return;
                 // Translucent overlays would double-darken where tiles overlap, so only show a full set.
                 if (naipOpacity < 0.99 && !final) return;
-                const freshKeys = new Set(arrived.map(t => t.bbox.join(',')));
-                const kept = naipOpacity >= 0.99
-                    ? overlayTilesRef.current.filter(t => !freshKeys.has(t.bbox.join(',')))
-                    : [];
-                const merged = [...kept, ...arrived].slice(-48);
+                const base = naipOpacity >= 0.99 ? overlayTilesRef.current : [];
+                // Sort coarse-to-fine (largest world cell underneath, sharpest inner cell on top)
+                // so zoomed-out coarse donut rings stay visible beneath while finer tiles refine!
+                const merged = mergeAndSortTilesCoarseToFine(base, arrived, 64);
                 if (merged.length === 0) return;
                 overlayTilesRef.current = merged;
                 const top = merged[merged.length - 1];
@@ -7403,60 +8372,147 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
                     tiles: merged.map(t => ({ image: t.image, bbox: t.bbox, quad: t.quad })),
                     opacity: naipOpacity,
                     source: top.source,
-                    mapType: 'naip',
+                    mapType: resolvedMapType,
                 });
                 setGoogleOverlayDiagnostic(null);
             };
 
             // Six in flight cuts fresh-extent load time roughly in half; each
             // tile is an independent small image request.
+            overlayTileLoadsRef.current = mergeTileLoadStates(naipTiles, overlayTileLoadsRef.current);
             setGoogleOverlayProgress({
                 active: true,
                 completed: 0,
                 total: naipTiles.length,
-                label: `Loading ${naipTiles.length} NAIP tile${naipTiles.length === 1 ? '' : 's'}`,
+                label: `Loading ${naipTiles.length} ${proxyLabel} tile${naipTiles.length === 1 ? '' : 's'}`,
             });
-            let settledNaipTiles = 0;
-            await mapWithConcurrency(naipTiles, 6, async tile => {
+            const updateNaipProgress = (label?: string) => {
                 if (seq !== googleOverlaySeqRef.current) return;
-                try {
-                    arrived.push(await fetchNaipTile(tile));
-                    publishNaip(false);
-                } catch (err) {
-                    lastNaipError = err;
-                } finally {
-                    if (seq === googleOverlaySeqRef.current) {
-                        settledNaipTiles += 1;
-                        setGoogleOverlayProgress({
-                            active: true,
-                            completed: settledNaipTiles,
-                            total: naipTiles.length,
-                            label: 'Loading NAIP imagery',
-                        });
+                let paused = 0;
+                let done = 0;
+                for (const plannedTile of naipTiles) {
+                    const state = overlayTileLoadsRef.current.get(plannedTile.bbox.join(','));
+                    if (state?.status === 'paused') paused += 1;
+                    else if (state?.status === 'ready' || state?.status === 'error') done += 1;
+                }
+                setGoogleOverlayProgress({
+                    active: paused > 0 || done < naipTiles.length,
+                    completed: done,
+                    total: naipTiles.length,
+                    label: paused > 0
+                        ? `${paused} ${proxyLabel} tile${paused === 1 ? '' : 's'} paused — hover to resume`
+                        : label ?? `Loading ${proxyLabel} imagery`,
+                });
+            };
+
+            naipTileResumeRef.current = (bbox) => {
+                if (seq !== googleOverlaySeqRef.current) return;
+                const tile = naipTiles.find(candidate => candidate.bbox.join(',') === bbox.join(','))
+                    ?? { bbox, sizePx: 1024 };
+                const progressKey = tile.bbox.join(',');
+                const entry = overlayTileLoadsRef.current.get(progressKey);
+                if (!entry || entry.status !== 'paused') return;
+                entry.status = 'loading';
+                entry.startedAt = Date.now();
+                void (async () => {
+                    try {
+                        const image = await fetchNaipTile(tile);
+                        const live = overlayTileLoadsRef.current.get(progressKey);
+                        if (live && live.status !== 'paused') live.status = 'ready';
+                        if (seq === googleOverlaySeqRef.current) {
+                            arrived.push(image);
+                            publishNaip(false);
+                        }
+                    } catch (err) {
+                        // An AbortError means the previous attempt was paused
+                        // or replaced; a quick Resume must not be marked failed.
+                        const aborted = err instanceof Error && err.name === 'AbortError';
+                        const live = overlayTileLoadsRef.current.get(progressKey);
+                        if (!aborted && live && live.status !== 'paused') live.status = 'error';
+                        if (!aborted && seq === googleOverlaySeqRef.current) lastNaipError = err;
+                    } finally {
+                        updateNaipProgress();
                     }
+                })();
+            };
+
+            await mapWithConcurrency(naipTiles, 4, async tile => {
+                const progressKey = tile.bbox.join(',');
+                const state = overlayTileLoadsRef.current.get(progressKey);
+                if (seq !== googleOverlaySeqRef.current || state?.status === 'paused') return;
+                try {
+                    const image = await fetchNaipTile(tile);
+                    const live = overlayTileLoadsRef.current.get(progressKey);
+                    if (live && live.status !== 'paused') live.status = 'ready';
+                    if (seq === googleOverlaySeqRef.current) {
+                        arrived.push(image);
+                        publishNaip(false);
+                    }
+                } catch (err) {
+                    const aborted = err instanceof Error && err.name === 'AbortError';
+                    const live = overlayTileLoadsRef.current.get(progressKey);
+                    if (!aborted && live && live.status !== 'paused') live.status = 'error';
+                    if (!aborted && seq === googleOverlaySeqRef.current) lastNaipError = err;
+                } finally {
+                    updateNaipProgress();
                 }
             });
             if (seq !== googleOverlaySeqRef.current) return;
 
-            if (arrived.length === 0) {
-                console.warn('[GoogleOverlay] NAIP overlay fetch failed:', lastNaipError);
-                overlayTilesRef.current = [];
-                setGoogleOverlayImage(null);
+            const pausedTiles = naipTiles.filter(tile =>
+                overlayTileLoadsRef.current.get(tile.bbox.join(','))?.status === 'paused'
+            ).length;
+
+            if (arrived.length === 0 && pausedTiles === 0) {
+                overlayTileLoadsRef.current.clear();
+                console.warn(`[GoogleOverlay] ${proxyLabel} overlay fetch delayed/failed:`, lastNaipError);
                 setGoogleOverlayProgress(null);
-                const detail = lastNaipError instanceof Error && lastNaipError.message ? ` ${lastNaipError.message}` : '';
-                setGoogleOverlayDiagnostic({ tone: 'error', message: `Map imagery fetch failed.${detail}` });
+                // Keep any previously loaded tiles on screen rather than wiping them!
+                setGoogleOverlayDiagnostic(isMapImageryLockedError(lastNaipError)
+                    ? { tone: 'info', locked: true, message: MAP_IMAGERY_LOCKED_MESSAGE }
+                    : {
+                        tone: 'info',
+                        message: 'Some map tiles are taking a moment upstream and will retry as the view updates.',
+                    });
                 return;
             }
-            publishNaip(true);
-            setGoogleOverlayProgress({
-                active: false,
-                completed: naipTiles.length,
-                total: naipTiles.length,
-                label: 'NAIP imagery ready',
-            });
+            if (arrived.length > 0) publishNaip(true);
+            updateNaipProgress(`${proxyLabel} imagery ready`);
             return;
         }
 
+        abortOverlayTileDownloads();
+        const scopeCatStatic = mapScopeCatalogRef.current;
+        const viewBoxStatic: [number, number, number, number] = [minEView, minNView, maxEView, maxNView];
+        const naipPxWidthStatic = Math.min(canvasElement.width, (canvasElement.clientWidth || canvasElement.width) * 2);
+        const staticDonutPlan = buildDonutTilePlan(
+            viewBoxStatic,
+            naipPxWidthStatic,
+            {
+                hasConstraint: scopeCatStatic.hasAnyConstraint,
+                intersectsBubble: scopeCatStatic.intersectsActiveBubble,
+                activeEnvelope: scopeCatStatic.activeEnvelope,
+                unlockedCellKeys: unlockedDonutCellsRef.current,
+                intersectsHardLimit: scopeCatStatic.intersectsHardLimit,
+            },
+            { tilePx: 1024, maxViewportCells: 25, maxAutoTiles: 12, maxDonutRings: 2 },
+        );
+        setDonutPromptRings(staticDonutPlan.donutRings);
+        if (staticDonutPlan.activeTiles.length === 0) {
+            overlayTileLoadsRef.current.clear();
+            setGoogleOverlayProgress(null);
+            return;
+        }
+        const viewportTileKey = 'viewport';
+        overlayTileLoadsRef.current = new Map([[
+            viewportTileKey,
+            {
+                bbox: [minEView, minNView, maxEView, maxNView],
+                fraction: 0,
+                status: 'queued' as const,
+                startedAt: Date.now(),
+            },
+        ]]);
         setGoogleOverlayProgress({ active: true, completed: 0, total: 1, label: 'Requesting satellite imagery' });
         try {
             const staticMap = await getStaticMap(
@@ -7471,7 +8527,17 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
                 {
                     mapsKey: gm.apiKey || undefined,
                     geminiKey: currentSettings.userApiKey || undefined,
-                }
+                },
+                {
+                    timeoutMs: 60_000,
+                    onProgress: fraction => {
+                        if (seq !== googleOverlaySeqRef.current) return;
+                        const entry = overlayTileLoadsRef.current.get(viewportTileKey);
+                        if (!entry) return;
+                        entry.status = 'loading';
+                        entry.fraction = Math.max(entry.fraction, fraction);
+                    },
+                },
             );
 
             const img = await decodeImageCached(staticMap.dataUrl);
@@ -7486,6 +8552,7 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
             const eastings = projectedCorners.map(p => p[0]);
             const northings = projectedCorners.map(p => p[1]);
             if (seq !== googleOverlaySeqRef.current) return;
+            overlayTileLoadsRef.current.clear();
 
             setGoogleOverlayImage({
                 image: img,
@@ -7498,15 +8565,24 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
             setGoogleOverlayProgress({ active: false, completed: 1, total: 1, label: 'Map imagery ready' });
         } catch (e) {
             if (seq !== googleOverlaySeqRef.current) return;
-            console.warn('[GoogleOverlay] fetch failed:', e);
+            console.warn('[GoogleOverlay] fetch delayed/failed:', e);
+            overlayTileLoadsRef.current.clear();
             setGoogleOverlayProgress(null);
-            setGoogleOverlayDiagnostic({ tone: 'error', message: e instanceof Error ? e.message : String(e) });
+            setGoogleOverlayDiagnostic(isMapImageryLockedError(e)
+                ? { tone: 'info', locked: true, message: MAP_IMAGERY_LOCKED_MESSAGE }
+                : {
+                    tone: 'info',
+                    message: 'Map imagery service is responding slowly — tiles will retry automatically.',
+                });
         }
-    }, 200), []);
+    }, 360), [abortOverlayTileDownloads]);
 
     useEffect(() => {
+        // Wait for active pan drags to settle so dragging across a drawing never
+        // queues intermediate viewport tile waves.
+        if (isPanning) return;
         fetchGoogleOverlayImage(transform, settings, canvasRef.current);
-    }, [transform, settings, fetchGoogleOverlayImage]);
+    }, [transform, isPanning, settings, mapScopeCatalog, donutUnlockEpoch, mapTileDownloadsEnabled, fetchGoogleOverlayImage]);
 
     // Auto-fit the view to all points **only on the first non-empty load**, not
     // every time the point count changes. Previous code re-ran on every
@@ -7649,7 +8725,7 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
         const useGpuBasemap = !!gpuBasemap && gpuBasemap.ready;
         const gpuLayers: BasemapLayer[] = [];
         if (gpuBasemap && useGpuBasemap) {
-            if (googleOverlayImage) {
+            if (settings.googleMaps?.enabled && googleOverlayImage) {
                 for (const tile of googleOverlayImage.tiles ?? [{ image: googleOverlayImage.image, bbox: googleOverlayImage.bbox }]) {
                     gpuLayers.push({ source: tile.image, bbox: tile.bbox, quad: tile.quad, opacity: googleOverlayImage.opacity });
                 }
@@ -7669,7 +8745,7 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
         // Filled 2D layers (steep-slope, TIN shading) sit above the GPU canvas, so linework stays on Canvas2D then.
         const gpuLineBatch: GpuLineBatch | null =
             gpuBasemap && useGpuBasemap && !isTinShadingEnabled
-            && !lines.some(l => l.type === 'steep-slope' && l.fillPath && l.fillPath.length >= 3)
+            && !lines.some(l => (l.type === 'steep-slope' || l.type === 'steep-slope-preview') && l.fillPath && l.fillPath.length >= 3)
                 ? gpuBasemap.lineBatch
                 : null;
         gpuLineBatch?.reset();
@@ -7709,7 +8785,7 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
             ctx.drawImage(image, 0, 0, iw, ih);
             ctx.restore();
         };
-        if (googleOverlayImage && !useGpuBasemap) {
+        if (settings.googleMaps?.enabled && googleOverlayImage && !useGpuBasemap) {
             for (const tile of googleOverlayImage.tiles ?? [{ image: googleOverlayImage.image, bbox: googleOverlayImage.bbox }]) {
                 const { image, bbox } = tile;
                 const opacity = googleOverlayImage.opacity;
@@ -8423,10 +9499,47 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
             }
         }
 
+        // Saved Calc take-offs sit above imported hatches and below linework.
+        // Each visible Calc paints its measured rings in its category colour.
+        {
+            for (const calc of calcObjectsRef.current) {
+                if (!calc.visible) continue;
+                const fill = calc.color || '#22d3ee';
+                for (const area of calc.areas) {
+                    if (!area.ring || area.ring.length < 3) continue;
+                    ctx.beginPath();
+                    ctx.moveTo(area.ring[0].x, area.ring[0].y);
+                    for (let i = 1; i < area.ring.length; i += 1) {
+                        ctx.lineTo(area.ring[i].x, area.ring[i].y);
+                    }
+                    ctx.closePath();
+                    for (const hole of area.holes ?? []) {
+                        if (hole.length < 3) continue;
+                        ctx.moveTo(hole[0].x, hole[0].y);
+                        for (let i = 1; i < hole.length; i += 1) {
+                            ctx.lineTo(hole[i].x, hole[i].y);
+                        }
+                        ctx.closePath();
+                    }
+                    ctx.save();
+                    // The associated CAD hatch supplies the fill; the dashed ring
+                    // keeps the take-off boundary legible over the pattern.
+                    ctx.globalAlpha = 0.9;
+                    ctx.strokeStyle = fill;
+                    ctx.lineWidth = Math.max(1.1 * inverseScale, 0.001);
+                    ctx.setLineDash([7 * inverseScale, 4 * inverseScale]);
+                    ctx.stroke();
+                    ctx.restore();
+                }
+            }
+        }
+
         const orderedLines = [...lines].sort((a, b) => {
-            const aSteep = a.type === 'steep-slope' ? 0 : 1;
-            const bSteep = b.type === 'steep-slope' ? 0 : 1;
-            return aSteep - bSteep;
+            // Healed fills first, the pre-cull overlay above them, everything
+            // else (contours, design lines) above the slope shading.
+            const rank = (type: SurveyLine['type']): number =>
+                type === 'steep-slope' ? 0 : type === 'steep-slope-preview' ? 1 : 2;
+            return rank(a.type) - rank(b.type);
         });
 
         // Track cumulative distance per polyline chain so dashed linetypes maintain
@@ -8619,6 +9732,28 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
                     }
                     strokeStyle = paintColor;
                     lineWidth = Math.max(scaledLineWidth * 1.2, minScreenPixelWidth);
+                } else if (line.type === 'steep-slope-preview') {
+                    // Pre-cull overlay: raw band fills at low opacity so the
+                    // healed result underneath stays readable.
+                    if (line.fillPath && line.fillPath.length >= 3) {
+                        const previousAlpha = ctx.globalAlpha;
+                        ctx.beginPath();
+                        ctx.moveTo(line.fillPath[0].x, line.fillPath[0].y);
+                        for (let i = 1; i < line.fillPath.length; i++) {
+                            ctx.lineTo(line.fillPath[i].x, line.fillPath[i].y);
+                        }
+                        ctx.closePath();
+                        ctx.globalAlpha = previousAlpha * 0.38;
+                        ctx.fillStyle = line.color
+                            || (isLightTheme ? 'rgba(239, 68, 68, 0.92)' : 'rgba(248, 113, 113, 0.92)');
+                        ctx.fill();
+                        ctx.globalAlpha = previousAlpha;
+                        return;
+                    }
+                    strokeStyle = line.color
+                        ? `${line.color}ff`
+                        : (isLightTheme ? 'rgba(239, 68, 68, 0.92)' : 'rgba(248, 113, 113, 0.92)');
+                    lineWidth = Math.max(scaledLineWidth * 0.55, minScreenPixelWidth * 0.6);
                 } else if (line.type === 'steep-slope') {
                     const explicitColor = line.color;
                     strokeStyle = explicitColor
@@ -8884,8 +10019,10 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
             };
 
             if (hatches && hatches.length > 0) {
+                const visibleCalcIds = calcVisibleIdsRef.current;
                 for (const ch of hatches) {
                     if (ch.hidden) continue;
+                    if (ch.calcId && !visibleCalcIds.has(ch.calcId)) continue;
                     const resolvedColor = ch.color || layerColors[ch.layer] || '#22d3ee';
                     drawHatchLoops(
                         ch.loops,
@@ -8897,6 +10034,36 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
                         ch.backgroundColor,
                         false,
                         selectedHatchIds.has(ch.id),
+                    );
+                }
+            }
+
+            // Unsaved AREA picks preview their Calc hatch in the summary's
+            // category, skipping areas a saved Calc already owns.
+            const calcDraft = calcDraftRef.current;
+            if (calcDraft.measuring && calcDraft.measurements.length > 0) {
+                const draftMeta = calcCategoryMeta(calcDraft.category);
+                const savedAreaIds = new Set(
+                    calcObjectsRef.current.flatMap(calc => calc.areas.map(area => area.id)),
+                );
+                for (const area of calcDraft.measurements) {
+                    if (savedAreaIds.has(area.id) || !area.ring || area.ring.length < 3) continue;
+                    drawHatchLoops(
+                        [
+                            { vertices: area.ring.map(point => ({ x: point.x, y: point.y })) },
+                            ...(area.holes ?? []).map(hole => ({
+                                vertices: hole.map(point => ({ x: point.x, y: point.y })),
+                                isHole: true,
+                            })),
+                        ],
+                        draftMeta.hatchPattern,
+                        1,
+                        0,
+                        draftMeta.color,
+                        0.3,
+                        undefined,
+                        true,
+                        false,
                     );
                 }
             }
@@ -8935,30 +10102,17 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
                 const center = line.circleCenter || (line.fromPt ? { x: line.fromPt.x, y: line.fromPt.y } : p1Coords);
                 if (!center) return;
 
-                let strokeStyle = resolveCadEntityColor(line, layerColorLookup)
-                    || (isLightTheme ? '#111827' : '#FFFFFF');
-                let lineWidth = scaledLineWidth;
-                let isDashed = false;
-
-                if (line.reference) {
-                    strokeStyle = isLightTheme ? '#6D28D9' : '#C4B5FD';
-                    lineWidth = Math.max(scaledLineWidth * 0.9, minScreenPixelWidth);
-                    isDashed = true;
-                } else if (line.type === 'breakline') {
-                    strokeStyle = '#FF69B4';
-                    lineWidth = Math.max(scaledLineWidth * 1.5, minScreenPixelWidth);
-                } else if (line.type === 'inclusion') {
-                    strokeStyle = '#34D399';
-                    lineWidth = Math.max(scaledLineWidth * 1.5, minScreenPixelWidth);
-                } else if (line.type === 'shrinkwrap-preview') {
-                    strokeStyle = '#A78BFA';
-                    lineWidth = Math.max(scaledLineWidth * 1.5, minScreenPixelWidth);
-                    isDashed = true;
-                } else if (line.type === 'exclusion') {
-                    strokeStyle = '#F87171';
-                    lineWidth = Math.max(scaledLineWidth * 1.5, minScreenPixelWidth);
-                    isDashed = true;
-                }
+                const {
+                    strokeStyle,
+                    lineWidth,
+                    isDashed,
+                } = resolveSurveyLineStroke({
+                    line,
+                    layerColorLookup,
+                    isLightTheme,
+                    scaledLineWidth,
+                    minScreenPixelWidth,
+                });
 
                 ctx.strokeStyle = strokeStyle;
                 ctx.lineWidth = lineWidth;
@@ -9017,27 +10171,20 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
                 return; // Need start point
             }
 
-            // Determine line styling
-            let strokeStyle = resolveCadEntityColor(line, layerColorLookup)
-                || (isLightTheme ? '#111827' : '#FFFFFF');
-            let lineWidth = scaledLineWidth; // Already has minimum applied
-            let isDashed = false;
-
-            if (line.type === 'breakline') {
-                strokeStyle = '#FF69B4'; // Hot Pink
-                lineWidth = Math.max(scaledLineWidth * 1.5, minScreenPixelWidth);
-            } else if (line.type === 'inclusion') {
-                strokeStyle = '#34D399'; // Green-400
-                lineWidth = Math.max(scaledLineWidth * 1.5, minScreenPixelWidth);
-            } else if (line.type === 'shrinkwrap-preview') {
-                strokeStyle = '#A78BFA'; // Violet-400
-                lineWidth = Math.max(scaledLineWidth * 1.5, minScreenPixelWidth);
-                isDashed = true;
-            } else if (line.type === 'exclusion') {
-                strokeStyle = '#F87171'; // Red-400
-                lineWidth = Math.max(scaledLineWidth * 1.5, minScreenPixelWidth);
-                isDashed = true;
-            }
+            // Use the same pen as straight segments. Boundary arcs used to fall
+            // through to the theme's white fallback while their line neighbors
+            // were amber, green, or a layer color.
+            const {
+                strokeStyle,
+                lineWidth,
+                isDashed,
+            } = resolveSurveyLineStroke({
+                line,
+                layerColorLookup,
+                isLightTheme,
+                scaledLineWidth,
+                minScreenPixelWidth,
+            });
 
             ctx.strokeStyle = strokeStyle;
             ctx.lineWidth = lineWidth;
@@ -10819,7 +11966,10 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
             ctx.restore();
         }
 
-        if (activeOsnapPoint && (activeGrip || isPickingOtOrigin || isPickingPolarCenter || drawingMode === 'circle' || drawingMode === 'polygon' || drawingMode === 'rectangle' || isDimensionDrawingMode(drawingMode) || drawingMode === 'add-point' || isLinearDrawingMode(drawingMode))) {
+        // The snap marker must also paint for DIST / INVERSE picks: those run
+        // with drawingMode 'none', so without this the pick snapped in the
+        // background while the canvas showed no proof of it.
+        if (activeOsnapPoint && (isPickingDistance || activeGrip || isPickingOtOrigin || isPickingPolarCenter || drawingMode === 'circle' || drawingMode === 'polygon' || drawingMode === 'rectangle' || isDimensionDrawingMode(drawingMode) || drawingMode === 'add-point' || isLinearDrawingMode(drawingMode))) {
             const sr = 5 * inverseScale;
             ctx.save();
             ctx.strokeStyle = '#FFD700';
@@ -11045,6 +12195,7 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
                 const bfTxE = bf.translationE ?? 0;
                 const bfTxN = bf.translationN ?? 0;
                 const bfRotDeg = bf.rotationDeg ?? 0;
+                const bfBearingLabelMode = bf.bearingLabelMode ?? 'both';
                 const bfFirstPt = lookupPt(bf.calls[0].from);
                 const hasBfTransform = (bfTxE !== 0 || bfTxN !== 0 || bfRotDeg !== 0) && !!bfFirstPt;
                 // Stash for boundary-align hit-testing (un-baked POB + current transform).
@@ -11226,18 +12377,26 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
                     const bToPt   = lookupPt(call.to);
                     if (!bFromPt || !bToPt) return;
                     let bText = call.chordBearing || call.bearing;
-                    // When the user has toggled "Rotated brg" on the active
-                    // boundary in the editor, replace the deed bearing on the
-                    // canvas annotation with the as-drawn (rotated) bearing.
+                    // Canvas bearing-label mode on the active rotated tract:
+                    //  'deed'    → original deed bearing only
+                    //  'rotated' → replace it with the as-drawn bearing
+                    //  'both'    → keep the deed bearing and stack the rotated
+                    //              bearing above it
                     // Geometry rotates CCW (Y-up) by bfRotDeg → compass bearings shift by -bfRotDeg.
-                    if (isActiveBf && showRotatedBearings && bfRotDeg && bText) {
+                    let rotatedBText: string | null = null;
+                    if (bfBearingLabelMode !== 'deed' && bfRotDeg && bText) {
                         const rad = parseBearingToRadians(bText);
                         if (rad !== null) {
-                            bText = formatBearing(rad - (bfRotDeg * Math.PI) / 180);
+                            rotatedBText = formatBearing(rad - (bfRotDeg * Math.PI) / 180);
+                            if (bfBearingLabelMode === 'rotated') bText = rotatedBText;
                         }
                     }
                     const dText = call.arcLength ? `L=${call.arcLength.toFixed(2)}'` : call.distance;
-                    const labelText = [bText, dText].filter(Boolean).join(' / ');
+                    const showBothBearings = bfBearingLabelMode === 'both' && rotatedBText !== null;
+                    const labelText = [
+                        showBothBearings && bText ? `DEED  ${bText}` : bText,
+                        dText,
+                    ].filter(Boolean).join(' / ');
                     if (!labelText) return;
 
                     // Compute label position: arc midpoint for curves, chord midpoint for straights
@@ -11286,10 +12445,22 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
                     ctx.fillStyle = isActiveBf
                         ? 'rgba(96, 165, 250, 0.95)'
                         : 'rgba(255, 180, 50, 0.95)';
-                    const tw = ctx.measureText(labelText).width;
+                    const secondaryText = showBothBearings && rotatedBText ? `AS-DRAWN  ${rotatedBText}` : null;
+                    const tw = Math.max(
+                        ctx.measureText(labelText).width,
+                        secondaryText ? ctx.measureText(secondaryText).width : 0,
+                    );
                     const pad = worldTextHeight * 0.2;
-                    ctx.clearRect(-tw / 2 - pad, -worldTextHeight / 2 - pad, tw + 2 * pad, worldTextHeight + 2 * pad);
+                    const secondaryLineGap = worldTextHeight * 1.35;
+                    const top = secondaryText ? -(secondaryLineGap + worldTextHeight / 2) : -worldTextHeight / 2;
+                    ctx.clearRect(
+                        -tw / 2 - pad,
+                        top - pad,
+                        tw + 2 * pad,
+                        (worldTextHeight / 2 - top) + 2 * pad,
+                    );
                     ctx.fillText(labelText, 0, 0);
+                    if (secondaryText) ctx.fillText(secondaryText, 0, -secondaryLineGap);
                     ctx.restore();
                 });
 
@@ -11335,6 +12506,39 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
                 // Close the outer transform save() started before strokeStyle.
                 ctx.restore();
             });
+        }
+
+        // --- Parcel spotlight: boundary of the record selected in the Parcel Data report ---
+        // Drawn last in the world pass so the halo sits above the parcel linework.
+        const spotlightRings = props.highlightedParcel?.boundary?.rings ?? [];
+        if (spotlightRings.some(ring => ring.vertices.length >= 3)) {
+            const spotNow = Date.now();
+            const spotPulse = 0.55 + 0.45 * Math.sin(spotNow / 380);
+            ctx.save();
+            ctx.lineJoin = 'round';
+            ctx.beginPath();
+            spotlightRings.forEach(ring => {
+                const verts = ring.vertices;
+                if (verts.length < 3) return;
+                ctx.moveTo(verts[0].x, verts[0].y);
+                for (let i = 1; i < verts.length; i++) ctx.lineTo(verts[i].x, verts[i].y);
+                ctx.closePath();
+            });
+            ctx.fillStyle = `rgba(110, 231, 183, ${0.08 + 0.07 * spotPulse})`;
+            ctx.fill('evenodd');
+            ctx.strokeStyle = `rgba(110, 231, 183, ${0.10 + 0.10 * spotPulse})`;
+            ctx.lineWidth = 16 * inverseScale;
+            ctx.stroke();
+            ctx.strokeStyle = isLightTheme ? '#059669' : '#6ee7b7';
+            ctx.lineWidth = Math.max(2 * inverseScale, minScreenPixelWidth * 2);
+            ctx.stroke();
+            ctx.setLineDash([9 * inverseScale, 6 * inverseScale]);
+            ctx.lineDashOffset = -((spotNow / 45) % (15 * inverseScale));
+            ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)';
+            ctx.lineWidth = Math.max(1 * inverseScale, minScreenPixelWidth);
+            ctx.stroke();
+            ctx.setLineDash([]);
+            ctx.restore();
         }
 
         ctx.restore(); // --- End world-space pass ---
@@ -11684,8 +12888,14 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
         // are on screen than labels can usefully distinguish, skip symbols,
         // text, callouts, and hit-boxes. Points collapse into a screen-space
         // dot grid that is painted with one batched fill call.
-        const activeEfficiencyProfile = pointStyleResolver?.defaultEfficiency;
-        const pointEfficiencyEnabled = activeEfficiencyProfile?.enabled ?? settings.pointEfficiencyMode === true;
+        const pointEfficiencyEnabled = settings.pointEfficiencyMode === true;
+        const styleEfficiencyProfile = pointStyleResolver?.defaultEfficiency;
+        // The global switch is authoritative so Settings and the large-import
+        // prompt can turn compression on and off immediately. Point Studio
+        // still supplies the geometry, colors, and thresholds.
+        const activeEfficiencyProfile = pointEfficiencyEnabled && styleEfficiencyProfile
+            ? (styleEfficiencyProfile.enabled ? styleEfficiencyProfile : { ...styleEfficiencyProfile, enabled: true })
+            : undefined;
         const pointCanvasWidth = canvas.clientWidth;
         const pointCanvasHeight = canvas.clientHeight;
         const pointScale = transform.scale;
@@ -12577,6 +13787,74 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
             ctx.restore();
         }
 
+        // Saved Calc area chips: constant-size labels over the tinted rings so a
+        // take-off reads on screen without losing the measured quantity. The
+        // largest area in each Calc also carries the Calc's name tag.
+        if (calcLabelsVisibleRef.current) {
+            ctx.save();
+            ctx.font = '600 10.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            for (const calc of calcObjectsRef.current) {
+                if (!calc.visible) continue;
+                // Anchor the name tag on the largest measurable ring so each
+                // take-off gets exactly one title on the canvas.
+                let anchorIndex = -1;
+                for (let i = 0; i < calc.areas.length; i += 1) {
+                    const candidate = calc.areas[i];
+                    if (!candidate.ring || candidate.ring.length < 3) continue;
+                    if (anchorIndex < 0 || candidate.areaSqFt > calc.areas[anchorIndex].areaSqFt) {
+                        anchorIndex = i;
+                    }
+                }
+                for (const area of calc.areas) {
+                    if (!area.ring || area.ring.length < 3) continue;
+                    // Skip labels whose region is too small on screen to hold them.
+                    if (area.areaSqFt * transform.scale * transform.scale < 1200) continue;
+                    const center = calcAreaLabelPoint(area);
+                    if (!center) continue;
+                    const screenPoint = worldToScreen(center.x, center.y);
+                    if (
+                        screenPoint.x < -80
+                        || screenPoint.y < -30
+                        || screenPoint.x > logicalWidth + 80
+                        || screenPoint.y > logicalHeight + 30
+                    ) {
+                        continue;
+                    }
+                    const text = `${formatCalcNumber(area.areaSqFt, 0)} SF`;
+                    const width = ctx.measureText(text).width + 8;
+                    const height = 15;
+                    const left = screenPoint.x - width / 2;
+                    const top = screenPoint.y - height / 2;
+                    ctx.fillStyle = isLightTheme ? 'rgba(255,255,255,0.9)' : 'rgba(3,9,16,0.8)';
+                    ctx.fillRect(left, top, width, height);
+                    ctx.strokeStyle = calc.color || '#22d3ee';
+                    ctx.lineWidth = 1;
+                    ctx.strokeRect(left + 0.5, top + 0.5, width - 1, height - 1);
+                    ctx.fillStyle = isLightTheme ? '#0f172a' : '#e2e8f0';
+                    ctx.fillText(text, screenPoint.x, screenPoint.y + 0.5);
+
+                    if (area !== calc.areas[anchorIndex]) continue;
+                    const rawName = calc.name.trim();
+                    if (!rawName) continue;
+                    const countSuffix = calc.areas.length > 1 ? ` · ${calc.areas.length} AREAS` : '';
+                    const fullName = `${rawName}${countSuffix}`.toUpperCase();
+                    const nameText = fullName.length > 42 ? `${fullName.slice(0, 40)}…` : fullName;
+                    const nameWidth = ctx.measureText(nameText).width + 10;
+                    const nameHeight = 16;
+                    const nameLeft = screenPoint.x - nameWidth / 2;
+                    const above = top - nameHeight - 4;
+                    const nameTop = above >= 2 ? above : top + height + 4;
+                    ctx.fillStyle = calc.color || '#22d3ee';
+                    ctx.fillRect(nameLeft, nameTop, nameWidth, nameHeight);
+                    ctx.fillStyle = '#04121c';
+                    ctx.fillText(nameText, screenPoint.x, nameTop + nameHeight / 2 + 0.5);
+                }
+            }
+            ctx.restore();
+        }
+
         if (gpuBasemap && useGpuBasemap) {
             gpuBasemap.render(gpuLayers, {
                 width: logicalWidth,
@@ -12593,7 +13871,7 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
         }
 
         ctx.restore(); // --- End screen-space pass ---
-    }, [transform, renderRevision, points, lines, centerlines, customSymbols, pointLayers, attributeScale, lineLabelScale, lineThickness, contourLabelScale, settings, pointStyleResolver, pointListIdByPointNumber, getSymbolForPoint, getAnnotationForPoint, customAnnotations, annotationScale, offlineMapAreas, contourLabels, contourLabelSlide, props.streetLabels, parcelLabels, mapAreaLabels, props.parcelLabelFormatter, props.parcelCadTextStyles, annotationCategories, pointMap, drawingMode, rectangleFirstCorner, isOffsetMode, offsetTargetId, polylinePoints, polylineArcMode, polylineFixedRadius, polylineTangentExit, projectedPosition, googleOverlayImage, wmsImages, offlineImages, isDeletingLines, isTrimmingLines, trimHoverPreview, trimFence, deedMetadata, activeAgent, props.ownerNameOffset, props.deedMetadataOffset, dimensions, dimensionScale, symbolScale, dimP1, dimP2, dimPreviewMouse, dimSnapPoint, activeOsnapPoint, selectedLineIds, selectedHatchIds, selectedCenterlineIds, selectedPointNumbers, tinSurfaces, isTinShadingEnabled, boundaryFiles, activeBoundaryFileId, showRotatedBearings, agentAnnotMode, hoveredShrinkwrapPn, props.shrinkwrapSourcePns, props.shrinkwrapAddPns, props.shrinkwrapExcludedPns, props.pendingDeletePointNumbers, freehandStroke, floodRings, boundaryAlignMovable, boundaryAlignTarget, isGridVisible, worldToScreen, circleCenter, circleSizeParam, typedCircleValue, circleSubMode, polygonCenter, polygonSides, typedPolygonDiameter, ttrStep, ttrEntity1, ttrEntity2, ttrHoverEntity, solveTtrCircle, activeGrip, hoveredGrip, getGripsForSelectedLines, isPickingPolarCenter, layerColors, layerLinetypeMap, hatches, selectedHatchId, hatchHoverRegion, hatchPatternName, hatchScale, hatchAngleDeg, hatchColor, hatchOpacity, cadStandard, textAnnotations, annotationTextStyles, activeTextStyleName, selectedTextAnnotationId, editingText?.id, rasterUnderlays, selectedRasterUnderlayId, rasterUnderlayImages, offsetSelectionIds, mendPickActive, mendPickPreview]);
+    }, [transform, renderRevision, points, lines, centerlines, customSymbols, pointLayers, attributeScale, lineLabelScale, lineThickness, contourLabelScale, settings, pointStyleResolver, pointListIdByPointNumber, getSymbolForPoint, getAnnotationForPoint, customAnnotations, annotationScale, offlineMapAreas, contourLabels, contourLabelSlide, props.streetLabels, parcelLabels, mapAreaLabels, props.parcelLabelFormatter, props.parcelCadTextStyles, annotationCategories, props.highlightedParcel, pointMap, drawingMode, rectangleFirstCorner, isOffsetMode, offsetTargetId, polylinePoints, polylineArcMode, polylineFixedRadius, polylineTangentExit, projectedPosition, googleOverlayImage, wmsImages, offlineImages, isDeletingLines, isTrimmingLines, trimHoverPreview, trimFence, deedMetadata, activeAgent, props.ownerNameOffset, props.deedMetadataOffset, dimensions, dimensionScale, symbolScale, dimP1, dimP2, dimPreviewMouse, dimSnapPoint, isPickingDistance, activeOsnapPoint, selectedLineIds, selectedHatchIds, selectedCenterlineIds, selectedPointNumbers, tinSurfaces, isTinShadingEnabled, boundaryFiles, activeBoundaryFileId, agentAnnotMode, hoveredShrinkwrapPn, props.shrinkwrapSourcePns, props.shrinkwrapAddPns, props.shrinkwrapExcludedPns, props.pendingDeletePointNumbers, freehandStroke, floodRings, boundaryAlignMovable, boundaryAlignTarget, isGridVisible, worldToScreen, circleCenter, circleSizeParam, typedCircleValue, circleSubMode, polygonCenter, polygonSides, typedPolygonDiameter, ttrStep, ttrEntity1, ttrEntity2, ttrHoverEntity, solveTtrCircle, activeGrip, hoveredGrip, getGripsForSelectedLines, isPickingPolarCenter, layerColors, layerLinetypeMap, hatches, selectedHatchId, hatchHoverRegion, hatchPatternName, hatchScale, hatchAngleDeg, hatchColor, hatchOpacity, cadStandard, textAnnotations, annotationTextStyles, activeTextStyleName, selectedTextAnnotationId, editingText?.id, rasterUnderlays, selectedRasterUnderlayId, rasterUnderlayImages, offsetSelectionIds, mendPickActive, mendPickPreview]);
 
     // Throttled draw using requestAnimationFrame to prevent flickering during rapid updates
     const scheduleDraw = useCallback(() => {
@@ -12617,6 +13895,26 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
         scheduleDraw();
     }, [draw, scheduleDraw]);
 
+    // Calc visibility lives in a module store; mirror it into the draw ref and
+    // repaint immediately so Show/Hide is reflected on the canvas.
+    useEffect(() => {
+        const visibleCalcs = calcsVisibleAtTimelineCursor(
+            calcStoreSnapshot.calcs,
+            timeline?.document,
+        );
+        calcObjectsRef.current = visibleCalcs;
+        calcVisibleIdsRef.current = new Set(
+            visibleCalcs.filter(calc => calc.visible).map(calc => calc.id),
+        );
+        calcLabelsVisibleRef.current = calcStoreSnapshot.showLabels;
+        calcDraftRef.current = {
+            measuring: calcStoreSnapshot.measuring,
+            category: calcStoreSnapshot.draftCategory,
+            measurements: calcStoreSnapshot.currentMeasurements,
+        };
+        scheduleDraw();
+    }, [calcStoreSnapshot, timeline?.document, scheduleDraw]);
+
     // Keep re-drawing while pending-delete points are on screen so the red
     // halo actually pulses instead of freezing on a single frame.
     useEffect(() => {
@@ -12630,6 +13928,36 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
         const raf = requestAnimationFrame(tick);
         return () => { alive = false; cancelAnimationFrame(raf); };
     }, [props.pendingDeletePointNumbers, scheduleDraw]);
+
+    // Keep re-drawing while a parcel report selection is spotlighted so its halo
+    // breathes instead of freezing on one frame. Gated to roughly 12 fps.
+    useEffect(() => {
+        if (!props.highlightedParcel?.boundary?.rings?.length) return;
+        let alive = true;
+        let lastFrame = 0;
+        const tick = (now: number) => {
+            if (!alive) return;
+            if (now - lastFrame > 80) {
+                lastFrame = now;
+                scheduleDraw();
+            }
+            requestAnimationFrame(tick);
+        };
+        const raf = requestAnimationFrame(tick);
+        return () => { alive = false; cancelAnimationFrame(raf); };
+    }, [props.highlightedParcel, scheduleDraw]);
+
+    // Picking parcel linework on the map focuses that record in Parcel Data.
+    useEffect(() => {
+        if (!props.onParcelSelectionChange || selectedLineIds.size === 0) return;
+        for (const pickedId of selectedLineIds) {
+            const line = lines.find(l => (l.id || `${l.from}-${l.to}`) === pickedId);
+            if (line?.parcelId) {
+                props.onParcelSelectionChange(line.parcelId);
+                return;
+            }
+        }
+    }, [selectedLineIds, lines, props.onParcelSelectionChange]);
     
     // Cleanup animation frame on unmount
     useEffect(() => {
@@ -13290,8 +14618,8 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
     // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [selectedEntityCount, stopInteractiveTransforms]);
 
-    /** Interactive DIST: two snapped canvas picks, no prompt widget. */
-    const startDistanceMode = useCallback(() => {
+    /** Interactive DIST / INVERSE: two snapped canvas picks, no prompt widget. */
+    const startMeasurePickMode = useCallback((kind: 'distance' | 'inverse') => {
         stopInteractiveTransforms();
         setPendingSelectionCommand(null);
         setDrawingMode('none');
@@ -13313,15 +14641,22 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
         clearOffsetPreview();
         setIsSelectionMode(false);
         setIsBoxSelectMode(false);
+        setMeasurePickKind(kind);
         setIsPickingDistance(true);
         setDistancePickStart(null);
         setTerminalIncoming({
-            text: 'DIST: Pick the first point, then the second [Esc to cancel]',
+            text: kind === 'inverse'
+                ? 'INVERSE: Pick the first point, then the second [Esc to cancel]'
+                : 'DIST: Pick the first point, then the second [Esc to cancel]',
             tone: 'info',
         });
     // clearOffsetPreview may be declared later in the body.
     // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [stopInteractiveTransforms]);
+
+    const startDistanceMode = useCallback(() => startMeasurePickMode('distance'), [startMeasurePickMode]);
+    /** INVERSE (II / toolbar): the same two picks, reported as bearing + distance. */
+    const startInverseMode = useCallback(() => startMeasurePickMode('inverse'), [startMeasurePickMode]);
 
     /** Interactive MOVE: snapped base point, then snapped destination. */
     const startMoveMode = useCallback(() => {
@@ -13506,6 +14841,7 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
             setPolylineRadiusInput('');
             setTypedSegmentLength('');
             boundaryLinePolylineIdRef.current = null;
+            inclusionPolylineIdRef.current = null;
             setTerminalIncoming({ text: `${chainLabel}: removed the start point — pick a new start point`, tone: 'info' });
             requestAnimationFrame(() => drawRef.current?.());
             return true;
@@ -13694,6 +15030,7 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
             lastSegmentWasCurveRef.current = false;
             clearMendPick();
             boundaryLinePolylineIdRef.current = null;
+            inclusionPolylineIdRef.current = null;
             setTypedSegmentLength('');
             setPolylineFixedRadius(null);
             setPolylineRadiusPrompt(false);
@@ -13721,7 +15058,241 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
         return true;
     }, [clearMendPick, isCircleLine, makeTempWorldPoint, resolveLineEndpoints]);
 
+    /** Add one measured region to the running AREA summary. */
+    const addAreaMeasurementItem = useCallback((item: AreaMeasurementItem | null): 'added' | 'duplicate' | 'invalid' => {
+        if (!item) return 'invalid';
+        const key = areaMeasurementKey(item);
+        if (areaMeasureItems.some(existing => areaMeasurementKey(existing) === key)) return 'duplicate';
+        setAreaMeasureItems(prev => [...prev, item]);
+        setIsAreaSummaryOpen(true);
+        return 'added';
+    }, [areaMeasureItems]);
+
+    const removeAreaMeasurement = useCallback((id: string) => {
+        setAreaMeasureItems(prev => prev.filter(item => item.id !== id));
+    }, []);
+
+    const clearAreaMeasurement = useCallback(() => {
+        setAreaMeasureItems([]);
+        setIsAreaSummaryOpen(true);
+        setTerminalIncoming({
+            text: isAreaMeasureMode
+                ? 'AREA: Summary cleared — click another closed area or select a closed object [Esc to cancel].'
+                : 'AREA: Summary cleared.',
+            tone: 'info',
+        });
+    }, [isAreaMeasureMode]);
+
+    const closeAreaSummary = useCallback(() => {
+        setIsAreaMeasureMode(false);
+        setIsAreaSummaryOpen(false);
+        setAreaMeasureItems([]);
+        closeA2UISurface(AREA_SUMMARY_SURFACE_KEY);
+    }, []);
+
+    /** Finish the interactive AREA session and keep the summary on screen. */
+    const finishAreaMeasure = useCallback(() => {
+        setIsAreaMeasureMode(false);
+        if (areaMeasureItems.length === 0) {
+            setIsAreaSummaryOpen(false);
+            setTerminalIncoming({
+                text: 'AREA: No closed area measured. Select a closed object or click inside a closed polyline.',
+                tone: 'info',
+            });
+            setCommandFocusRequest(n => n + 1);
+            return;
+        }
+        const total = areaMeasureItems.reduce((sum, item) => sum + item.areaSqFt, 0);
+        setIsAreaSummaryOpen(true);
+        setTerminalIncoming({
+            text: `AREA: ${areaMeasureItems.length} ${areaMeasureItems.length === 1 ? 'area' : 'areas'} · ${Math.round(total).toLocaleString('en-US')} sq ft (${(total / 43560).toFixed(2)} ac) — summary panel open.`,
+            tone: 'ok',
+        });
+        setCommandFocusRequest(n => n + 1);
+        requestAnimationFrame(() => drawRef.current?.());
+    }, [areaMeasureItems]);
+
+    const cancelAreaMeasure = useCallback(() => {
+        setIsAreaMeasureMode(false);
+        setIsAreaSummaryOpen(false);
+        setAreaMeasureItems([]);
+        closeA2UISurface(AREA_SUMMARY_SURFACE_KEY);
+        setTerminalIncoming({ text: 'AREA: Cancelled', tone: 'info' });
+        setCommandFocusRequest(n => n + 1);
+    }, []);
+
+    /** Bring the Calc tool-shelf tab forward without saving anything. */
+    const openCalcPanel = useCallback(() => {
+        window.dispatchEvent(new CustomEvent('landsurv:panel-alert', { detail: { panelId: 'calc' } }));
+    }, []);
+
+    /** Save the current AREA rows as a persistent Calc take-off. */
+    const saveAreaAsCalc = useCallback((category: CalcCategory) => {
+        const calc = calcStore.createFromMeasurements({ measurements: areaMeasureItems, category });
+        if (!calc) {
+            setTerminalIncoming({ text: 'CALC: Measure at least one closed area first.', tone: 'info' });
+            return;
+        }
+        setTerminalIncoming({
+            text: `CALC: Saved ${calc.name} — ${calc.areas.length} ${calc.areas.length === 1 ? 'area' : 'areas'}. Open the Calc panel to rename it, set its category, or push it to the sheet.`,
+            tone: 'ok',
+        });
+        openCalcPanel();
+    }, [areaMeasureItems, openCalcPanel]);
+
+    /** Pop the canvas dialog out as a floating A2UI surface. */
+    const openAreaSummaryPopOut = useCallback(() => {
+        openAreaSummarySurface({
+            onClose: closeAreaSummary,
+            onFinish: finishAreaMeasure,
+            onClear: clearAreaMeasurement,
+            onRemove: removeAreaMeasurement,
+            onSaveAsCalc: saveAreaAsCalc,
+            onOpenCalc: openCalcPanel,
+        });
+    }, [closeAreaSummary, finishAreaMeasure, clearAreaMeasurement, removeAreaMeasurement, saveAreaAsCalc, openCalcPanel]);
+
+    // Keep the floating summary bound to the live session: handlers close over
+    // the current rows, so refresh its content whenever the AREA state changes.
+    useEffect(() => {
+        if (!areaSummarySurfaceOpen) return;
+        openAreaSummarySurface({
+            onClose: closeAreaSummary,
+            onFinish: finishAreaMeasure,
+            onClear: clearAreaMeasurement,
+            onRemove: removeAreaMeasurement,
+            onSaveAsCalc: saveAreaAsCalc,
+            onOpenCalc: openCalcPanel,
+        });
+    }, [areaSummarySurfaceOpen, closeAreaSummary, finishAreaMeasure, clearAreaMeasurement, removeAreaMeasurement, saveAreaAsCalc, openCalcPanel]);
+
+    /**
+     * Start an AutoCAD-style AREA session. Existing closed selections become
+     * the first rows; the canvas then accepts more object selections or
+     * internal-point picks until Enter finishes the summary.
+     */
+    const beginAreaMeasure = useCallback((): CommandResult => {
+        // Surface Calc with the AREA session so measured areas are one save
+        // away instead of hidden behind a tool-shelf lookup.
+        if (!isAreaMeasureMode) openCalcPanel();
+        const selectedLines = getSelectedLineEntities().map(entity => ({
+            ...entity.line,
+            fromPt: { x: entity.ends.p1.x, y: entity.ends.p1.y, z: 0 },
+            toPt: { x: entity.ends.p2.x, y: entity.ends.p2.y, z: 0 },
+        }));
+        const selectedItems = measureSelectedAreaItems({
+            selectedLines,
+            lines,
+            points,
+            boundaryFiles,
+        });
+
+        setDrawingMode('none');
+        setIsSelectionMode(false);
+        setIsBoxSelectMode(false);
+        setPendingSelectionCommand(null);
+        setIsTrimmingLines(false);
+        setIsExtendingLines(false);
+        setIsDeletingLines(false);
+        setIsAreaMeasureMode(true);
+        setAreaMeasureItems(selectedItems);
+        setIsAreaSummaryOpen(selectedItems.length > 0);
+
+        if (selectedItems.length > 0) {
+            const total = selectedItems.reduce((sum, item) => sum + item.areaSqFt, 0);
+            const message = `AREA: ${selectedItems.length} ${selectedItems.length === 1 ? 'area' : 'areas'} from the current selection · ${Math.round(total).toLocaleString('en-US')} sq ft. Click inside another area or select a closed object [Enter to finish · Esc to cancel].`;
+            setTerminalIncoming({ text: message, tone: 'ok' });
+            setCommandFocusRequest(n => n + 1);
+            return { status: 'ok', message };
+        }
+
+        const message = 'AREA: Click inside a closed polyline, or click a closed object. Each pick is added to the summary; press Enter when finished [Esc to cancel].';
+        setTerminalIncoming({ text: message, tone: 'ok' });
+        setCommandFocusRequest(n => n + 1);
+        return { status: 'ok', message };
+    }, [boundaryFiles, getSelectedLineEntities, isAreaMeasureMode, lines, openCalcPanel, points]);
+
+    /** AREA / A: interactive multi-area session, or a direct named scope. */
+    const measureAreaCommand = useCallback((scope: AreaCommandScope = 'auto'): CommandResult => {
+        if (scope === 'auto') return beginAreaMeasure();
+
+        const activeAoi = (aoiBoundaries ?? []).find(boundary => boundary.id === activeAoiBoundaryId) ?? null;
+        const activeInclusion = (inclusionBoundaries ?? []).find(
+            boundary => boundary.id === activeInclusionBoundaryId,
+        ) ?? null;
+        const container = containerRef.current;
+        const viewCenter = container
+            ? screenToWorld(container.clientWidth / 2, container.clientHeight / 2)
+            : null;
+        const result = measureAreaLocally({
+            scope,
+            selectedLines: getSelectedLineEntities().map(entity => ({
+                ...entity.line,
+                fromPt: { x: entity.ends.p1.x, y: entity.ends.p1.y, z: 0 },
+                toPt: { x: entity.ends.p2.x, y: entity.ends.p2.y, z: 0 },
+            })),
+            lines,
+            points,
+            boundaryFiles,
+            activeBoundaryFileId: activeBoundaryFileId ?? null,
+            activeInclusion: activeAoi ?? activeInclusion,
+            inclusionBoundaries,
+            viewCenter,
+        });
+        if (!result.ok) {
+            return { status: 'error', message: result.message };
+        }
+
+        setIsAreaMeasureMode(false);
+        setAreaMeasureItems(result.items.map(item =>
+            result.items.length === 1 ? { ...item, label: result.label } : item,
+        ));
+        setIsAreaSummaryOpen(true);
+        return {
+            status: 'ok',
+            message: `AREA: ${result.message.replace(/\*\*/g, '').replace(/\n+/g, ' · ')}`,
+        };
+    }, [
+        activeAoiBoundaryId, activeBoundaryFileId, activeInclusionBoundaryId, aoiBoundaries,
+        beginAreaMeasure, boundaryFiles, getSelectedLineEntities, inclusionBoundaries, lines, points, screenToWorld,
+    ]);
+
+    // AREA owns Enter/Escape while its pick session is live. Capture at the
+    // window so the command line's normal key handling does not also run.
+    useEffect(() => {
+        if (!isAreaMeasureMode) return;
+        const handleAreaKey = (event: KeyboardEvent) => {
+            const target = event.target as HTMLElement | null;
+            const tag = target?.tagName;
+            const isTextInput = tag === 'INPUT' || tag === 'TEXTAREA' || !!target?.isContentEditable;
+            if (isTextInput && event.key !== 'Enter' && event.key !== 'Escape') return;
+            if (isTextInput) {
+                const typedValue =
+                    tag === 'INPUT' || tag === 'TEXTAREA'
+                        ? (target as HTMLInputElement | HTMLTextAreaElement).value
+                        : target?.textContent ?? '';
+                // Let a real command run; an empty command line means Enter
+                // finishes the AREA session instead of submitting nothing.
+                if (typedValue.trim().length > 0) return;
+            }
+            if (event.key === 'Enter') {
+                event.preventDefault();
+                event.stopImmediatePropagation();
+                finishAreaMeasure();
+            } else if (event.key === 'Escape') {
+                event.preventDefault();
+                event.stopImmediatePropagation();
+                cancelAreaMeasure();
+            }
+        };
+        window.addEventListener('keydown', handleAreaKey, true);
+        return () => window.removeEventListener('keydown', handleAreaKey, true);
+    }, [cancelAreaMeasure, finishAreaMeasure, isAreaMeasureMode]);
+
     const handleKeyDown = useCallback((e: KeyboardEvent) => {
+        // Markup Pen owns the keyboard while armed (Esc / Ctrl+Z / P-L-A-E are
+        // handled by the overlay). Do not let CAD shortcuts fire underneath ink.
+        if (markupArmedRef.current) return;
         const target = e.target as HTMLElement | null;
         const tag = target?.tagName;
         const isTextInput = tag === 'INPUT' || tag === 'TEXTAREA' || !!target?.isContentEditable;
@@ -13772,6 +15343,14 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
             clearMendPick();
             setTerminalIncoming({ text: 'MEND: Cancelled — continue the line/arc chain', tone: 'info' });
             requestAnimationFrame(() => drawRef.current?.());
+            return;
+        }
+        if (e.key === 'Escape' && !isTextInput && isDefiningMapAreaRef.current) {
+            e.preventDefault();
+            setIsDefiningMapArea(false);
+            setDefineMapAreaFirstCorner(null);
+            setDefineMapAreaCursor(null);
+            setTerminalIncoming({ text: 'DEFINE MAP AREA: Cancelled', tone: 'info' });
             return;
         }
         if (e.key === 'Escape' && !isTextInput && coordinatePickRef.current) {
@@ -13896,7 +15475,7 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
             e.preventDefault();
             stopInteractiveTransforms();
             setCommandFocusRequest(n => n + 1);
-            setTerminalIncoming({ text: 'DIST: Cancelled', tone: 'info' });
+            setTerminalIncoming({ text: `${measurePickKind === 'inverse' ? 'INVERSE' : 'DIST'}: Cancelled`, tone: 'info' });
             return;
         }
         if (e.key === 'Escape' && activeCommandPrompt) {
@@ -14418,9 +15997,11 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
                     layer: activeDrawingLayer || undefined,
                     polylineId: drawingMode === 'boundary-line'
                         ? (boundaryLinePolylineIdRef.current ??= createManualBoundaryPolylineId())
-                        : drawingMode === 'aoi'
-                            ? (aoiPolylineIdRef.current ??= createAoiPolylineId())
-                            : undefined,
+                        : drawingMode === 'inclusion'
+                            ? (inclusionPolylineIdRef.current ??= createInclusionPolylineId())
+                            : drawingMode === 'aoi'
+                                ? (aoiPolylineIdRef.current ??= createAoiPolylineId())
+                                : undefined,
                 }));
                 setTerminalIncoming({ text: 'CLOSE: Closed the shape with a straight segment back to the first point', tone: 'ok' });
                 finishDrawing();
@@ -14671,8 +16252,9 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
                 }
             }
             if (e.key === 'i' || e.key === 'I') {
+                // Action is owned by useDoubleTapShortcuts below so `ii` can
+                // start INVERSE instead of inclusion on the first tap.
                 e.preventDefault();
-                startChainLineMode('inclusion');
                 return;
             }
             if (e.key === 'p' || e.key === 'P') {
@@ -14693,6 +16275,22 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
                 setHatchSubMode('pick-area');
                 setHatchHoverRegion(null);
                 setTerminalIncoming({ text: 'HATCH Submode: Click in Area (Pick Internal Point) — hover inside any closed boundary and click [S for Select Object, Esc to exit]', tone: 'info' });
+                return;
+            }
+            // A outside ARC drafting and HATCH measures AREA locally.
+            if (
+                (e.key === 'a' || e.key === 'A')
+                && !isTextInput
+                && !isLinearDrawingMode(drawingMode)
+                && !e.ctrlKey && !e.metaKey && !e.altKey
+            ) {
+                e.preventDefault();
+                const result = measureAreaCommand('auto');
+                setTerminalIncoming({
+                    text: result.message,
+                    tone: result.status === 'error' ? 'error' : 'ok',
+                });
+                setCommandFocusRequest(n => n + 1);
                 return;
             }
             if ((e.key === 's' || e.key === 'S') && drawingMode === 'hatch') {
@@ -14932,7 +16530,7 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
             setTtrEntity2(null);
             setTtrHoverEntity(null);
         }
-    }, [startBoxZoom, isResumePickMode, lines, findSegmentEndingAt, beginResumeFromSegment, isZoomBoxMode, startBaselineMode, selectedTextAnnotationId, props, selectedLineIds, selectedHatchIds, selectedEntityCount, selectedPointNumbers, selectedCenterlineIds, isPickingMirrorLine, onDeletePoints, onDeleteCenterline, onDeleteHatch, selectedDimensionId, onDeleteDimension, onDeleteLine, boundaryAlignSliding, rotateAlign180, drawingMode, activeDrawingLayer, onAddLine, isTrimmingLines, isTrimFenceMode, isExtendingLines, isDeletingLines, inlineOsnapMenuPos, typedSegmentLength, polylinePoints, polylineArcMode, polylineFixedRadius, polylineRadiusInput, polylineRadiusPrompt, polylineTangentExit, polylineArcExitToLine, activeOsnapPoint, isOrthoEnabled, applyOrthoConstraint, makeTempWorldPoint, buildLineEndpoint, isLinearDrawingMode, cornerAlignPicker, cornerAlignPendingCorner, circleCenter, circleSizeParam, typedCircleValue, circleSubMode, polygonCenter, polygonSides, typedPolygonDiameter, commitPolygonFromRadius, ttrStep, ttrEntity1, ttrEntity2, solveTtrCircle, addCircleGeometry, settings.linearUnits, isPickingOtOrigin, isPickingOtLineAlign, isSelectionMode, isBoxSelectMode, isCopyingSelection, isOffsetMode, offsetDistance, offsetTargetId, offsetSelectionIds, offsetTargetConfirmed, isFreehandSelectMode, pendingSelectionCommand, isRotatingSelection, isMirroringSelection, isPickingDistance, isMovingSelection, typedRotateAngle, rotateSelectionCommand, rotatePivot, stopInteractiveTransforms, startRotateMode, beginSelectionForCommand, filletSelectionCommand, isScalingSelection, typedScaleFactor, scaleBasePoint, scaleSelectionCommand, activeCommandPrompt, cancelCommandPrompt, isPickingPolarCenter, cancelPolarCenterPick, isAttributeFlyoutOpen, isZoomExtentsOpen, isZoomToPointOpen, isFindPointsOpen, isDrawingToolsMenuOpen, isDimFlyoutOpen, isDimSettingsOpen, isOtPopupOpen, isPropertiesOpen, dimContextMenu, isProjectingLines, isLineProtected, notifyProtectedLine]);
+    }, [startBoxZoom, isResumePickMode, lines, findSegmentEndingAt, beginResumeFromSegment, isZoomBoxMode, startBaselineMode, selectedTextAnnotationId, props, selectedLineIds, selectedHatchIds, selectedEntityCount, selectedPointNumbers, selectedCenterlineIds, isPickingMirrorLine, onDeletePoints, onDeleteCenterline, onDeleteHatch, selectedDimensionId, onDeleteDimension, onDeleteLine, boundaryAlignSliding, rotateAlign180, drawingMode, activeDrawingLayer, onAddLine, isTrimmingLines, isTrimFenceMode, isExtendingLines, isDeletingLines, inlineOsnapMenuPos, typedSegmentLength, polylinePoints, polylineArcMode, polylineFixedRadius, polylineRadiusInput, polylineRadiusPrompt, polylineTangentExit, polylineArcExitToLine, activeOsnapPoint, isOrthoEnabled, applyOrthoConstraint, makeTempWorldPoint, buildLineEndpoint, isLinearDrawingMode, cornerAlignPicker, cornerAlignPendingCorner, circleCenter, circleSizeParam, typedCircleValue, circleSubMode, polygonCenter, polygonSides, typedPolygonDiameter, commitPolygonFromRadius, ttrStep, ttrEntity1, ttrEntity2, solveTtrCircle, addCircleGeometry, settings.linearUnits, isPickingOtOrigin, isPickingOtLineAlign, isSelectionMode, isBoxSelectMode, isCopyingSelection, isOffsetMode, offsetDistance, offsetTargetId, offsetSelectionIds, offsetTargetConfirmed, isFreehandSelectMode, pendingSelectionCommand, isRotatingSelection, isMirroringSelection, isPickingDistance, measurePickKind, isMovingSelection, typedRotateAngle, rotateSelectionCommand, rotatePivot, stopInteractiveTransforms, startRotateMode, beginSelectionForCommand, filletSelectionCommand, isScalingSelection, typedScaleFactor, scaleBasePoint, scaleSelectionCommand, activeCommandPrompt, cancelCommandPrompt, isPickingPolarCenter, cancelPolarCenterPick, isAttributeFlyoutOpen, isZoomExtentsOpen, isZoomToPointOpen, isFindPointsOpen, isDrawingToolsMenuOpen, isDimFlyoutOpen, isDimSettingsOpen, isOtPopupOpen, isPropertiesOpen, dimContextMenu, isProjectingLines, isLineProtected, notifyProtectedLine, measureAreaCommand, isAreaMeasureMode, areaMeasureItems, addAreaMeasurementItem]);
 
     const handleKeyUp = useCallback((e: KeyboardEvent) => {
         if (e.key === 'Control' || e.key === 'Meta') {
@@ -15022,6 +16620,43 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
         }
     }, [drawingMode, isTrimmingLines, isExtendingLines, isDeletingLines, isSelectionMode, isBoxSelectMode, isCopyingSelection, isOffsetMode]);
     
+    // The portalled toolbar flyouts must follow the live toolbar when it is
+    // dragged, docked into the header, or squeezed by a layout change.
+    const toolbarFlyoutVisible = isAttributeFlyoutOpen || isZoomExtentsOpen
+        || isZoomToPointOpen || isFindPointsOpen || isDimFlyoutOpen || isDrawingToolsMenuOpen;
+    useLayoutEffect(() => {
+        if (!toolbarFlyoutVisible) {
+            setToolbarFlyoutRect(prev => (prev === null ? prev : null));
+            return;
+        }
+        const measure = () => {
+            const el = toolbarRef.current;
+            if (!el) return;
+            const next = el.getBoundingClientRect();
+            setToolbarFlyoutRect(prev => (
+                prev
+                && Math.abs(prev.left - next.left) < 0.5
+                && Math.abs(prev.top - next.top) < 0.5
+                && Math.abs(prev.width - next.width) < 0.5
+                && Math.abs(prev.height - next.height) < 0.5
+                    ? prev
+                    : { left: next.left, top: next.top, width: next.width, height: next.height }
+            ));
+        };
+        measure();
+        const frame = requestAnimationFrame(measure);
+        const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure);
+        if (observer && toolbarRef.current) observer.observe(toolbarRef.current);
+        window.addEventListener('resize', measure);
+        window.addEventListener('scroll', measure, true);
+        return () => {
+            cancelAnimationFrame(frame);
+            observer?.disconnect();
+            window.removeEventListener('resize', measure);
+            window.removeEventListener('scroll', measure, true);
+        };
+    }, [toolbarFlyoutVisible, viewToolbarPosition?.x, viewToolbarPosition?.y, viewToolbarPosition?.isDocked, toolbarOrientation, isToolbarHeaderDocked, isDesktop, isViewToolbarDragging, commandBarHeight]);
+
     // Toolbar dragging handlers (pointer-event rAF loop)
     useEffect(() => {
         const handlePointerMove = (e: PointerEvent) => {
@@ -15149,6 +16784,14 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
             const target = snapped || surveySnap || screenToWorld(mouseX, mouseY);
             cursorWorldPosRef.current = { x: target.easting, y: target.northing };
             setActiveOsnapPoint(snapped ?? surveySnap);
+            if (drawRef.current) requestAnimationFrame(() => drawRef.current?.());
+            return;
+        }
+
+        // DIST / INVERSE picks: show the snap marker before the click so a pick
+        // that will land on a survey point is visible.
+        if (isPickingDistance) {
+            setActiveOsnapPoint(resolveMeasurePick(mouseX, mouseY, null));
             if (drawRef.current) requestAnimationFrame(() => drawRef.current?.());
             return;
         }
@@ -15412,7 +17055,7 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
         isCtrlPressed, isLabelDragging, points, isOverLabel, isOverLabelArea,
         rectangleFirstCorner, drawingMode, polylinePoints.length, transform,
         isSelectionMode, isDeletingLines, isTrimmingLines, isTrimFenceMode, isExtendingLines, findLineNearClick, isOverLine,
-        inlineOsnapOverride, runningOsnaps, resolveOsnapAtScreen, findNearestSurveyPoint, activeOsnapPoint, dimPhase, dimP1, boundaryLineFrom, activeCommandPrompt, isPickingPolarCenter,
+        inlineOsnapOverride, runningOsnaps, resolveOsnapAtScreen, resolveMeasurePick, findNearestSurveyPoint, isPickingDistance, activeOsnapPoint, dimPhase, dimP1, boundaryLineFrom, activeCommandPrompt, isPickingPolarCenter,
         isOrthoEnabled, applyOrthoConstraint, screenToWorld, isPickingOtOrigin,
         circleSubMode, ttrStep, polygonCenter, findTtrEntityNearClick, computeTrimAction, trimHoverPreview,
         activeGrip, hoveredGrip, findGripNearClick, selectedLineIds, pointMap,
@@ -15458,6 +17101,7 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
             requestAnimationFrame(() => drawRef.current?.());
             return;
         }
+        onUserViewportChange?.();
         const container = containerRef.current;
         if (!container) return;
 
@@ -15476,7 +17120,7 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
             const newOffsetY = mouseY - (mouseY - prev.offsetY) * actualZoomFactor;
             return { scale: newScale, offsetX: newOffsetX, offsetY: newOffsetY };
         });
-    }, [drawingMode]);
+    }, [drawingMode, onUserViewportChange]);
 
     // -----------------------------------------------------------------------
     // Boundary-align helpers
@@ -15836,7 +17480,59 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
             e.preventDefault();
             document.body.classList.add('panning');
             setIsPanning(true);
+            onUserViewportChange?.();
             lastMousePos.current = { x: e.clientX, y: e.clientY };
+            return;
+        }
+
+        // Non-blocking 2-point Define Map Area picker: pick two opposite corners
+        // while tile downloads continue in the background and CAD tools stay intact.
+        if (e.button === 0 && isDefiningMapAreaRef.current) {
+            e.preventDefault();
+            const canvas = canvasRef.current;
+            if (!canvas) return;
+            const rect = canvas.getBoundingClientRect();
+            const world = resolveSnappedWorld(
+                e.clientX - rect.left,
+                e.clientY - rect.top,
+                activeOsnapPoint,
+            );
+            const firstCorner = defineMapAreaFirstCornerRef.current;
+            if (!firstCorner) {
+                setDefineMapAreaFirstCorner({ easting: world.easting, northing: world.northing });
+                setDefineMapAreaCursor({ easting: world.easting, northing: world.northing });
+                setTerminalIncoming({
+                    text: `DEFINE MAP AREA: First corner set (N ${world.northing.toFixed(2)}, E ${world.easting.toFixed(2)}) — click the opposite corner to set the download box.`,
+                    tone: 'info',
+                });
+                return;
+            }
+            const minE = Math.min(firstCorner.easting, world.easting);
+            const minN = Math.min(firstCorner.northing, world.northing);
+            const maxE = Math.max(firstCorner.easting, world.easting);
+            const maxN = Math.max(firstCorner.northing, world.northing);
+            if (!(maxE - minE > 1e-3) || !(maxN - minN > 1e-3)) {
+                setTerminalIncoming({
+                    text: 'DEFINE MAP AREA: Pick a second point diagonally away from the first corner to set a box.',
+                    tone: 'error',
+                });
+                return;
+            }
+            const unitAbbr = getLinearUnitAbbreviation(settings.linearUnits ?? 'usSurveyFoot');
+            setIsDefiningMapArea(false);
+            setDefineMapAreaFirstCorner(null);
+            setDefineMapAreaCursor(null);
+            setSettings(prev => ({
+                ...prev,
+                googleMaps: {
+                    ...prev.googleMaps,
+                    definedAreaBox: { minE, minN, maxE, maxN },
+                },
+            }));
+            setTerminalIncoming({
+                text: `MAP AREA DEFINED: Locked download ceiling to ${formatMapAreaBoxLabel({ minE, minN, maxE, maxN }, unitAbbr)} across all zoom levels.`,
+                tone: 'ok',
+            });
             return;
         }
 
@@ -15885,6 +17581,18 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
                 tone: 'ok',
             });
             pick.onPick({ northing: world.northing, easting: world.easting });
+            return;
+        }
+
+        // Parcel pick: the Parcel Data sheet arms this, and the next click inside
+        // a parcel highlights it and opens the matching record.
+        if (e.button === 0 && props.parcelPickMode && props.onParcelPickAt) {
+            e.preventDefault();
+            const canvas = canvasRef.current;
+            if (!canvas) return;
+            const rect = canvas.getBoundingClientRect();
+            const world = screenToWorld(e.clientX - rect.left, e.clientY - rect.top);
+            props.onParcelPickAt({ easting: world.easting, northing: world.northing });
             return;
         }
 
@@ -16247,28 +17955,42 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
             return;
         }
 
-        // DIST — two snapped canvas picks; the result stays in the command readout.
+        // DIST / INVERSE — two point-snapped canvas picks; the result stays in
+        // the command readout and names the points when both landed on shots.
         if (isPickingDistance) {
             const canvas = canvasRef.current;
             if (!canvas) return;
             const rect = canvas.getBoundingClientRect();
-            const world = resolveSnappedWorld(e.clientX - rect.left, e.clientY - rect.top, currentSnap);
+            const clickX = e.clientX - rect.left;
+            const clickY = e.clientY - rect.top;
+            const snapped = resolveMeasurePick(clickX, clickY, currentSnap);
+            const world = snapped ?? screenToWorld(clickX, clickY);
+            const pointNumber = snapped?.sourcePoint?.pointNumber;
+            const measureLabel = measurePickKind === 'inverse' ? 'INVERSE' : 'DIST';
+            const describePick = (easting: number, northing: number, pn?: string) => pn
+                ? `PN ${pn} (E ${easting.toFixed(3)}, N ${northing.toFixed(3)})`
+                : `E ${easting.toFixed(3)}, N ${northing.toFixed(3)}`;
 
             if (!distancePickStart) {
-                setDistancePickStart({ easting: world.easting, northing: world.northing });
+                setDistancePickStart({ easting: world.easting, northing: world.northing, pointNumber });
                 setCommandFocusRequest(n => n + 1);
                 setTerminalIncoming({
-                    text: `DIST: First point E ${world.easting.toFixed(3)}, N ${world.northing.toFixed(3)} — pick the second point [Esc to cancel]`,
+                    text: `${measureLabel}: First point ${describePick(world.easting, world.northing, pointNumber)} — pick the second point [Esc to cancel]`,
                     tone: 'ok',
                 });
                 return;
             }
 
-            const result = measureDistanceBetweenPoints(distancePickStart, world);
+            const result = measurePickKind === 'inverse'
+                ? measureInverseBetweenPoints(distancePickStart, world)
+                : measureDistanceBetweenPoints(distancePickStart, world);
+            const pointTag = distancePickStart.pointNumber && pointNumber
+                ? ` Points ${distancePickStart.pointNumber} → ${pointNumber}.`
+                : '';
             setIsPickingDistance(false);
             setDistancePickStart(null);
             setCommandFocusRequest(n => n + 1);
-            setTerminalIncoming({ text: result.message, tone: result.status === 'error' ? 'error' : 'info' });
+            setTerminalIncoming({ text: `${result.message}${pointTag}`, tone: result.status === 'error' ? 'error' : 'info' });
             requestAnimationFrame(() => drawRef.current?.());
             return;
         }
@@ -16635,6 +18357,7 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
                 // Snap movable so the picked line is collinear with the target line.
                 const aligned = computeBoundaryAlignSnap(boundaryAlignMovable, { bfId: hit.bfId, callId: hit.callId }, false);
                 if (aligned && props.onUpdateBoundaryTransform) {
+                    beginHistoryDrag('Aligned boundary');
                     props.onUpdateBoundaryTransform(boundaryAlignMovable.bfId, {
                         translationE: aligned.txE,
                         translationN: aligned.txN,
@@ -16811,6 +18534,66 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
             return;
         }
 
+        // AREA session: click a closed object to add its area, or click inside
+        // a closed polyline to trace the enclosing region. Every pick lands in
+        // the summary until Enter finishes.
+        if (e.button === 0 && isAreaMeasureMode && drawingMode === 'none' && !isDeletingLines && !isTrimmingLines && !isExtendingLines) {
+            e.preventDefault();
+            const canvas = canvasRef.current;
+            if (!canvas) return;
+            const rect = canvas.getBoundingClientRect();
+            const clickX = e.clientX - rect.left;
+            const clickY = e.clientY - rect.top;
+            const clickedLine = findLineNearClick(clickX, clickY, 15);
+            let item: AreaMeasurementItem | null = null;
+            if (clickedLine) {
+                const clickedLineId = clickedLine.id || `${clickedLine.from}-${clickedLine.to}`;
+                const region = resolveHatchFromSelectedEntities(
+                    [clickedLineId],
+                    lines,
+                    pointMap,
+                    boundaryFiles,
+                );
+                item = region
+                    ? areaMeasurementFromRegion(region, `Closed object ${areaMeasureItems.length + 1}`)
+                    : null;
+            }
+            if (!item) {
+                const worldCoords = screenToWorld(clickX, clickY);
+                const region = traceEnclosingLoopAtPoint(
+                    { x: worldCoords.easting, y: worldCoords.northing },
+                    lines,
+                    pointMap,
+                    boundaryFiles,
+                );
+                item = region
+                    ? areaMeasurementFromRegion(region, `Area ${areaMeasureItems.length + 1}`)
+                    : null;
+            }
+            if (!item) {
+                setTerminalIncoming({
+                    text: 'AREA: No closed boundary at that pick. Click inside a closed polyline or directly on a closed object.',
+                    tone: 'error',
+                });
+                return;
+            }
+            const added = addAreaMeasurementItem(item);
+            if (added === 'duplicate') {
+                setTerminalIncoming({
+                    text: `AREA: ${item.label} is already in the summary. Click another area [Enter to finish · Esc to cancel].`,
+                    tone: 'info',
+                });
+                return;
+            }
+            const total = areaMeasureItems.reduce((sum, existing) => sum + existing.areaSqFt, 0) + item.areaSqFt;
+            setTerminalIncoming({
+                text: `AREA: Added ${item.label} — ${Math.round(item.areaSqFt).toLocaleString('en-US')} sq ft. Running total ${Math.round(total).toLocaleString('en-US')} sq ft (${(total / 43560).toFixed(2)} ac) [Enter to finish · Esc to cancel].`,
+                tone: 'ok',
+            });
+            requestAnimationFrame(() => drawRef.current?.());
+            return;
+        }
+
         // Line selection mode: dedicated selection tool, or a command that is
         // currently waiting for picks. Keeping this independent of the toolbar
         // toggle means an armed command can never lose its click-to-select.
@@ -16820,27 +18603,44 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
             const rect = canvas.getBoundingClientRect();
             const clickX = e.clientX - rect.left;
             const clickY = e.clientY - rect.top;
+            // Shift/Ctrl/Cmd toggles the clicked entity; a plain click replaces
+            // the selection like a normal CAD selection tool. Multi-pick
+            // commands keep their existing additive behavior.
+            const additivePick = e.shiftKey || e.ctrlKey || e.metaKey;
 
             // Standalone text is picked before dimensions/lines so a note that
             // sits over geometry is still selectable and deletable.
             const clickedTextAnnotation = findTextAnnotationAtScreenPoint(clickX, clickY);
             if (clickedTextAnnotation && !isBoxSelectMode) {
                 setSelectedTextAnnotationId(prev => (
-                    prev === clickedTextAnnotation.id ? null : clickedTextAnnotation.id
+                    additivePick
+                        ? (prev === clickedTextAnnotation.id ? null : clickedTextAnnotation.id)
+                        : clickedTextAnnotation.id
                 ));
-                setSelectedLineIds(new Set());
-                setSelectedPointNumbers(new Set());
-                setSelectedCenterlineIds(new Set());
-                setSelectedDimensionId(null);
+                if (!additivePick) {
+                    setSelectedLineIds(new Set());
+                    setSelectedPointNumbers(new Set());
+                    setSelectedCenterlineIds(new Set());
+                    setSelectedHatchIds(new Set());
+                    setSelectedHatchId(null);
+                    setSelectedDimensionId(null);
+                }
                 return;
             }
 
             const clickedDim = findDimensionNearClick(clickX, clickY, 18);
             if (clickedDim && !isBoxSelectMode) {
-                setSelectedDimensionId(prev => (prev === clickedDim.id ? null : clickedDim.id));
-                setSelectedLineIds(new Set());
-                setSelectedPointNumbers(new Set());
-                setSelectedCenterlineIds(new Set());
+                setSelectedDimensionId(prev => (
+                    additivePick ? (prev === clickedDim.id ? null : clickedDim.id) : clickedDim.id
+                ));
+                if (!additivePick) {
+                    setSelectedLineIds(new Set());
+                    setSelectedPointNumbers(new Set());
+                    setSelectedCenterlineIds(new Set());
+                    setSelectedHatchIds(new Set());
+                    setSelectedHatchId(null);
+                    setSelectedTextAnnotationId(null);
+                }
                 return;
             }
 
@@ -16853,11 +18653,20 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
             if (clickedPoint) {
                 const pickedPn = clickedPoint.pointNumber;
                 setSelectedPointNumbers(prev => {
+                    if (!additivePick) return new Set([pickedPn]);
                     const next = new Set(prev);
                     if (next.has(pickedPn)) next.delete(pickedPn);
                     else next.add(pickedPn);
                     return next;
                 });
+                if (!additivePick) {
+                    setSelectedLineIds(new Set());
+                    setSelectedCenterlineIds(new Set());
+                    setSelectedHatchIds(new Set());
+                    setSelectedHatchId(null);
+                    setSelectedTextAnnotationId(null);
+                    setSelectedDimensionId(null);
+                }
                 return;
             }
 
@@ -16870,12 +18679,22 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
                 // A single click selects only the segment under the cursor. The
                 // connected chain is selected by double-click instead.
                 const clickedLineId = clickedLine.id || `${clickedLine.from}-${clickedLine.to}`;
+                const togglePick = Boolean(pendingSelectionCommand) || additivePick;
                 setSelectedLineIds(prev => {
+                    if (!togglePick) return new Set([clickedLineId]);
                     const next = new Set(prev);
                     if (next.has(clickedLineId)) next.delete(clickedLineId);
                     else next.add(clickedLineId);
                     return next;
                 });
+                if (!togglePick) {
+                    setSelectedPointNumbers(new Set());
+                    setSelectedCenterlineIds(new Set());
+                    setSelectedHatchIds(new Set());
+                    setSelectedHatchId(null);
+                    setSelectedTextAnnotationId(null);
+                    setSelectedDimensionId(null);
+                }
                 return;
             }
 
@@ -16884,11 +18703,20 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
             if (clickedCenterline) {
                 const clId = clickedCenterline.id;
                 setSelectedCenterlineIds(prev => {
+                    if (!additivePick) return new Set([clId]);
                     const next = new Set(prev);
                     if (next.has(clId)) next.delete(clId);
                     else next.add(clId);
                     return next;
                 });
+                if (!additivePick) {
+                    setSelectedLineIds(new Set());
+                    setSelectedPointNumbers(new Set());
+                    setSelectedHatchIds(new Set());
+                    setSelectedHatchId(null);
+                    setSelectedTextAnnotationId(null);
+                    setSelectedDimensionId(null);
+                }
                 return;
             }
 
@@ -16899,19 +18727,35 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
                 const world = screenToWorld(clickX, clickY);
                 const clickedHatch = findHatchAtWorldPoint(hatches, world.easting, world.northing);
                 if (clickedHatch) {
+                    const toggleHatch = Boolean(pendingSelectionCommand) || additivePick;
                     setSelectedHatchIds(prev => {
+                        if (!toggleHatch) return new Set([clickedHatch.id]);
                         const next = new Set(prev);
                         if (next.has(clickedHatch.id)) next.delete(clickedHatch.id);
                         else next.add(clickedHatch.id);
                         return next;
                     });
                     setSelectedHatchId(null);
+                    if (!toggleHatch) {
+                        setSelectedLineIds(new Set());
+                        setSelectedPointNumbers(new Set());
+                        setSelectedCenterlineIds(new Set());
+                        setSelectedTextAnnotationId(null);
+                        setSelectedDimensionId(null);
+                    }
                     return;
                 }
             }
 
-            // Click on empty space (or in box mode) — initiate AutoCAD-style window/crossing selection box
-            setShiftBoxSelect({ startX: clickX, startY: clickY, endX: clickX, endY: clickY });
+            // Click on empty space (or in box mode) — initiate AutoCAD-style window/crossing selection box.
+            // Shift adds the box contents, Ctrl/Cmd removes them.
+            setShiftBoxSelect({
+                startX: clickX,
+                startY: clickY,
+                endX: clickX,
+                endY: clickY,
+                mode: e.ctrlKey || e.metaKey ? 'remove' : e.shiftKey ? 'add' : 'replace',
+            });
             return;
         }
 
@@ -17112,6 +18956,7 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
             const stationLabelHit = findStationLabelAtScreenPoint(clickX, clickY);
             if (stationLabelHit) {
                 e.preventDefault();
+                beginHistoryDrag('Moved station labels');
                 document.body.classList.add('label-dragging');
                 setIsStationLabelDragging(true);
                 stationLabelDragRef.current = {
@@ -17126,6 +18971,7 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
 
             // Prioritize owner name over deed metadata if both are visible
             if (isOverOwnerNameArea(clickX, clickY)) {
+                beginHistoryDrag('Moved owner name');
                 document.body.classList.add('label-dragging');
                 setIsLabelDragging(true);
 
@@ -17143,6 +18989,7 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
 
             // Check deed metadata next (if visible)
             if (isOverDeedMetadataArea(clickX, clickY)) {
+                beginHistoryDrag('Moved deed label');
                 document.body.classList.add('label-dragging');
                 setIsLabelDragging(true);
 
@@ -17161,6 +19008,7 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
             // Check line labels
             for (const line of [...lines].reverse()) {
                 if (line.bearing && line.distance && !line.isCurve && isOverLineLabelArea(clickX, clickY, line)) {
+                    beginHistoryDrag('Moved line label');
                     document.body.classList.add('label-dragging');
                     setIsLabelDragging(true);
 
@@ -17179,6 +19027,7 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
             // shares the labelOffset field.
             for (const line of [...lines].reverse()) {
                 if (line.isCurve && isOverCurveLabelArea(clickX, clickY, line)) {
+                    beginHistoryDrag('Moved curve label');
                     document.body.classList.add('label-dragging');
                     setIsLabelDragging(true);
                     lineLabelDragTarget.current = {
@@ -17195,6 +19044,7 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
             // Check point labels
             for (const p of [...points].reverse()) {
                 if (isOverLabelArea(clickX, clickY, p)) {
+                    beginHistoryDrag('Moved point label');
                     document.body.classList.add('label-dragging');
                     setIsLabelDragging(true);
 
@@ -17218,6 +19068,7 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
                         const rule = getAnnotationForPoint(p);
                         if (!rule) continue;
                         const eff = p.annotationOffset || { dx: rule.leaderOffset.dx, dy: rule.leaderOffset.dy };
+                        beginHistoryDrag('Moved annotation');
                         document.body.classList.add('label-dragging');
                         setIsLabelDragging(true);
                         annotationDragTarget.current = {
@@ -17335,7 +19186,13 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
             // Shift+drag selection window (CAD style):
             // left->right = window (fully inside), right->left = crossing.
             if (drawingMode === 'none' && !isDeletingLines && !isTrimmingLines && !isExtendingLines && !boundaryAlignSliding) {
-                setShiftBoxSelect({ startX: clickX, startY: clickY, endX: clickX, endY: clickY });
+                setShiftBoxSelect({
+                    startX: clickX,
+                    startY: clickY,
+                    endX: clickX,
+                    endY: clickY,
+                    mode: e.ctrlKey || e.metaKey ? 'remove' : e.shiftKey ? 'add' : 'replace',
+                });
                 return;
             }
         }
@@ -17437,9 +19294,11 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
                     layer: activeDrawingLayer || undefined,
                     polylineId: drawingMode === 'boundary-line'
                         ? (boundaryLinePolylineIdRef.current ??= createManualBoundaryPolylineId())
-                        : drawingMode === 'aoi'
-                            ? (aoiPolylineIdRef.current ??= createAoiPolylineId())
-                            : undefined,
+                        : drawingMode === 'inclusion'
+                            ? (inclusionPolylineIdRef.current ??= createInclusionPolylineId())
+                            : drawingMode === 'aoi'
+                                ? (aoiPolylineIdRef.current ??= createAoiPolylineId())
+                                : undefined,
                     arc: candidate.arc,
                 }));
                 const fromUnit: LinearUnit = settings.linearUnits || 'usSurveyFoot';
@@ -18057,8 +19916,9 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
 
         document.body.classList.add('panning');
         setIsPanning(true);
+        onUserViewportChange?.();
         lastMousePos.current = { x: e.clientX, y: e.clientY };
-    }, [rectangleFirstCorner, commitRectangleFromCorner, resolveSnappedWorld, isResumePickMode, beginResumeFromSegment, contourLabelSlide, findStationLabelAtScreenPoint, isZoomBoxMode, drawingMode, isDeletingLines, isTrimmingLines, isTrimFenceMode, isExtendingLines, extendFromLine, boundaryLineFrom, points, lines, pointMap, transform, attributeScale, isOverLabelArea, isOverLineLabelArea, isOverDeedMetadataArea, isOverOwnerNameArea, isOverAnnotationArea, getAnnotationForPoint, onUpdatePointAnnotationOffset, findLineNearClick, onDeleteLine, onAddLine, props, dimPhase, dimP1, dimP2, onAddDimension, isSelectionMode, isFreehandSelectMode, isPickingDistance, distancePickStart, selectedLineIds, hatches, boundaryAlignMovable, boundaryAlignTarget, boundaryAlignSliding, hitTestBoundaryCall, computeBoundaryAlignSnap, cornerAlignBfId, cornerAlignPendingCorner, cornerAlignPicker, hitTestBoundaryCorner, commitCornerAlignPoint, symbolExclusionMode, inlineOsnapMenuPos, inlineOsnapOverride, runningOsnaps, resolveOsnapAtScreen, findNearestSurveyPoint, activeOsnapPoint, makeTempWorldPoint, makeTempSnapPoint, isOrthoEnabled, applyOrthoConstraint, typedSegmentLength, polylineTangentExit, screenToWorld, worldToScreen, isPickingOtOrigin, isPickingOtLineAlign, onSetOrientationTuple, boundaryFiles, getBoundaryCallWorldEndpoints, circleCenter, circleSizeParam, typedCircleValue, circleSubMode, polygonCenter, polygonSides, typedPolygonDiameter, commitPolygonFromRadius, ttrStep, ttrEntity1, ttrEntity2, ttrHoverEntity, findTtrEntityNearClick, solveTtrCircle, computeTrimAction, addCircleGeometry, settings.linearUnits, isDimensionDrawingMode, resolveCurveTargetFromClick, addPointNumber, nextAvailablePointNumber, addPointElevation, addPointDescription, onAddPoint, dimSelectedCurve, resetDimMode, isCopyingSelection, copyBasePoint, duplicateSelectedLines, isOffsetMode, offsetDistance, offsetTargetId, offsetSelectionIds, offsetTargetConfirmed, offsetPickStart, clearOffsetPreview, applyOffsetAtPoint, isCircleLine, pendingSelectionCommand, isRotatingSelection, rotatePivot, rotateSelectionCommand, clearRotatePreview, isMirroringSelection, mirrorAxisStart, isMovingSelection, moveBasePoint, resolveSnappedWorld, moveSelectionByWorld, mirrorSelectionCommand, isScalingSelection, scaleBasePoint, selectionRadiusFrom, scaleSelectionCommand, activeCommandPrompt, isPickingPolarCenter, rasterUnderlays, selectedRasterUnderlayId, beginRasterUnderlayDrag]);
+    }, [beginHistoryDrag, rectangleFirstCorner, commitRectangleFromCorner, resolveSnappedWorld, isResumePickMode, beginResumeFromSegment, contourLabelSlide, findStationLabelAtScreenPoint, isZoomBoxMode, drawingMode, isDeletingLines, isTrimmingLines, isTrimFenceMode, isExtendingLines, extendFromLine, boundaryLineFrom, points, lines, pointMap, transform, attributeScale, isOverLabelArea, isOverLineLabelArea, isOverDeedMetadataArea, isOverOwnerNameArea, isOverAnnotationArea, getAnnotationForPoint, onUpdatePointAnnotationOffset, findLineNearClick, onDeleteLine, onAddLine, props, dimPhase, dimP1, dimP2, onAddDimension, isSelectionMode, isFreehandSelectMode, isPickingDistance, measurePickKind, distancePickStart, resolveMeasurePick, selectedLineIds, hatches, boundaryAlignMovable, boundaryAlignTarget, boundaryAlignSliding, hitTestBoundaryCall, computeBoundaryAlignSnap, cornerAlignBfId, cornerAlignPendingCorner, cornerAlignPicker, hitTestBoundaryCorner, commitCornerAlignPoint, symbolExclusionMode, inlineOsnapMenuPos, inlineOsnapOverride, runningOsnaps, resolveOsnapAtScreen, findNearestSurveyPoint, activeOsnapPoint, makeTempWorldPoint, makeTempSnapPoint, isOrthoEnabled, applyOrthoConstraint, typedSegmentLength, polylineTangentExit, screenToWorld, worldToScreen, isPickingOtOrigin, isPickingOtLineAlign, onSetOrientationTuple, boundaryFiles, getBoundaryCallWorldEndpoints, circleCenter, circleSizeParam, typedCircleValue, circleSubMode, polygonCenter, polygonSides, typedPolygonDiameter, commitPolygonFromRadius, ttrStep, ttrEntity1, ttrEntity2, ttrHoverEntity, findTtrEntityNearClick, solveTtrCircle, computeTrimAction, addCircleGeometry, settings.linearUnits, isDimensionDrawingMode, resolveCurveTargetFromClick, addPointNumber, nextAvailablePointNumber, addPointElevation, addPointDescription, onAddPoint, dimSelectedCurve, resetDimMode, isCopyingSelection, copyBasePoint, duplicateSelectedLines, isOffsetMode, offsetDistance, offsetTargetId, offsetSelectionIds, offsetTargetConfirmed, offsetPickStart, clearOffsetPreview, applyOffsetAtPoint, isCircleLine, pendingSelectionCommand, isRotatingSelection, rotatePivot, rotateSelectionCommand, clearRotatePreview, isMirroringSelection, mirrorAxisStart, isMovingSelection, moveBasePoint, resolveSnappedWorld, moveSelectionByWorld, mirrorSelectionCommand, isScalingSelection, scaleBasePoint, selectionRadiusFrom, scaleSelectionCommand, activeCommandPrompt, isPickingPolarCenter, rasterUnderlays, selectedRasterUnderlayId, beginRasterUnderlayDrag]);
 
     const handleMouseMove = useCallback((e: React.MouseEvent) => {
         if (mendPickActiveRef.current) {
@@ -18561,6 +20421,15 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
             }
         }
 
+        if (isDefiningMapAreaRef.current && defineMapAreaFirstCornerRef.current) {
+            const canvas = canvasRef.current;
+            if (canvas) {
+                const rect = canvas.getBoundingClientRect();
+                const world = screenToWorld(e.clientX - rect.left, e.clientY - rect.top);
+                setDefineMapAreaCursor({ easting: world.easting, northing: world.northing });
+            }
+        }
+
         if (isPanning) {
             const dx = e.clientX - lastMousePos.current.x;
             const dy = e.clientY - lastMousePos.current.y;
@@ -19001,11 +20870,22 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
                     }
                 }
 
-                setSelectedLineIds(selected);
-                setSelectedHatchIds(selectedHatches);
-                setIsSelectionMode(selected.size + selectedHatches.size > 0);
+                const boxMode = shiftBoxSelect.mode ?? 'replace';
+                const nextLines = boxMode === 'add'
+                    ? new Set([...selectedLineIds, ...selected])
+                    : boxMode === 'remove'
+                        ? new Set([...selectedLineIds].filter(id => !selected.has(id)))
+                        : selected;
+                const nextHatches = boxMode === 'add'
+                    ? new Set([...selectedHatchIds, ...selectedHatches])
+                    : boxMode === 'remove'
+                        ? new Set([...selectedHatchIds].filter(id => !selectedHatches.has(id)))
+                        : selectedHatches;
+                setSelectedLineIds(nextLines);
+                setSelectedHatchIds(nextHatches);
+                setIsSelectionMode(nextLines.size + nextHatches.size > 0);
             } else {
-                if (selectedEntityCount > 0 && !isBoxSelectMode) {
+                if (shiftBoxSelect.mode !== 'add' && shiftBoxSelect.mode !== 'remove' && selectedEntityCount > 0 && !isBoxSelectMode) {
                     setSelectedLineIds(new Set());
                     setSelectedHatchIds(new Set());
                     setSelectedHatchId(null);
@@ -19035,6 +20915,7 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
         }
 
         if (isLabelDragging) {
+            endHistoryDrag();
             document.body.classList.remove('label-dragging');
             setIsLabelDragging(false);
             labelDragTarget.current = null;
@@ -19044,6 +20925,7 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
             annotationDragTarget.current = null;
         }
         if (isStationLabelDragging || stationLabelDragRef.current) {
+            endHistoryDrag();
             document.body.classList.remove('label-dragging');
             stationLabelDragRef.current = null;
             setIsStationLabelDragging(false);
@@ -19052,7 +20934,7 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
             document.body.classList.remove('panning');
             setIsPanning(false);
         }
-    }, [zoomBox, isZoomBoxMode, isLabelDragging, isStationLabelDragging, isPanning, shiftBoxSelect, lines, pointMap, transform, activeGrip, isBoxSelectMode, selectedLineIds, selectedHatchIds, selectedEntityCount, hatches, commitActiveGrip, screenToWorld, activeOsnapPoint, isOffsetMode, offsetDistance, offsetTargetId, offsetSelectionIds, offsetTargetConfirmed, updateOffsetPreview, clearOffsetPreview, trimByFence, zoomToBbox, props, isLineProtected]);
+    }, [endHistoryDrag, zoomBox, isZoomBoxMode, isLabelDragging, isStationLabelDragging, isPanning, shiftBoxSelect, lines, pointMap, transform, activeGrip, isBoxSelectMode, selectedLineIds, selectedHatchIds, selectedEntityCount, hatches, commitActiveGrip, screenToWorld, activeOsnapPoint, isOffsetMode, offsetDistance, offsetTargetId, offsetSelectionIds, offsetTargetConfirmed, updateOffsetPreview, clearOffsetPreview, trimByFence, zoomToBbox, props, isLineProtected]);
     
     const handleTouchStart = useCallback((e: React.TouchEvent) => {
         if (drawingMode !== 'none') return;
@@ -19070,6 +20952,7 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
         const container = containerRef.current;
         if (!container || drawingMode !== 'none') return;
         
+        onUserViewportChange?.();
         if (e.touches.length === 1) { // Panning
             const touch = e.touches[0];
             const dx = touch.clientX - lastMousePos.current.x;
@@ -19100,7 +20983,7 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
             }
             pinchDistRef.current = currentDist;
         }
-    }, [drawingMode]);
+    }, [drawingMode, onUserViewportChange]);
 
     const handleTouchEnd = useCallback((e: React.TouchEvent) => {
         if (e.touches.length < 2) {
@@ -19322,9 +21205,11 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
                 // contract as deed-drafted boundaries, one id per chain.
                 polylineId: drawingMode === 'boundary-line'
                     ? (boundaryLinePolylineIdRef.current ??= createManualBoundaryPolylineId())
-                    : drawingMode === 'aoi'
-                        ? (aoiPolylineIdRef.current ??= createAoiPolylineId())
-                        : undefined,
+                    : drawingMode === 'inclusion'
+                        ? (inclusionPolylineIdRef.current ??= createInclusionPolylineId())
+                        : drawingMode === 'aoi'
+                            ? (aoiPolylineIdRef.current ??= createAoiPolylineId())
+                            : undefined,
                 arc,
             });
             onAddLine(chainLine);
@@ -19423,6 +21308,7 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
         setExtendFromLine(null);
         setIsMultiSegmentMode(false);
         boundaryLinePolylineIdRef.current = null;
+        inclusionPolylineIdRef.current = null;
         resetBoundaryLineMode();
         resetDimMode();
         if (cornerAlignBfId) {
@@ -19526,6 +21412,16 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
             },
         }],
         { enabled: drawingMode !== 'hatch' && !isPlacingText && !activeCommandPrompt },
+    );
+
+    // I starts INCLUSION on one tap; II starts INVERSE on a double tap.
+    useDoubleTapShortcuts(
+        [{
+            key: 'i',
+            onDoubleTap: startInverseMode,
+            onSingleTap: () => startChainLineMode('inclusion'),
+        }],
+        { enabled: !isPlacingText && !activeCommandPrompt },
     );
 
     const startPolygonMode = useCallback((sides?: number, center?: { easting: number; northing: number }) => {
@@ -19718,6 +21614,8 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
             onStartScale: startScaleMode,
             onStartMirror: startMirrorMode,
             onStartDistance: startDistanceMode,
+            onStartInverse: startInverseMode,
+            findPointByNumber,
             onStartMove: startMoveMode,
             onEraseSelection: eraseSelectionCommand,
             onMoveSelection: moveSelectionCommand,
@@ -19744,7 +21642,7 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
             setCommandFocusRequest(n => n + 1);
         }
         requestAnimationFrame(() => drawRef.current?.());
-    }, [pendingSelectionCommand, selectedEntityCount, startCopyMode, eraseSelectionCommand, moveSelectionCommand, rotateSelectionCommand, scaleSelectionCommand, mirrorSelectionCommand, joinSelectionCommand, filletSelectionCommand, explodeSelectionCommand, arraySelectionCommand, polarArraySelectionCommand, openCommandPrompt, beginSelectionForCommand, startRotateMode, startMirrorMode, startDistanceMode, startMoveMode, startScaleMode, settings.linearUnits]);
+    }, [pendingSelectionCommand, selectedEntityCount, startCopyMode, eraseSelectionCommand, moveSelectionCommand, rotateSelectionCommand, scaleSelectionCommand, mirrorSelectionCommand, joinSelectionCommand, filletSelectionCommand, explodeSelectionCommand, arraySelectionCommand, polarArraySelectionCommand, openCommandPrompt, beginSelectionForCommand, startRotateMode, startMirrorMode, startDistanceMode, startInverseMode, startMoveMode, startScaleMode, settings.linearUnits]);
 
     useEffect(() => {
         runPendingSelectionCommandRef.current = runPendingSelectionCommand;
@@ -19973,6 +21871,7 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
                     fallbackPaths: contourPathsFromLines,
                 });
                 if (path) {
+                    beginHistoryDrag('Moved contour label');
                     setContourLabelSlide({ index: contourLabelIndex, path, original: { ...label } });
                     setHoveredContourLabelIndex(null);
                     setIsSelectionMode(false);
@@ -20043,7 +21942,7 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
         setSelectedLineIds(matchingIds);
         setIsSelectionMode(true);
         requestAnimationFrame(() => drawRef.current?.());
-    }, [findCenterlineNearClick, findLineNearClick, findHatchAtScreenPoint, findTextAnnotationAtScreenPoint, openTextEditorForAnnotation, findContourLabelAtScreenPoint, contourLabels, contourPathsByGeneration, contourPathsFromLines, onMoveContourLabel, lines, hatches, pointMap, isCopyingSelection, isOffsetMode, offsetDistance, offsetTargetConfirmed, collectConnectedLineIds, clearOffsetPreview, onOpenGeneration, onOpenCenterlineTools]);
+    }, [beginHistoryDrag, findCenterlineNearClick, findLineNearClick, findHatchAtScreenPoint, findTextAnnotationAtScreenPoint, openTextEditorForAnnotation, findContourLabelAtScreenPoint, contourLabels, contourPathsByGeneration, contourPathsFromLines, onMoveContourLabel, lines, hatches, pointMap, isCopyingSelection, isOffsetMode, offsetDistance, offsetTargetConfirmed, collectConnectedLineIds, clearOffsetPreview, onOpenGeneration, onOpenCenterlineTools]);
 
     // Live rotation angle for the ROTATE prompt (base point already picked).
     const rotateAnglePreview = (() => {
@@ -20089,6 +21988,7 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
         selectedCenterlineIds.size +
         (selectedTextAnnotationId ? 1 : 0) +
         (selectedDimensionId ? 1 : 0);
+    const areaMeasureTotalSqFt = areaMeasureItems.reduce((sum, item) => sum + item.areaSqFt, 0);
 
     return (
         <div 
@@ -20117,7 +22017,7 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
                     shiftHoverAnchorRef.current = null;
                 }
             }}
-            style={{ cursor: isPickingBaselineStart ? 'crosshair' : isDraggingUnderlay ? 'move' : isStationLabelDragging ? 'grabbing' : isPanning ? 'grabbing' : (contourLabelSlide || hoveredContourLabelIndex !== null ? 'move' : (isPickingDistance || isPickingCoordinate || isCopyingSelection || isOffsetMode || isPickingOtOrigin || isPickingPolarCenter ? 'crosshair' : (shiftBoxSelect ? 'crosshair' : (isCtrlPressed && (isOverLabel || hoveredStationLabelKey !== null) ? 'grab' : (isZoomBoxMode || drawingMode !== 'none' || isDeletingLines || isTrimmingLines || isExtendingLines ? 'crosshair' : (activeDimGrip ? 'grabbing' : (hoveredDimGrip || hoveredShrinkwrapPn || isOverDim ? 'pointer' : ((isSelectionMode || pendingSelectionCommand || isRotatingSelection || isScalingSelection || isMirroringSelection || isMovingSelection) ? (isOverLine ? 'pointer' : 'crosshair') : 'default')))))))), overflow: 'visible', isolation: 'isolate' }}
+            style={{ cursor: props.parcelPickMode || isDefiningMapArea || isPickingBaselineStart ? 'crosshair' : isDraggingUnderlay ? 'move' : isStationLabelDragging ? 'grabbing' : isPanning ? 'grabbing' : (contourLabelSlide || hoveredContourLabelIndex !== null ? 'move' : (isPickingDistance || isPickingCoordinate || isCopyingSelection || isOffsetMode || isPickingOtOrigin || isPickingPolarCenter ? 'crosshair' : (shiftBoxSelect ? 'crosshair' : (isCtrlPressed && (isOverLabel || hoveredStationLabelKey !== null) ? 'grab' : (isZoomBoxMode || drawingMode !== 'none' || isDeletingLines || isTrimmingLines || isExtendingLines ? 'crosshair' : (activeDimGrip ? 'grabbing' : (hoveredDimGrip || hoveredShrinkwrapPn || isOverDim ? 'pointer' : ((isAreaMeasureMode || isSelectionMode || pendingSelectionCommand || isRotatingSelection || isScalingSelection || isMirroringSelection || isMovingSelection) ? (isOverLine ? 'pointer' : 'crosshair') : 'default')))))))), overflow: 'visible', isolation: 'isolate' }}
         >
             <CanvasFlashLayer />
             <canvas
@@ -20137,6 +22037,34 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
                 onTouchStart={handleTouchStart}
                 onTouchMove={handleTouchMove}
                 onTouchEnd={handleTouchEnd}
+            />
+            <MapDonutPromptOverlay
+                active={Boolean(settings.googleMaps?.enabled && settings.projection?.epsg && mapTileDownloadsEnabled)}
+                rings={donutPromptRings}
+                definedBox={mapScopeCatalog.definedAreaBox}
+                pickPreview={
+                    isDefiningMapArea && defineMapAreaFirstCorner
+                        ? ({
+                            firstE: defineMapAreaFirstCorner.easting,
+                            firstN: defineMapAreaFirstCorner.northing,
+                            cursorE: defineMapAreaCursor?.easting,
+                            cursorN: defineMapAreaCursor?.northing,
+                        } satisfies MapAreaPickPreview)
+                        : null
+                }
+                project={worldToScreen}
+                unitAbbr={getLinearUnitAbbreviation(settings.linearUnits ?? 'usSurveyFoot')}
+                className="absolute inset-0 z-20"
+            />
+            <MapTileDownloadOverlay
+                active={Boolean(settings.googleMaps?.showDownloadOverlay !== false && googleOverlayProgress?.active)}
+                tilesRef={overlayTileLoadsRef}
+                project={worldToScreen}
+                interactive={Boolean(settings.googleMaps?.enabled) && ['naip', 'pasda'].includes(settings.googleMaps?.mapType ?? 'naip')}
+                onStopTile={handleStopMapTile}
+                onResumeTile={handleResumeMapTile}
+                highlight={props.highlightedMapTile ?? null}
+                className="pointer-events-none absolute inset-0 z-20"
             />
 
             {/* Origin HUD. Until an origin is placed it stays in the
@@ -20262,6 +22190,21 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
                     })}
                 </div>
             )}
+
+            <MarkupInkLayer
+                worldToScreen={worldToScreen}
+                screenToWorld={screenToWorld}
+                scale={transform.scale}
+                resolveSnap={(x, y) => {
+                    const snapped = resolveOsnapAtScreen(
+                        x,
+                        y,
+                        new Set<OsnapMode>(['endpoint', 'intersection']),
+                        20,
+                    );
+                    return snapped ? { easting: snapped.easting, northing: snapped.northing } : null;
+                }}
+            />
 
             {props.contourLabelTool && props.onContourLabelStrike && (
                 <ContourLabelStrikeOverlay
@@ -20397,32 +22340,13 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
                 </div>
             )}
 
-            {settings.googleMaps?.enabled && googleOverlayDiagnostic && (
-                <button
-                    type="button"
-                    className={`absolute top-3 right-3 z-30 max-w-[540px] text-left px-3 py-2 rounded border text-xs font-mono shadow-lg transition-colors ${
-                        googleOverlayDiagnostic.tone === 'error'
-                            ? 'bg-rose-900/80 border-rose-400/50 text-rose-100 hover:bg-rose-900/90'
-                            : 'bg-amber-900/80 border-amber-400/50 text-amber-100 hover:bg-amber-900/90'
-                    }`}
-                    title={!settings.projection.epsg ? 'Map imagery needs a project projection — click to select one' : 'Map imagery diagnostics (click to open map settings)'}
-                    onClick={() => {
-                        if (!settings.projection.epsg && onRequestProjection) {
-                            onRequestProjection();
-                            return;
-                        }
-                        if (!onShowSettings) return;
-                        onShowSettings();
-                        setTimeout(() => {
-                            window.dispatchEvent(new CustomEvent('landsurv-open-settings-google-maps'));
-                        }, 80);
-                    }}
-                >
-                    <span>{googleOverlayDiagnostic.message}</span>
-                    {!settings.projection.epsg && (
-                        <span className="ml-2 whitespace-nowrap underline decoration-dotted">Select projection →</span>
-                    )}
-                </button>
+            {settings.googleMaps?.enabled && settings.googleMaps?.showDownloadOverlay !== false && googleOverlayProgress?.active && (
+                <MapTileProgress
+                    className="pointer-events-none absolute left-1/2 top-3 z-40 -translate-x-1/2"
+                    label={googleOverlayProgress.label}
+                    completed={googleOverlayProgress.completed}
+                    total={googleOverlayProgress.total}
+                />
             )}
 
             {zoomBox && (() => {
@@ -20509,6 +22433,7 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
                 const isDrawingActive = 
                     drawingMode !== 'none' ||
                     isSelectionMode ||
+                    isPickingDistance ||
                     !!activeGrip ||
                     isPickingOtOrigin ||
                     isPickingOtLineAlign ||
@@ -20535,7 +22460,40 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
                 let primaryInput: React.ReactNode = null;
                 let secondaryText: React.ReactNode = null;
 
-                if (activeGrip) {
+                if (isPickingDistance) {
+                    badgeText = measurePickKind === 'inverse' ? 'INVERSE' : 'DIST';
+                    badgeColor = 'bg-cyan-900/80 text-cyan-200 border-cyan-500/50';
+                    if (!distancePickStart) {
+                        primaryInput = <span className="font-medium text-white">Pick the first point</span>;
+                        secondaryText = (
+                            <div className="flex items-center gap-1 text-[10px] text-gray-400">
+                                <span className="text-cyan-300">Snaps apply</span> · <span className="text-gray-300 font-semibold">[Esc]</span> Cancel
+                            </div>
+                        );
+                    } else {
+                        const livePoint = activeOsnapPoint ?? mouseWorld;
+                        const live = inverse(
+                            { northing: distancePickStart.northing, easting: distancePickStart.easting },
+                            { northing: livePoint.northing, easting: livePoint.easting },
+                        );
+                        const liveAzimuth = ((live.bearing * 180) / Math.PI + 360) % 360;
+                        primaryInput = (
+                            <span className="font-mono text-xs text-white">
+                                {measurePickKind === 'inverse'
+                                    ? formatBearing(live.bearing)
+                                    : `Az ${liveAzimuth.toFixed(4)}°`}
+                                {' · '}
+                                <span className="text-cyan-300">{live.distance.toFixed(3)}</span>
+                                <span className="ml-1 text-[10px] text-cyan-400">{unitAbbrev}</span>
+                            </span>
+                        );
+                        secondaryText = (
+                            <div className="flex items-center gap-1 text-[10px] text-gray-400">
+                                <span className="text-gray-300 font-semibold">[Click]</span> Finish · <span className="text-gray-300 font-semibold">[Esc]</span> Cancel
+                            </div>
+                        );
+                    }
+                } else if (activeGrip) {
                     badgeText = 'STRETCH';
                     badgeColor = 'bg-rose-900/80 text-rose-200 border-rose-500/50';
                     primaryInput = (
@@ -20549,6 +22507,22 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
                                 <span className="text-amber-300 font-mono">◈ {activeOsnapPoint.mode} · </span>
                             ) : null}
                             <span>[Click] Place · [Esc] Cancel · [O] Ortho</span>
+                        </div>
+                    );
+                } else if (isAreaMeasureMode) {
+                    const totalArea = areaMeasureItems.reduce((sum, item) => sum + item.areaSqFt, 0);
+                    badgeText = 'AREA';
+                    badgeColor = 'bg-cyan-900/80 text-cyan-200 border-cyan-500/50';
+                    primaryInput = (
+                        <span className="font-medium text-white">
+                            {areaMeasureItems.length > 0
+                                ? `${areaMeasureItems.length} ${areaMeasureItems.length === 1 ? 'area' : 'areas'} · ${Math.round(totalArea).toLocaleString('en-US')} sq ft`
+                                : 'Click inside a closed area'}
+                        </span>
+                    );
+                    secondaryText = (
+                        <div className="flex items-center gap-1 text-[10px] text-gray-400">
+                            <span className="text-gray-300 font-semibold">[Click]</span> Add area · <span className="text-gray-300 font-semibold">[Enter]</span> Finish · <span className="text-gray-300 font-semibold">[Esc]</span> Cancel
                         </div>
                     );
                 } else if (isSelectionMode || pendingSelectionCommand) {
@@ -20750,6 +22724,7 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
 
                 return (
                     <div
+                        data-testid={isPickingDistance ? 'measure-live-hud' : undefined}
                         className="absolute z-50 pointer-events-none select-none transition-all duration-75 ease-out"
                         style={{ left: hudLeft, top: hudTop }}
                     >
@@ -21218,6 +23193,12 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
                         setSelectedLineIds(new Set());
                     }
                     : undefined}
+                onConvertToInclusion={onConvertSelectionToInclusion
+                    ? (sel) => {
+                        onConvertSelectionToInclusion(sel);
+                        setSelectedLineIds(new Set());
+                    }
+                    : undefined}
             />
 
             <HatchPropertiesDialog
@@ -21253,6 +23234,19 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
                         onOpenHatchManager();
                     }
                     : undefined}
+            />
+
+            <AreaSummaryPanel
+                items={areaMeasureItems}
+                isOpen={isAreaSummaryOpen}
+                isMeasuring={isAreaMeasureMode}
+                onClose={closeAreaSummary}
+                onFinish={finishAreaMeasure}
+                onClear={clearAreaMeasurement}
+                onRemove={removeAreaMeasurement}
+                onSaveAsCalc={saveAreaAsCalc}
+                onOpenCalc={openCalcPanel}
+                onPopOut={openAreaSummaryPopOut}
             />
 
             {/* Line Selection Info Panel — retired by default; the Properties dialog replaces it. */}
@@ -21714,7 +23708,7 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
                     : isVertical
                     ? `${viewDirection.horizontal === 'left' ? 'right-full mr-2' : 'left-full ml-2'} ${shouldFlyoutGoAbove ? 'bottom-0' : 'top-0'}`
                     : `${shouldFlyoutGoAbove ? 'bottom-full mb-2' : 'top-full mt-2'} ${viewDirection.horizontal === 'left' ? 'right-0' : 'left-0'}`;
-                const FLYOUT_SHELL = 'max-h-[var(--flyout-max-height)] overflow-y-auto backdrop-blur-xl bg-[#0b1119]/95 border border-white/[0.09] shadow-[0_24px_70px_-16px_rgba(0,0,0,0.9)] text-slate-200';
+                const FLYOUT_SHELL = 'pointer-events-auto max-h-[var(--flyout-max-height)] overflow-y-auto backdrop-blur-xl bg-[#0b1119]/95 border border-white/[0.09] shadow-[0_24px_70px_-16px_rgba(0,0,0,0.9)] text-slate-200';
 
                 const wrapperStyle: React.CSSProperties = isHeaderDocked
                     ? {}
@@ -21736,7 +23730,10 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
                         } as React.CSSProperties}
                         className={isHeaderDocked ? 'relative flex items-center' : 'absolute z-20'}
                     >
-                        {/* Flyouts with orientation-aware placement */}
+                        {/* Flyouts with orientation-aware placement. They are portalled
+                            above the Agent Tool Shelf so a right-docked toolbar never
+                            hides its submenu behind the shelf. */}
+                        <ToolbarFlyoutLayer rect={toolbarFlyoutRect} maxHeight={flyoutMaxHeight}>
                             {isAttributeFlyoutOpen && (
                                 <div className={`absolute ${flyoutPlacementClass} rounded-xl p-3.5 w-64 animate-fade-in-up z-30 ${FLYOUT_SHELL}`}>
                                     <div className="mb-3 flex items-center justify-between border-b border-white/[0.07] pb-2">
@@ -21861,7 +23858,7 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
 
                             {isDrawingToolsMenuOpen && typeof document !== 'undefined' && createPortal(
                                 <div
-                                    className={`fixed z-[100] rounded-xl p-1.5 animate-fade-in-up w-60 ${FLYOUT_SHELL}`}
+                                    className={`fixed z-[9989] rounded-xl p-1.5 animate-fade-in-up w-60 ${FLYOUT_SHELL}`}
                                     style={drawMenuAnchor ? {
                                         left: drawMenuAnchor.left,
                                         top: drawMenuAnchor.top,
@@ -22338,6 +24335,7 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
                                     )}
                                 </div>
                             )}
+                        </ToolbarFlyoutLayer>
 
                             {/* Orientation Tuple (OT / UCS) Flyout */}
                             {isOtPopupOpen && (() => {
@@ -22418,7 +24416,7 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
                                     <div
                                         role="dialog"
                                         aria-label="Origin Tools"
-                                        className={`fixed z-[100] w-72 max-w-[calc(100vw-1rem)] rounded-xl p-3.5 text-xs animate-fade-in-up ${FLYOUT_SHELL}`}
+                                        className={`fixed z-[9989] w-72 max-w-[calc(100vw-1rem)] rounded-xl p-3.5 text-xs animate-fade-in-up ${FLYOUT_SHELL}`}
                                         style={originPopupStyle}
                                     >
                                         <div className="mb-2.5 flex items-center justify-between border-b border-white/[0.07] pb-2">
@@ -22730,6 +24728,26 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
                                     <ToolbarDimensionIcon className="w-5 h-5"/>
                                 </button>
 
+                                <button
+                                    data-no-drag
+                                    onClick={() => {
+                                        setIsZoomExtentsOpen(false);
+                                        setIsAttributeFlyoutOpen(false);
+                                        setIsZoomToPointOpen(false);
+                                        setIsFindPointsOpen(false);
+                                        setIsLayerPanelOpen(false);
+                                        setIsDrawingToolsMenuOpen(false);
+                                        setIsDimFlyoutOpen(false);
+                                        setIsOtPopupOpen(false);
+                                        startInverseMode();
+                                    }}
+                                    className={`p-2.5 rounded-lg transition-colors ${isPickingDistance && measurePickKind === 'inverse' ? 'bg-cyan-600' : 'hover:bg-gray-800'}`}
+                                    title="Inverse between two points (II)"
+                                    aria-label="Inverse between two points"
+                                >
+                                    <ToolbarInverseIcon className="w-5 h-5" />
+                                </button>
+
                                 {/* Symbol exclusion mode — click points to hide their symbols */}
                                 <button
                                     data-no-drag
@@ -22777,8 +24795,8 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
 
                                 <button
                                     data-no-drag
-                                    onClick={() => setIsLayerPanelOpen(v => !v)}
-                                    className={`p-2.5 rounded-lg transition-colors ${isLayerPanelOpen ? 'bg-cyan-600 hover:bg-cyan-700' : 'hover:bg-gray-800'}`}
+                                    onClick={() => (props.onOpenDataVisibility ? props.onOpenDataVisibility() : setIsLayerPanelOpen(v => !v))}
+                                    className={`p-2.5 rounded-lg transition-colors ${(props.isDataVisibilityOpen ?? isLayerPanelOpen) ? 'bg-cyan-600 hover:bg-cyan-700' : 'hover:bg-gray-800'}`}
                                     title="Data Visibility"
                                     aria-label="Data Visibility"
                                 >
@@ -22942,6 +24960,8 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
                                 const value = field ? commandPromptValues[field.key] : '';
                                 return `${activeCommandPrompt.title}: ${field ? field.label : 'Apply'}${value ? ` = ${value}` : ''} — type a value${field?.kind === 'point' ? ' (E,N)' : ''} or use the on-canvas controls [${commandPromptIndex + 1}/${activeCommandPrompt.fields.length}] [Enter applies, Esc cancels]`;
                             })()
+                        : isAreaMeasureMode
+                        ? `AREA: Click inside a closed area or select a closed object${areaMeasureItems.length > 0 ? ` — ${areaMeasureItems.length} ${areaMeasureItems.length === 1 ? 'area' : 'areas'} · ${Math.round(areaMeasureTotalSqFt).toLocaleString('en-US')} sq ft` : ''} [Enter finish · Esc cancel]`
                         : pendingSelectionCommand
                         ? `${pendingSelectionCommand.label}: Select entities — left-click to pick, drag a window, MMB pans [Enter to apply, Esc to cancel]`
                         : isScalingSelection
@@ -23117,6 +25137,8 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
                     onStartScale: startScaleMode,
                     onStartMirror: startMirrorMode,
                     onStartDistance: startDistanceMode,
+                    onStartInverse: startInverseMode,
+                    findPointByNumber,
                     onStartMove: startMoveMode,
                     onStartOffset: startOffsetMode,
                     onSelectAll: selectAllEntitiesCommand,
@@ -23168,6 +25190,13 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
                         // command supersedes it. Selection helpers keep a pending
                         // command armed (which also re-arms it if needed).
                         if (verb === 'numeric' || verb === 'coordinate') return;
+                        // A new command supersedes an open AREA session; until then
+                        // AREA keeps ownership of canvas picks and the summary.
+                        if (isAreaMeasureMode && verb !== 'area') {
+                            setIsAreaMeasureMode(false);
+                            setAreaMeasureItems([]);
+                            setIsAreaSummaryOpen(false);
+                        }
                         if (activeCommandPrompt) cancelCommandPrompt();
                         if (verb === 'select' || verb === 'box' || verb === 'select_all' || verb === 'deselect' || verb === 'help' || verb === 'key_info' || verb === 'clear' || verb === 'properties') return;
                         setPendingSelectionCommand(null);
@@ -23187,6 +25216,7 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
                     onStartRectangle: startRectangleMode,
                     onStartPolygon: startPolygonMode,
                     onCreatePolygon: drawPolygonCommand,
+                    onMeasureArea: measureAreaCommand,
                     onStartHatch: (opts) => {
                         finishDrawing();
                         if (opts?.mode) setHatchSubMode(opts.mode);
@@ -23455,6 +25485,7 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
                     runningOsnaps: runningOsnapLabel,
                     osnapOverride: inlineOsnapOverride ? OSNAP_LABELS[inlineOsnapOverride] : null,
                     isOrthoEnabled,
+                    forcedSnaps: isPickingDistance ? (measurePickKind === 'inverse' ? 'INVERSE' : 'DIST') : null,
                 }}
                 snapControls={{
                     enabled: isRunningOsnapsEnabled,
@@ -23507,6 +25538,7 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
                 chatToolDialogs={props.chatToolDialogs}
                 agentChatOpenSignal={props.agentChatOpenSignal}
                 quickThoughtDismissSignal={props.quickThoughtDismissSignal}
+                markupFocusSignal={props.markupFocusSignal}
                 boundaryQuickActions={props.boundaryQuickActions}
                 workflowThought={props.workflowThought}
                 quickThoughtHint={props.quickThoughtHint}
@@ -23515,6 +25547,8 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
                 showStatusBadges={props.settings.commandBar?.showStatusBadges ?? true}
                 onHeightChange={handleCommandBarHeightChange}
                 onQuickThoughtHeightChange={props.onQuickThoughtHeightChange}
+                onMarkupSend={props.onMarkupSend}
+                markupHasDrawableContent={points.length > 0 || lines.length > 0 || (props.centerlines?.length ?? 0) > 0}
                 rightExtension={props.commandBarRightExtension ?? 0}
                 introPulse={props.commandBarIntroPulse}
             />

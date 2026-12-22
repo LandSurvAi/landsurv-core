@@ -18,6 +18,12 @@ const technologies = [
   // UI & Icons
   { name: 'Lucide React', description: 'Comprehensive icon library with 400+ consistent, scalable SVG icons for modern UI design', license: 'ISC License', url: 'https://lucide.dev/' },
   { name: 'React QR Code', description: 'Generates QR codes from data, enabling easy sharing and integration of project information', license: 'MIT License', url: 'https://www.npmjs.com/package/react-qr-code' },
+  { name: 'Inter (Fontsource Variable)', description: 'Self-hosted variable UI typeface used across the welcome screen and workspace surfaces', license: 'SIL Open Font License 1.1', url: 'https://fontsource.org/fonts/inter' },
+
+  // 3D, Mapping & Geometry
+  { name: 'Babylon.js', description: 'WebGL/WebGPU 3D engine rendering the Raw Replay survey scene, 3D map view, and augmented-reality geometry', license: 'Apache License 2.0', url: 'https://www.babylonjs.com/' },
+  { name: 'Leaflet', description: 'Lightweight interactive map library powering ArcGIS zoning and parcel map views', license: 'BSD-2-Clause License', url: 'https://leafletjs.com/' },
+  { name: 'polygon-clipping', description: 'Boolean polygon operations used to clip surfaces, soil limitations, and project areas to inclusion boundaries', license: 'MIT License', url: 'https://github.com/mfogel/polygon-clipping' },
   
   // APIs & Services
   { name: 'Google Gemini API', description: 'Advanced multimodal AI model for understanding text, images, and generating intelligent responses', license: 'Google Cloud Platform Terms of Service', url: 'https://ai.google.dev/' },
@@ -51,6 +57,7 @@ const technologies = [
   { name: 'SAM-Road', description: 'Deep learning framework for road network graph and centerline extraction from aerial and satellite imagery (CVPRW 2024), converting raster corridors into CAD-ready road alignments', license: 'MIT License', url: 'https://github.com/htcr/sam_road' },
   { name: 'Meta Segment Anything (SAM)', description: 'Foundational vision transformer model for zero-shot promptable image and remote sensing segmentation', license: 'Apache License 2.0', url: 'https://github.com/facebookresearch/segment-anything' },
   { name: 'PyTorch & Torchvision', description: 'Scientific computing and deep learning framework powering local workstation and serverless GPU tensor inference', license: 'BSD-3-Clause License', url: 'https://pytorch.org/' },
+  { name: 'NodeODM (OpenDroneMap)', description: 'Photogrammetry engine that turns overlapping drone imagery into orthomosaics, point clouds, and DSM outputs for the Drone Agent', license: 'AGPL-3.0 License', url: 'https://www.opendronemap.org/' },
   
   // Authentication & Security
   { name: 'jsonwebtoken (JWT)', description: 'Creates and verifies JSON Web Tokens for stateless authentication and secure API access', license: 'MIT License', url: 'https://github.com/auth0/node-jsonwebtoken' },
@@ -70,6 +77,7 @@ const technologies = [
   { name: 'Flask', description: 'Lightweight web framework for building the GNSS worker microservice backend', license: 'BSD License', url: 'https://flask.palletsprojects.com/' },
   { name: 'Flask-CORS', description: 'Enables cross-origin requests from the frontend to the GNSS processing backend', license: 'MIT License', url: 'https://pypi.org/project/flask-cors/' },
   { name: 'RINEX 2.11 & 3.03 Specification', description: 'Standard format for GNSS observation data, enabling processing of GPS/GLONASS/Galileo/BeiDou measurements', license: 'IGS Terms of Use', url: 'https://www.igs.org/formats' },
+  { name: 'RTKLIB', description: 'Open-source GNSS processing engine used for RINEX positioning and baseline solutions', license: 'BSD-2-Clause License', url: 'https://github.com/tomojitakasu/RTKLIB' },
   { name: 'GPS/GNSS Algorithms', description: 'Implementation of satellite positioning algorithms including single-point positioning and least-squares solutions', license: 'Open Source Implementation', url: 'https://github.com/topics/gnss-positioning' },
   { name: 'WGS84 Coordinate Transformations', description: 'Converts between geodetic (lat/lon/altitude) and ECEF (Earth-Centered Earth-Fixed) coordinates', license: 'Public Domain', url: 'https://en.wikipedia.org/wiki/World_Geodetic_System' },
   { name: 'DOP (Dilution of Precision) Calculations', description: 'Calculates GDOP, PDOP, HDOP metrics to assess GNSS solution quality and reliability', license: 'Public Domain', url: 'https://en.wikipedia.org/wiki/Dilution_of_precision' },
@@ -86,11 +94,27 @@ const technologies = [
   { name: 'Redis', description: 'In-memory cache and job queue for fast data access and asynchronous task processing', license: 'Server Side Public License (SSPL)', url: 'https://redis.io/' },
   { name: 'Docker', description: 'Containerization platform that packages applications with dependencies for consistent deployment', license: 'Apache License 2.0', url: 'https://www.docker.com/' },
   { name: 'Google Cloud Run', description: 'Serverless platform for deploying containerized applications with automatic scaling and zero idle cost', license: 'Google Cloud Platform Terms of Service', url: 'https://cloud.google.com/run' },
+  { name: 'Firebase Admin SDK', description: 'Server-side Firestore access for trial ledgers, deed credits, visitor records, and durable project metadata', license: 'Apache License 2.0', url: 'https://firebase.google.com/docs/admin/setup' },
+  { name: 'Google Cloud Storage', description: 'Durable object storage for uploaded documents, deed artifacts, and generated downloads', license: 'Apache License 2.0', url: 'https://cloud.google.com/storage' },
+  { name: 'google-auth-library', description: 'Service-account and OAuth token handling for Google Cloud APIs', license: 'Apache License 2.0', url: 'https://github.com/googleapis/google-auth-library-nodejs' },
+  { name: 'Google APIs Node.js Client', description: 'Gmail and Google Workspace API client used for transactional email and artifact delivery', license: 'Apache License 2.0', url: 'https://github.com/googleapis/google-api-nodejs-client' },
+  { name: 'Stripe Node SDK', description: 'Subscription plans, enabling keys, and checkout integration', license: 'MIT License', url: 'https://github.com/stripe/stripe-node' },
+  { name: 'Winston', description: 'Structured server logging for request tracing and operational diagnostics', license: 'MIT License', url: 'https://github.com/winstonjs/winston' },
+  
+  // Python Services (Geo-AI & Scout)
+  { name: 'FastAPI', description: 'Python web framework serving the geo-AI segmentation and feature-extraction worker', license: 'MIT License', url: 'https://fastapi.tiangolo.com/' },
+  { name: 'Uvicorn', description: 'ASGI server running the FastAPI geo-AI workers', license: 'BSD-3-Clause License', url: 'https://www.uvicorn.org/' },
+  { name: 'Pydantic', description: 'Typed request and response validation for the Python services', license: 'MIT License', url: 'https://docs.pydantic.dev/' },
+  { name: 'Shapely', description: 'Planar geometry operations for extracted features and topology cleanup', license: 'BSD-3-Clause License', url: 'https://shapely.readthedocs.io/' },
+  { name: 'OpenCV', description: 'Raster pre-processing and image analysis for planimetric feature extraction', license: 'Apache License 2.0', url: 'https://opencv.org/' },
+  { name: 'Playwright for Python', description: 'Browser automation runtime used by the Scout research service', license: 'Apache License 2.0', url: 'https://playwright.dev/python/' },
+  { name: 'PyMuPDF', description: 'PDF text and layout extraction for Scout document research', license: 'AGPL-3.0 License', url: 'https://pymupdf.readthedocs.io/' },
+  { name: 'Model Context Protocol Python SDK', description: 'MCP server toolkit used by the Scout agent for tool-call interoperability', license: 'MIT License', url: 'https://github.com/modelcontextprotocol/python-sdk' },
   
   // C3DMCP (Civil 3D Cloud Integration)
   { name: 'civil3d-mcp', description: 'Custom Model Context Protocol server enabling AI-powered command execution and real-time communication with Autodesk Civil 3D through WebSocket and Gemini AI integration', license: 'ISC License', url: 'https://github.com/civil3d-mcp/civil3d-mcp' },
-  { name: '.NET Framework 4.8', description: 'Microsoft framework providing APIs for Windows desktop applications and Civil 3D plugin development', license: 'Microsoft Software License', url: 'https://www.microsoft.com/en-us/download/details.aspx?id=30653' },
-  { name: 'WPF (Windows Presentation Foundation)', description: 'Desktop UI framework for building the graphical interface of the Civil 3D plugin', license: 'Microsoft Software License', url: 'https://learn.microsoft.com/en-us/dotnet/desktop/wpf/' },
+  { name: '.NET 8', description: 'Microsoft runtime for the Civil 3D and IntelliCAD connectors, targeting net8.0 for desktop plugin development', license: 'MIT License', url: 'https://dotnet.microsoft.com/' },
+  { name: 'Windows Forms (WinForms)', description: 'Desktop UI toolkit used for the Civil 3D connector palette and settings dialogs', license: 'MIT License', url: 'https://learn.microsoft.com/en-us/dotnet/desktop/winforms/' },
   { name: 'Autodesk Civil 3D SDK', description: 'Official API for creating plugins that integrate with and extend Civil 3D functionality', license: 'Autodesk Developer Network Agreement', url: 'https://www.autodesk.com/developer-network/platform-technologies/civil-3d' },
   { name: 'WebSocketSharp', description: 'C# WebSocket client library for establishing secure real-time communication with the cloud backend', license: 'MIT License', url: 'https://github.com/sta/websocket-sharp' },
   { name: 'Newtonsoft.Json (JSON.NET)', description: 'JSON serialization library for converting between C# objects and JSON message protocol', license: 'MIT License', url: 'https://www.newtonsoft.com/json' },

@@ -1,10 +1,13 @@
 import React, { useState, useMemo, useEffect } from 'react';
-import type { TinSurface, SteepSlopeRunResult, SteepSlopeBand, InclusionBoundary } from '../types.ts';
+import type { TinSurface, SteepSlopeRunResult, SteepSlopeBand, InclusionBoundary, ContourGeneration } from '../types.ts';
 import { SlopeIcon } from './icons.tsx';
 
 interface SteepSlopePanelProps {
   tinSurfaces: TinSurface[];
+  contourGenerations: ContourGeneration[];
   onToggleTinSurfaceVisibility: (id: string) => void;
+  /** Build and store a TIN from a contour generation, returning the new surface. */
+  onCreateTinFromContours: (generationId: string) => TinSurface | null;
   onRunAnalysis: (
     tinId: string,
     minComponentLinearSpan: number,
@@ -16,6 +19,12 @@ interface SteepSlopePanelProps {
   onToggleGeometryVisibility: () => void;
   onClearGeometry: () => void;
   onOpenReport: () => void;
+  /** True when the last run produced raw pre-cull overlay geometry. */
+  preCullOverlayAvailable?: boolean;
+  /** Whether the pre-cull overlay is currently shown on the canvas. */
+  preCullOverlayVisible?: boolean;
+  /** Toggle the pre-cull overlay without re-running the analysis. */
+  onTogglePreCullOverlay?: () => void;
 }
 
 const DEFAULT_BANDS: SteepSlopeBand[] = [
@@ -34,15 +43,22 @@ const DEFAULT_BANDS: SteepSlopeBand[] = [
  */
 export const SteepSlopePanel: React.FC<SteepSlopePanelProps> = ({
   tinSurfaces,
+  contourGenerations,
   onToggleTinSurfaceVisibility,
+  onCreateTinFromContours,
   onRunAnalysis,
   inclusionBoundaries,
   steepSlopeSegmentCount,
   onToggleGeometryVisibility,
   onClearGeometry,
   onOpenReport,
+  preCullOverlayAvailable = false,
+  preCullOverlayVisible = false,
+  onTogglePreCullOverlay,
 }) => {
   const [selectedTinId, setSelectedTinId] = useState<string>('');
+  const [contourSourceId, setContourSourceId] = useState<string>('');
+  const [requestedTinId, setRequestedTinId] = useState<string | null>(null);
   const [minSpan, setMinSpan] = useState<number>(6);
   const [includeBoundaryId, setIncludeBoundaryId] = useState<string>('');
   const [bands, setBands] = useState<SteepSlopeBand[]>(() => DEFAULT_BANDS.map(b => ({ ...b })));
@@ -50,17 +66,36 @@ export const SteepSlopePanel: React.FC<SteepSlopePanelProps> = ({
   const [isRunning, setIsRunning] = useState(false);
 
   // Auto-select the first available TIN, and keep selection valid as surfaces
-  // are added or removed.
+  // are added or removed. A contour-built TIN arrives after the callback, so
+  // hold the requested id until the parent's new surface list reaches us.
   useEffect(() => {
     if (tinSurfaces.length === 0) {
       if (selectedTinId) setSelectedTinId('');
+      return;
+    }
+    if (requestedTinId) {
+      if (tinSurfaces.some(t => t.id === requestedTinId)) {
+        setSelectedTinId(requestedTinId);
+        setRequestedTinId(null);
+      }
       return;
     }
     const stillExists = tinSurfaces.some(t => t.id === selectedTinId);
     if (!stillExists) {
       setSelectedTinId(tinSurfaces[0].id);
     }
-  }, [tinSurfaces, selectedTinId]);
+  }, [tinSurfaces, selectedTinId, requestedTinId]);
+
+  // Keep the contour-generation picker pointed at an existing generation.
+  useEffect(() => {
+    if (contourGenerations.length === 0) {
+      if (contourSourceId) setContourSourceId('');
+      return;
+    }
+    if (!contourGenerations.some(g => g.id === contourSourceId)) {
+      setContourSourceId(contourGenerations[contourGenerations.length - 1].id);
+    }
+  }, [contourGenerations, contourSourceId]);
 
   const selectedTin = useMemo(
     () => tinSurfaces.find(t => t.id === selectedTinId) ?? null,
@@ -92,6 +127,12 @@ export const SteepSlopePanel: React.FC<SteepSlopePanelProps> = ({
     setBands(prev => prev.filter((_, i) => i !== idx));
   };
 
+  const handleBuildContourTin = () => {
+    if (!contourSourceId) return;
+    const surface = onCreateTinFromContours(contourSourceId);
+    if (surface) setRequestedTinId(surface.id);
+  };
+
   const handleRun = () => {
     if (!selectedTin) return;
     setIsRunning(true);
@@ -119,7 +160,7 @@ export const SteepSlopePanel: React.FC<SteepSlopePanelProps> = ({
           <p className="text-sm font-medium text-gray-300">No TIN surface loaded</p>
           <p className="text-xs text-gray-500 leading-snug">
             Import a TIN surface using the <span className="text-rose-300 font-semibold">TIN</span> button
-            in the canvas toolbar (supports Carlson <span className="text-gray-300">.tin</span> and
+            in the canvas toolbar (supports proprietary Ai-TIN <span className="text-gray-300">.ait</span> and
             LandXML). Once a surface is loaded it appears here for slope-band analysis.
           </p>
         </div>
@@ -168,6 +209,37 @@ export const SteepSlopePanel: React.FC<SteepSlopePanelProps> = ({
           )}
         </div>
 
+        {/* Align the bands to the drawing contours instead of an imported mesh. */}
+        {contourGenerations.length > 0 && (
+          <div className="rounded border border-cyan-700/40 bg-cyan-900/10 p-2.5 space-y-2">
+            <div className="text-[10px] uppercase tracking-wide text-cyan-300">Fill to the contours</div>
+            <p className="text-[10px] text-gray-400 leading-snug">
+              An imported TIN keeps its own mesh, so its bands can sit off the contour lines.
+              Build a TIN from a contour generation to put the band edges on the contours.
+            </p>
+            <select
+              id="ss-contour-source"
+              value={contourSourceId}
+              onChange={(e) => setContourSourceId(e.target.value)}
+              className="w-full p-2 text-xs bg-gray-700 border border-gray-600 rounded focus:border-cyan-400 focus:outline-none"
+            >
+              {contourGenerations.map(g => (
+                <option key={g.id} value={g.id}>
+                  {g.name} ({g.isoPaths.length} paths)
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              onClick={handleBuildContourTin}
+              disabled={!contourSourceId}
+              className="w-full py-1.5 text-xs font-semibold rounded border border-cyan-500/40 bg-cyan-800/30 hover:bg-cyan-700/40 disabled:opacity-50 disabled:cursor-not-allowed text-cyan-100 transition-colors"
+            >
+              Build TIN from these contours
+            </button>
+          </div>
+        )}
+
         {/* Run Settings */}
         <div className="rounded border border-gray-700/70 bg-gray-700/20 p-2.5 space-y-2">
           <div className="text-[10px] uppercase tracking-wide text-gray-400">Run Settings</div>
@@ -186,7 +258,8 @@ export const SteepSlopePanel: React.FC<SteepSlopePanelProps> = ({
             />
             <p className="text-[10px] text-gray-500 mt-1 leading-snug">
               Connected steep regions shorter than this span are filtered out so isolated noise
-              doesn&apos;t clutter the result.
+              doesn&apos;t clutter the result. Filtered areas are healed with the surrounding bands
+              so the surface stays hole-free.
             </p>
           </div>
           <div>
@@ -204,6 +277,23 @@ export const SteepSlopePanel: React.FC<SteepSlopePanelProps> = ({
                 <option key={b.id} value={b.id}>{b.name}</option>
               ))}
             </select>
+          </div>
+          <div className="pt-1.5 border-t border-gray-700/50">
+            <label className="flex items-center gap-2 text-[11px] text-gray-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={preCullOverlayVisible}
+                onChange={() => onTogglePreCullOverlay?.()}
+                disabled={!preCullOverlayAvailable}
+                className="accent-rose-500"
+              />
+              Show pre-cull overlay
+            </label>
+            <p className="text-[10px] text-gray-500 mt-1 leading-snug">
+              {preCullOverlayAvailable
+                ? 'Translucent raw bands from before minimum-span culling. Filtered shards stay visible here for comparison.'
+                : 'Run an analysis to enable the before-culling comparison overlay.'}
+            </p>
           </div>
         </div>
 

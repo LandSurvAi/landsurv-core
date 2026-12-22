@@ -23,6 +23,7 @@
 import React, { useEffect, useState, useRef, useCallback } from 'react';
 import type { SurveyPoint, SurveyLine, JobInfo, CustomSymbol, StreetLabel, ProjectionSetting } from '../../types.ts';
 import { detectProjectionForCoordinates, detectProjectionFromBrowser } from '../../utils/autoProjection.ts';
+import { projectionDisplayCode } from '../../utils/projections.ts';
 import {
   type OrchestratorPhase,
   type ZoningContext,
@@ -305,7 +306,7 @@ export default function AutoDraftPanel({
         onProjectionDetected?.(detected.projection);
       }
       setLocationNotice(
-        `Using ${detected.label}${nextEpsg ? ` (EPSG:${nextEpsg})` : ''}.`,
+        `Using ${detected.label}${nextEpsg ? ` (${projectionDisplayCode(nextEpsg)})` : ''}.`,
       );
       await resolvePreview(nextLocation || locationText, nextEpsg);
     } catch (error) {
@@ -592,7 +593,7 @@ export default function AutoDraftPanel({
               <p className="text-[10px] text-gray-500 leading-snug">
                 {locationText || defaultLocationText || 'No location set'}
                 {effectiveProjectEpsg
-                  ? ` · Projection EPSG:${effectiveProjectEpsg}${projectionLabel ? ` · ${projectionLabel}` : ''}`
+                  ? ` · Projection ${projectionDisplayCode(effectiveProjectEpsg)}${projectionLabel ? ` · ${projectionLabel}` : ''}`
                   : ' · No projection set'}
               </p>
               {aoiPreview.status === 'resolving' && (

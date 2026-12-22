@@ -2,8 +2,8 @@
 /**
  * Web Worker that runs TIN parsing off the main thread.
  *
- * Carlson DTM binary parsing (and the convex-hull rebuild fallback) is CPU
- * heavy and fully synchronous. Running it on the main thread freezes the UI
+ * Parsing and triangulation are CPU heavy and fully synchronous. Running them
+ * on the main thread freezes the UI
  * long enough to trigger the browser's "page unresponsive" dialog. This worker
  * performs the identical work in the background and posts the finished
  * `TinSurface` back, keeping the UI responsive.

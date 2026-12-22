@@ -297,14 +297,11 @@ class ARSession {
 
     try {
       const hitTestResults = await this.xrSession.requestHitTest(
-        {
-          space: this.xrBaseRefSpace,
-          offsetRay: new XRRay({ x, y, z: -1 }),
-        },
-        frame
+        new XRRay({ x, y, z: -1 }),
+        this.xrBaseRefSpace
       );
 
-      return hitTestResults;
+      return hitTestResults as unknown as XRHitTestResult[];
     } catch (error) {
       console.warn('Hit test failed:', error);
       return null;

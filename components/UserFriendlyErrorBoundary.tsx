@@ -5,6 +5,7 @@ import React, { Component, ErrorInfo, ReactNode } from 'react';
 import { errorLogger } from '../utils/errorLogger';
 import { emitError } from '../utils/errorReporting';
 import { getRefreshInstructions, getShortRefreshInstruction } from '../utils/browserDetection';
+import { releaseBootIntroOnFatalError } from '../utils/bootIntro';
 
 interface Props {
   children: ReactNode;
@@ -34,6 +35,9 @@ class UserFriendlyErrorBoundary extends Component<Props, State> {
   }
 
   componentDidCatch(error: Error, errorInfo: ErrorInfo) {
+    // Never leave the boot intro covering the crash screen.
+    releaseBootIntroOnFatalError();
+
     // Log to error console silently
     errorLogger.logError({
       type: 'error',

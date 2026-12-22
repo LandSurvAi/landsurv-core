@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import { trackEvent } from '../utils/analytics.ts';
 import './CheckoutPages.css';
 
 interface CheckoutSuccessPageProps {
@@ -27,11 +28,42 @@ const COMPUTE_LABELS: Record<string, string> = {
   '10K': '6,750 hosted compute units',
 };
 
+const PLAN_LABELS: Record<string, string> = {
+  byok: 'Business CAD (BYOK)',
+  solo_pro: 'Business CAD',
+  team: 'Team',
+};
+
 export function getCheckoutSuccessContent(search: string) {
   const params = new URLSearchParams(search);
   const purchaseType = params.get('type');
   const service = SERVICE_LABELS[params.get('service') || ''] || 'Service access';
   const compute = COMPUTE_LABELS[params.get('credits') || ''] || 'Hosted compute credits';
+
+  if (purchaseType === 'extension') {
+    return {
+      message: 'Payment received. Your extra month is now credit on your plan.',
+      purchases: ['One prepaid month'],
+      nextSteps: [
+        'The credit applies automatically to your next invoice',
+        'Your plan keeps renewing normally, so access does not lapse',
+        'Review invoices or manage billing in Settings',
+      ],
+    };
+  }
+
+  if (purchaseType === 'subscription') {
+    const plan = PLAN_LABELS[params.get('plan') || ''] || 'Your plan';
+    return {
+      message: `${plan} is active. A receipt has been sent to the address used at checkout.`,
+      purchases: [`${plan} · monthly subscription`],
+      nextSteps: [
+        'Open the workspace — your plan unlocks automatically',
+        'Manage billing, invoices, or cancellation in Settings',
+        'Cancel anytime; access continues until the end of the billing period',
+      ],
+    };
+  }
 
   if (purchaseType === 'bundle') {
     return {
@@ -97,7 +129,32 @@ export const CheckoutSuccessPage: React.FC<CheckoutSuccessPageProps> = ({ onClos
   const sessionId = new URLSearchParams(window.location.search).get('session_id');
   const [status, setStatus] = useState<CheckoutStatus>('processing');
   const [statusUnavailable, setStatusUnavailable] = useState(!sessionId);
+  const [subscription, setSubscription] = useState<{
+    planId: string | null;
+    currentPeriodEnd: string | null;
+  }>({ planId: null, currentPeriodEnd: null });
+  const [purchaseTotals, setPurchaseTotals] = useState<{ amountTotal: number | null; currency: string | null }>({
+    amountTotal: null,
+    currency: null,
+  });
+  const [serverAnalytics, setServerAnalytics] = useState(false);
+  const purchaseTrackedRef = useRef(false);
+  const returnedTrackedRef = useRef(false);
   const returnToApp = () => onClose ? onClose() : (window.location.href = '/');
+
+  // One checkout_returned per landing on the success page, so the funnel can
+  // distinguish "Stripe sent the visitor back" from "payment was fulfilled".
+  useEffect(() => {
+    if (returnedTrackedRef.current) return;
+    returnedTrackedRef.current = true;
+    const params = new URLSearchParams(window.location.search);
+    trackEvent('checkout_returned', {
+      checkout_type: params.get('type') || 'credits',
+      has_session_id: Boolean(params.get('session_id')),
+      ...(params.get('service') ? { service_plan: params.get('service') } : {}),
+      ...(params.get('credits') ? { credit_package: params.get('credits') } : {}),
+    });
+  }, []);
 
   useEffect(() => {
     if (!sessionId) return;
@@ -109,8 +166,24 @@ export const CheckoutSuccessPage: React.FC<CheckoutSuccessPageProps> = ({ onClos
       try {
         const response = await fetch(`/api/billing/checkout-status?session_id=${encodeURIComponent(sessionId)}`);
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const result = await response.json() as { status?: CheckoutStatus };
+        const result = await response.json() as {
+          status?: CheckoutStatus;
+          amountTotal?: number | null;
+          currency?: string | null;
+          serverAnalytics?: boolean;
+          planId?: string | null;
+          currentPeriodEnd?: string | null;
+        };
         if (cancelled) return;
+        setSubscription({
+          planId: typeof result.planId === 'string' ? result.planId : null,
+          currentPeriodEnd: typeof result.currentPeriodEnd === 'string' ? result.currentPeriodEnd : null,
+        });
+        setPurchaseTotals({
+          amountTotal: typeof result.amountTotal === 'number' ? result.amountTotal : null,
+          currency: typeof result.currency === 'string' ? result.currency : null,
+        });
+        setServerAnalytics(result.serverAnalytics === true);
         if (result.status === 'fulfilled' || result.status === 'failed') {
           setStatus(result.status);
           setStatusUnavailable(false);
@@ -133,7 +206,68 @@ export const CheckoutSuccessPage: React.FC<CheckoutSuccessPageProps> = ({ onClos
     };
   }, [sessionId]);
 
+  // Report a completed purchase exactly once per checkout session. The server
+  // supplies the real amount/currency from Stripe, so GA4 revenue matches the
+  // webhook ledger instead of guessing from the redirect URL.
+  useEffect(() => {
+    if (status !== 'fulfilled' || purchaseTrackedRef.current || !sessionId) return;
+    if (serverAnalytics) {
+      // The Stripe webhook already sent the GA4 purchase via the Measurement
+      // Protocol; a client event here would double-count revenue.
+      purchaseTrackedRef.current = true;
+      return;
+    }
+    const guardKey = `landsurv_purchase_tracked:${sessionId}`;
+    try {
+      if (sessionStorage.getItem(guardKey)) return;
+    } catch { /* storage blocked — fall through and track */ }
+    purchaseTrackedRef.current = true;
+    try { sessionStorage.setItem(guardKey, '1'); } catch { /* best effort */ }
+
+    const params = new URLSearchParams(window.location.search);
+    const purchaseType = params.get('type') || 'credits';
+    const service = params.get('service');
+    const credits = params.get('credits');
+    const items: Array<Record<string, unknown>> = [];
+    if (purchaseType === 'subscription') {
+      const planId = subscription.planId || params.get('plan') || 'plan';
+      items.push({
+        item_id: `plan_${planId}_monthly`,
+        item_name: PLAN_LABELS[planId] ? `${PLAN_LABELS[planId]} plan` : 'Plan',
+        item_category: 'plan',
+        quantity: 1,
+      });
+    }
+    if (service) {
+      items.push({
+        item_id: `service_${service}`,
+        item_name: SERVICE_LABELS[service] ?? 'Service access',
+        quantity: 1,
+      });
+    }
+    if (credits) {
+      items.push({
+        item_id: `compute_${credits}`,
+        item_name: COMPUTE_LABELS[credits] ?? 'Hosted compute credits',
+        quantity: 1,
+      });
+    }
+
+    trackEvent('purchase', {
+      transaction_id: sessionId,
+      currency: purchaseTotals.currency ?? 'USD',
+      ...(purchaseTotals.amountTotal !== null ? { value: purchaseTotals.amountTotal } : {}),
+      checkout_type: purchaseType,
+      items,
+    });
+  }, [status, sessionId, purchaseTotals, serverAnalytics, subscription.planId]);
+
   const presentation = getCheckoutStatusPresentation(status);
+  const isSubscriptionCheckout = new URLSearchParams(window.location.search).get('type') === 'subscription';
+  const confirmedPlanName = subscription.planId ? (PLAN_LABELS[subscription.planId] || 'Your plan') : 'Your plan';
+  const confirmedRenewal = subscription.currentPeriodEnd
+    ? new Date(subscription.currentPeriodEnd).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })
+    : null;
 
   return (
     <div className="checkout-page success">
@@ -141,22 +275,38 @@ export const CheckoutSuccessPage: React.FC<CheckoutSuccessPageProps> = ({ onClos
         <CheckoutBrand />
         <div className="success-icon">{presentation.icon}</div>
         <h1>{presentation.title}</h1>
-        <p className="success-message">{status === 'fulfilled' ? content.message : presentation.message}</p>
+        <p className="success-message">
+          {status === 'fulfilled'
+            ? isSubscriptionCheckout
+              ? `Subscription active — ${confirmedPlanName}.${confirmedRenewal ? ` Renews ${confirmedRenewal}.` : ''}`
+              : content.message
+            : presentation.message}
+        </p>
 
         <div className="details">
           <h3>Your Purchase</h3>
           <ul className="purchase-summary">
-            {content.purchases.map((purchase) => <li key={purchase}>{purchase}</li>)}
+            {(status === 'fulfilled' && isSubscriptionCheckout
+              ? [`${confirmedPlanName} · monthly subscription`, 'Terms of Service signature captured at checkout']
+              : content.purchases
+            ).map((purchase) => <li key={purchase}>{purchase}</li>)}
           </ul>
           <h3 className="next-steps-heading">What Happens Next</h3>
           <ul>
-            {content.nextSteps.map((step) => <li key={step}>{step}</li>)}
+            {(status === 'fulfilled' && isSubscriptionCheckout
+              ? [
+                  'Open the workspace — your plan unlocks automatically',
+                  'Manage billing, invoices, or cancellation in Settings',
+                  'Cancel anytime; access continues until the end of the billing period',
+                ]
+              : content.nextSteps
+            ).map((step) => <li key={step}>{step}</li>)}
           </ul>
         </div>
 
         <p className="checkout-note">
           {status === 'fulfilled'
-            ? 'A detailed confirmation has also been sent to your email.'
+            ? 'A detailed confirmation has also been sent to the address used at checkout.'
             : statusUnavailable
               ? `Status is temporarily unavailable. Keep this support reference: ${sessionId || 'missing-session-reference'}`
               : `This page updates automatically. Support reference: ${sessionId}`}
@@ -174,6 +324,17 @@ interface CheckoutCancelPageProps {
 }
 
 export const CheckoutCancelPage: React.FC<CheckoutCancelPageProps> = ({ onClose }) => {
+  const cancelledTrackedRef = useRef(false);
+
+  useEffect(() => {
+    if (cancelledTrackedRef.current) return;
+    cancelledTrackedRef.current = true;
+    const params = new URLSearchParams(window.location.search);
+    trackEvent('checkout_cancelled', {
+      checkout_type: params.get('type') || 'credits',
+    });
+  }, []);
+
   return (
     <div className="checkout-page cancel">
       <div className="checkout-container">

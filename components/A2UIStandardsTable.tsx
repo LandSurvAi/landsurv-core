@@ -6,6 +6,7 @@ import type { A2UIStandardsFacet, A2UIStandardsFilter } from '../types.ts';
 import { StandardsEditor } from './CadManager/StandardsEditor.tsx';
 import { ALL_BUILT_IN_HATCHES, type HatchDefinition } from '../services/hatchLibrary.ts';
 import { HatchSwatch } from './CadManager/HatchCell.tsx';
+import { isReadOnlyStandard } from '../services/pennDotStandard.ts';
 
 const SearchGlyph = () => (
   <svg
@@ -82,6 +83,7 @@ export const A2UIStandardsTable: React.FC<A2UIStandardsTableProps> = ({
   const [fullEditorModal, setFullEditorModal] = useState<'editor' | 'f2f' | 'team-codes' | 'auto-assign' | 'hatches' | null>(null);
 
   const effectiveStandard = localStandardOverride ?? standard;
+  const isPresetReadOnly = isReadOnlyStandard(effectiveStandard);
 
   useEffect(() => {
     setLocalStandardOverride(null);
@@ -94,6 +96,7 @@ export const A2UIStandardsTable: React.FC<A2UIStandardsTableProps> = ({
 
   const commitStandard = useCallback(
     (next: StandardDefinition, recordUndo = true) => {
+      if (isPresetReadOnly) return;
       if (recordUndo && effectiveStandard) {
         setUndoStack(prev => [...prev.slice(-19), effectiveStandard]);
         setRedoStack([]);
@@ -105,7 +108,7 @@ export const A2UIStandardsTable: React.FC<A2UIStandardsTableProps> = ({
         setLocalStandardOverride(next);
       }
     },
-    [dispatch, effectiveStandard],
+    [dispatch, effectiveStandard, isPresetReadOnly],
   );
 
   const handleUndo = useCallback(() => {
@@ -189,6 +192,7 @@ export const A2UIStandardsTable: React.FC<A2UIStandardsTableProps> = ({
   }, [codes]);
 
   const startCodeEdit = (codeKey: string, field: EditableCodeField, currentValue: string) => {
+    if (isPresetReadOnly) return;
     setActiveEdit({
       kind: 'code',
       key: codeKey,
@@ -198,6 +202,7 @@ export const A2UIStandardsTable: React.FC<A2UIStandardsTableProps> = ({
   };
 
   const startLayerEdit = (layerName: string, field: 'linetype' | 'description', currentValue: string) => {
+    if (isPresetReadOnly) return;
     setActiveEdit({
       kind: 'layer',
       key: layerName,
@@ -207,6 +212,7 @@ export const A2UIStandardsTable: React.FC<A2UIStandardsTableProps> = ({
   };
 
   const startLinetypeEdit = (ltName: string, currentValue: string) => {
+    if (isPresetReadOnly) return;
     setActiveEdit({
       kind: 'linetype',
       key: ltName,
@@ -216,7 +222,7 @@ export const A2UIStandardsTable: React.FC<A2UIStandardsTableProps> = ({
   };
 
   const saveActiveEdit = () => {
-    if (!activeEdit || !effectiveStandard) {
+    if (!activeEdit || !effectiveStandard || isPresetReadOnly) {
       setActiveEdit(null);
       return;
     }
@@ -271,12 +277,15 @@ export const A2UIStandardsTable: React.FC<A2UIStandardsTableProps> = ({
   };
 
   const handleAddRow = () => {
+    if (isPresetReadOnly) return;
     const base: StandardDefinition = effectiveStandard ?? {
       name: 'Custom CAD Standard',
+      version: '1.0',
       description: 'Created in the Standards Sheet',
       codes: [],
       layers: [],
       linetypes: [],
+      lastUpdated: new Date().toISOString(),
     };
     let suffix = (base.codes?.length ?? 0) + 1;
     let newCodeName = `NEW${suffix}`;
@@ -311,7 +320,7 @@ export const A2UIStandardsTable: React.FC<A2UIStandardsTableProps> = ({
   };
 
   const handleDeleteCodeRow = (codeKey: string) => {
-    if (!effectiveStandard) return;
+    if (!effectiveStandard || isPresetReadOnly) return;
     commitStandard({
       ...effectiveStandard,
       codes: (effectiveStandard.codes ?? []).filter(c => c.code !== codeKey),
@@ -319,13 +328,16 @@ export const A2UIStandardsTable: React.FC<A2UIStandardsTableProps> = ({
   };
 
   const handleOpenFullSpreadsheet = (modal: 'editor' | 'f2f' | 'team-codes' | 'auto-assign' | 'hatches' = 'editor') => {
+    if (isPresetReadOnly) return;
     if (!effectiveStandard) {
       commitStandard({
         name: 'Custom CAD Standard',
+        version: '1.0',
         description: 'Created in CAD Standards Spreadsheet Editor',
         codes: [],
         layers: [],
         linetypes: [],
+        lastUpdated: new Date().toISOString(),
       }, false);
     }
     setFullEditorModal(modal);
@@ -456,7 +468,9 @@ export const A2UIStandardsTable: React.FC<A2UIStandardsTableProps> = ({
             : codes.length;
 
   const cell = 'px-2 py-1 align-top text-[10px] leading-snug';
-  const editableCell = `${cell} cursor-pointer transition-colors hover:bg-cyan-500/[0.08]`;
+  const editableCell = isPresetReadOnly
+    ? cell
+    : `${cell} cursor-pointer transition-colors hover:bg-cyan-500/[0.08]`;
   const head = 'sticky top-0 z-10 bg-[#0c1320] px-2 py-1 text-left text-[9px] font-bold uppercase tracking-[0.1em] text-slate-500';
 
   const renderInlineInput = (listId?: string) => {
@@ -509,6 +523,14 @@ export const A2UIStandardsTable: React.FC<A2UIStandardsTableProps> = ({
 
       <div className="flex flex-wrap items-center gap-1.5 border-b border-white/[0.07] px-2.5 py-2">
         <span className="mr-auto truncate text-[11px] font-semibold text-slate-200">{effectiveStandard.name}</span>
+        {isPresetReadOnly && (
+          <span
+            data-testid="a2ui-standards-readonly"
+            className="rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[9px] font-semibold text-amber-200"
+          >
+            Read-only preset — duplicate to edit
+          </span>
+        )}
         <span className="rounded border border-white/[0.07] bg-white/[0.03] px-1.5 py-0.5 text-[9px] text-slate-400">
           {codes.length} codes
         </span>
@@ -519,8 +541,9 @@ export const A2UIStandardsTable: React.FC<A2UIStandardsTableProps> = ({
           type="button"
           onClick={handleAddRow}
           data-testid="a2ui-standards-add-row"
-          title="Add a new description key row inline"
-          className="rounded border border-emerald-500/40 bg-emerald-500/10 px-1.5 py-0.5 text-[9px] font-semibold text-emerald-300 transition-colors hover:border-emerald-400 hover:bg-emerald-500/20"
+          disabled={isPresetReadOnly}
+          title={isPresetReadOnly ? 'Read-only preset — duplicate it to edit' : 'Add a new description key row inline'}
+          className="rounded border border-emerald-500/40 bg-emerald-500/10 px-1.5 py-0.5 text-[9px] font-semibold text-emerald-300 transition-colors hover:border-emerald-400 hover:bg-emerald-500/20 disabled:cursor-not-allowed disabled:opacity-40"
         >
           + Add row
         </button>
@@ -547,16 +570,18 @@ export const A2UIStandardsTable: React.FC<A2UIStandardsTableProps> = ({
         <button
           type="button"
           onClick={() => handleOpenFullSpreadsheet('f2f')}
+          disabled={isPresetReadOnly}
           title="Open Field-to-Finish Settings"
-          className="rounded border border-white/[0.1] bg-white/[0.03] px-1.5 py-0.5 text-[9px] font-semibold text-slate-300 transition-colors hover:border-cyan-400/40 hover:text-cyan-200"
+          className="rounded border border-white/[0.1] bg-white/[0.03] px-1.5 py-0.5 text-[9px] font-semibold text-slate-300 transition-colors hover:border-cyan-400/40 hover:text-cyan-200 disabled:cursor-not-allowed disabled:opacity-40"
         >
           F2F
         </button>
         <button
           type="button"
           onClick={() => handleOpenFullSpreadsheet('team-codes')}
+          disabled={isPresetReadOnly}
           title="Open Surveyor Team Code Matcher"
-          className="rounded border border-white/[0.1] bg-white/[0.03] px-1.5 py-0.5 text-[9px] font-semibold text-slate-300 transition-colors hover:border-cyan-400/40 hover:text-cyan-200"
+          className="rounded border border-white/[0.1] bg-white/[0.03] px-1.5 py-0.5 text-[9px] font-semibold text-slate-300 transition-colors hover:border-cyan-400/40 hover:text-cyan-200 disabled:cursor-not-allowed disabled:opacity-40"
         >
           Team Codes
         </button>
@@ -564,7 +589,9 @@ export const A2UIStandardsTable: React.FC<A2UIStandardsTableProps> = ({
           type="button"
           onClick={() => handleOpenFullSpreadsheet('editor')}
           data-testid="a2ui-standards-open-editor"
-          className="rounded border border-cyan-500/40 bg-cyan-500/10 px-1.5 py-0.5 text-[9px] font-semibold text-cyan-300 transition-colors hover:border-cyan-400 hover:bg-cyan-500/20"
+          disabled={isPresetReadOnly}
+          title={isPresetReadOnly ? 'Read-only preset — duplicate it to edit' : 'Open editor'}
+          className="rounded border border-cyan-500/40 bg-cyan-500/10 px-1.5 py-0.5 text-[9px] font-semibold text-cyan-300 transition-colors hover:border-cyan-400 hover:bg-cyan-500/20 disabled:cursor-not-allowed disabled:opacity-40"
         >
           Open editor
         </button>
@@ -716,9 +743,10 @@ export const A2UIStandardsTable: React.FC<A2UIStandardsTableProps> = ({
                       <button
                         type="button"
                         onClick={() => handleDeleteCodeRow(code.code)}
+                        disabled={isPresetReadOnly}
                         aria-label={`Delete code ${code.code}`}
-                        title={`Delete ${code.code}`}
-                        className="rounded px-1 text-[10px] text-slate-600 opacity-0 transition-opacity hover:bg-rose-500/20 hover:text-rose-300 group-hover:opacity-100 focus:opacity-100"
+                        title={isPresetReadOnly ? 'Read-only preset — duplicate it to edit' : `Delete ${code.code}`}
+                        className="rounded px-1 text-[10px] text-slate-600 opacity-0 transition-opacity hover:bg-rose-500/20 hover:text-rose-300 group-hover:opacity-100 focus:opacity-100 disabled:hidden"
                       >
                         ×
                       </button>

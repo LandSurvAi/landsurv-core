@@ -5,7 +5,7 @@
  * Integrated with PostgreSQL database via DatabaseClient for audit logging
  */
 
-import nodemailer from 'nodemailer';
+import nodemailer, { type Transporter } from 'nodemailer';
 import { DatabaseClient } from '../database/client';
 
 /**
@@ -36,7 +36,7 @@ export interface EmailOptions {
  * Email Service
  */
 export class EmailService {
-  private transporter: nodemailer.Transporter;
+  private transporter: Transporter;
   private config: EmailConfig;
   private db: DatabaseClient;
   private useGmailApi: boolean = false;
@@ -154,7 +154,7 @@ export class EmailService {
         </p>
         <hr style="border: none; border-top: 1px solid #eee; margin: 30px 0;">
         <p style="color: #999; font-size: 12px;">
-          © LandSurv.ai. All rights reserved.
+          © LandSurv.ai™. All rights reserved. · A product of LSAI, Inc.
         </p>
       </div>
     `;
@@ -220,7 +220,7 @@ export class EmailService {
         </p>
         <hr style="border: none; border-top: 1px solid #eee; margin: 30px 0;">
         <p style="color: #999; font-size: 12px;">
-          © LandSurv.ai. All rights reserved.
+          © LandSurv.ai™. All rights reserved. · A product of LSAI, Inc.
         </p>
       </div>
     `;
@@ -281,7 +281,7 @@ export class EmailService {
         </ul>
         <hr style="border: none; border-top: 1px solid #eee; margin: 30px 0;">
         <p style="color: #999; font-size: 12px;">
-          © LandSurv.ai. All rights reserved.
+          © LandSurv.ai™. All rights reserved. · A product of LSAI, Inc.
         </p>
       </div>
     `;
@@ -331,7 +331,7 @@ export class EmailService {
         <p>If you did not request this action, please sign in to your account immediately and cancel the deletion.</p>
         <hr style="border: none; border-top: 1px solid #eee; margin: 30px 0;">
         <p style="color: #999; font-size: 12px;">
-          © LandSurv.ai. All rights reserved.
+          © LandSurv.ai™. All rights reserved. · A product of LSAI, Inc.
         </p>
       </div>
     `;

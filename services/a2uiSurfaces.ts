@@ -33,7 +33,8 @@ export type A2UISurfaceCategory =
   | 'workspace'
   | 'protocol'
   | 'dialog'
-  | 'system';
+  | 'system'
+  | 'help';
 
 export type A2UISurfaceAccent = 'cyan' | 'emerald' | 'amber' | 'fuchsia' | 'sky' | 'rose';
 
@@ -92,6 +93,17 @@ export const A2UI_SURFACE_CATALOG: readonly A2UISurfaceDefinition[] = [
     agent: AgentType.RAW_REPLAY,
     widgetType: 'raw-upload',
     keywords: ['raw', 'rw5', 'gsi', 'field book', 'observations', 'replay'],
+  },
+  {
+    id: 'raw-replay-surface-overview',
+    title: 'Surface Review',
+    description: 'Float, chat, or dock a live field-record surface review with an orthographic, spinnable plan view.',
+    category: 'workspace',
+    glyph: '◬',
+    accent: 'amber',
+    audiences: ['workspace'],
+    agent: AgentType.RAW_REPLAY,
+    keywords: ['surface', 'overview', 'raw replay', 'tin', 'ortho', 'orthographic', 'spin', 'review'],
   },
   {
     id: 'capture-civil-drafter',
@@ -483,7 +495,7 @@ export const A2UI_SURFACE_CATALOG: readonly A2UISurfaceDefinition[] = [
   },
   {
     id: 'workspace-dirt-volume',
-    title: 'Dirt Volume',
+    title: 'Earth Volume',
     description:
       'End-area and TIN-to-TIN earthwork takeoffs with scenario comparison and PDF quantity reports.',
     category: 'workspace',
@@ -492,7 +504,7 @@ export const A2UI_SURFACE_CATALOG: readonly A2UISurfaceDefinition[] = [
     audiences: ['workspace'],
     agent: AgentType.DIRT_VOLUME_AGENT,
     widgetType: 'dirt-volume-panel',
-    keywords: ['dirt volume', 'earthwork', 'cut and fill', 'cut/fill', 'cubic yards', 'stockpile', 'end area'],
+    keywords: ['earth volume', 'dirt volume', 'earthwork', 'cut and fill', 'cut/fill', 'cubic yards', 'stockpile', 'end area'],
   },
   {
     id: 'workspace-road-paint',
@@ -530,6 +542,32 @@ export const A2UI_SURFACE_CATALOG: readonly A2UISurfaceDefinition[] = [
     agent: AgentType.TEXT_EDITOR,
     widgetType: 'text-editor',
     keywords: ['text', 'editor', 'markdown', 'md', 'txt', 'deed text', 'notes', 'transcript'],
+  },
+  {
+    id: 'workspace-parcel-data',
+    title: 'Parcel Data',
+    description:
+      'Review, correct, and export parcel records — ownership, legal/situs, valuation, taxes, sale history, and source attributes — without a spreadsheet.',
+    category: 'workspace',
+    glyph: 'P',
+    accent: 'emerald',
+    audiences: ['workspace'],
+    agent: AgentType.DEED_READER,
+    widgetType: 'parcel-data',
+    keywords: [
+      'parcel data',
+      'parcel records',
+      'owner',
+      'landowner list',
+      'legal description',
+      'assessed value',
+      'tax roll',
+      'deed reference',
+      'edit parcel',
+      'export parcels',
+      'csv',
+      'geojson',
+    ],
   },
   {
     id: 'workspace-spreadsheet',
@@ -621,7 +659,7 @@ export const A2UI_SURFACE_CATALOG: readonly A2UISurfaceDefinition[] = [
     id: 'workspace-tin-surfaces',
     title: 'TIN Surfaces',
     description:
-      'Draw a loaded .tin or LandXML surface on the canvas as a wireframe or shaded elevation model, build a surface from contours, and export LandXML or native .tin.',
+      'Draw a loaded proprietary Ai-TIN (.ait) or LandXML surface on the canvas as a wireframe or shaded elevation model, build a surface from contours contained to an inclusion boundary or AOI, and export LandXML or Ai-TIN.',
     category: 'workspace',
     glyph: '△',
     accent: 'cyan',
@@ -674,6 +712,49 @@ export const A2UI_SURFACE_CATALOG: readonly A2UISurfaceDefinition[] = [
     keywords: ['steep slope', 'slope report', 'tin', 'grading'],
   },
   {
+    id: 'workspace-tutorials',
+    title: 'Tutorials & Guides',
+    description: 'Reviewed step-by-step recipes for survey and civil tasks.',
+    category: 'workspace',
+    glyph: '▤',
+    accent: 'cyan',
+    audiences: ['workspace'],
+    agent: AgentType.STEEP_SLOPE_AGENT,
+    keywords: [
+      'tutorial',
+      'tutorials',
+      'guide',
+      'guides',
+      'how to',
+      'step by step',
+      'steep slope',
+      'tin',
+      'surface',
+      'slope bands',
+      'terrain',
+      'points',
+      'point list',
+      'import points',
+      'add point',
+      'csv points',
+      'deed',
+      'deeds',
+      'legal description',
+      'metes and bounds',
+      'boundary',
+      'parcel',
+      'closure',
+      'ocr',
+      'fema',
+      'flood',
+      'flood zone',
+      'floodplain',
+      'nfhl',
+      'bfe',
+      'aoi',
+    ],
+  },
+  {
     id: 'workspace-legal-writer',
     title: 'Legal Description Writer',
     description: 'Author and regenerate metes-and-bounds legal descriptions with custom formatting.',
@@ -696,6 +777,29 @@ export const A2UI_SURFACE_CATALOG: readonly A2UISurfaceDefinition[] = [
     audiences: ['workspace'],
     agent: AgentType.CAD_MANAGER,
     keywords: ['legend', 'symbol key', 'key map', 'hatch legend', 'paperspace legend'],
+  },
+  {
+    id: 'workspace-calc',
+    title: 'Calc',
+    description:
+      'Save measured areas as named take-offs, show or hide them on the canvas, and push area tables to the paper-space sheet.',
+    category: 'workspace',
+    glyph: '∑',
+    accent: 'emerald',
+    audiences: ['workspace'],
+    widgetType: 'calc',
+    keywords: [
+      'calc',
+      'calculation',
+      'area takeoff',
+      'take-off',
+      'impervious',
+      'pervious',
+      'acreage',
+      'quantities',
+      'paperspace table',
+      'sheet',
+    ],
   },
   {
     id: 'workspace-sheet-view',
@@ -743,6 +847,17 @@ export const A2UI_SURFACE_CATALOG: readonly A2UISurfaceDefinition[] = [
   },
 
   // ── Dialogs and system ────────────────────────────────────────────────────
+  {
+    id: 'area-summary',
+    title: 'Area summary',
+    description:
+      'Review the live AREA take-off — per-object area, perimeter, combined total, category, and Calc save.',
+    category: 'dialog',
+    glyph: '▱',
+    accent: 'cyan',
+    audiences: ['workspace'],
+    keywords: ['area', 'area summary', 'measure', 'measurement', 'takeoff', 'take-off', 'acreage', 'perimeter', 'calc'],
+  },
   {
     id: 'point-studio',
     title: 'Point Studio',
@@ -810,6 +925,26 @@ export const A2UI_SURFACE_CATALOG: readonly A2UISurfaceDefinition[] = [
     accent: 'cyan',
     audiences: ['workspace'],
     keywords: ['help', 'commands', 'reference'],
+  },
+  {
+    id: 'help-index',
+    title: 'Help & guides',
+    description: 'Browse every contextual guide, from AOI scoping to drafting and analysis.',
+    category: 'help',
+    glyph: '?',
+    accent: 'cyan',
+    audiences: ['workspace'],
+    keywords: ['help', 'guides', 'topics', 'documentation', 'how to', 'tutorial'],
+  },
+  {
+    id: 'help-topic',
+    title: 'Guide',
+    description: 'Contextual explanation and how-to for a surface or workflow.',
+    category: 'help',
+    glyph: '?',
+    accent: 'cyan',
+    audiences: ['workspace'],
+    keywords: ['help', 'guide', 'how to', 'explain', 'tutorial'],
   },
   {
     id: 'page-guide',
@@ -880,11 +1015,15 @@ export interface A2UISurfaceInstance {
   accent: A2UISurfaceAccent;
   size: A2UISurfaceSize;
   dismissible: boolean;
+  /** Where the host anchors the window before any drag. */
+  placement?: A2UISurfacePlacement;
   /** Who opened it — used for diagnostics and tests. */
   source?: string;
   openedAt: number;
   content: ReactNode;
 }
+
+export type A2UISurfacePlacement = 'bottom-right' | 'center';
 
 export interface A2UISurfaceOpenOptions {
   /** Stable identity. Opening the same key replaces the existing surface. */
@@ -896,6 +1035,8 @@ export interface A2UISurfaceOpenOptions {
   accent?: A2UISurfaceAccent;
   size?: A2UISurfaceSize;
   dismissible?: boolean;
+  /** Defaults to bottom-right. Use center for a focused reader over the canvas. */
+  placement?: A2UISurfacePlacement;
   source?: string;
   content: ReactNode;
 }
@@ -916,6 +1057,7 @@ class A2UISurfaceBus {
       accent: options.accent ?? 'cyan',
       size: options.size ?? 'standard',
       dismissible: options.dismissible !== false,
+      placement: options.placement ?? 'bottom-right',
       source: options.source,
       openedAt: Date.now(),
       content: options.content,
@@ -1035,6 +1177,21 @@ export const PUBLIC_PAGE_GUIDES: Record<string, A2UIPageGuide> = {
       { label: 'Launch the app', href: 'https://landsurv.ai' },
     ],
   },
+  projections: {
+    title: 'Projections & NSRS 2027 guide',
+    eyebrow: 'Coordinate systems',
+    summary:
+      'Reference for the 2027 NGS modernization: SPCS2022, Pennsylvania Act 52, NATRF2022 epochs, International Feet, grid transformation, and Projection Health.',
+    highlights: [
+      { label: 'SPCS2022', detail: 'Statewide and regional zones, effective dates, and what remains provisional in the NGS beta.' },
+      { label: 'Frames & epochs', detail: 'NATRF2022, PATRF2022, CATRF2022, MATRF2022, and time-dependent transformation.' },
+      { label: 'Projection Health', detail: 'Datum, epoch, unit, grid, scale-factor, and convergence checks in Settings.' },
+    ],
+    links: [
+      { label: 'Open LandSurv.ai', href: 'https://landsurv.ai' },
+      { label: 'Release log', href: 'https://release.landsurv.ai' },
+    ],
+  },
   standards: {
     title: 'Standards quick reference',
     eyebrow: 'Reference library',
@@ -1078,6 +1235,21 @@ export const PUBLIC_PAGE_GUIDES: Record<string, A2UIPageGuide> = {
     links: [
       { label: 'Gateway overview', href: '/#capabilities' },
       { label: 'Open the app', href: 'https://landsurv.ai' },
+    ],
+  },
+  'raw-replay': {
+    title: 'Raw Replay guide',
+    eyebrow: 'Field review',
+    summary:
+      'Replay a raw survey file as a 2D plan and 3D field scene with one shared playhead. Parsing is deterministic and read-only; only Add to project writes geometry.',
+    highlights: [
+      { label: 'Formats', detail: 'RW5, legacy RAW, TDS/Survey Pro text, Leica GSI, and generic text.' },
+      { label: 'Transport', detail: 'Play, step, scrub, and change speed without moving the project timeline.' },
+      { label: 'Import', detail: 'Points, traverse linework, and a review surface are added only when you ask.' },
+    ],
+    links: [
+      { label: 'Launch the app', href: 'https://landsurv.ai' },
+      { label: 'Agents directory', href: 'https://agents.landsurv.ai' },
     ],
   },
   legal: {

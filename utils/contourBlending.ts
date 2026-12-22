@@ -8,15 +8,15 @@ import type {
   InclusionBoundary,
   IsoPath,
   SurveyLine,
+  SurveyPoint,
 } from '../types.ts';
 import {
-  buildPolygonFromSegments,
   clipIsoPathsToPolygon,
-  getSegPairs,
   isoPathsToSurveyLines,
   pointInPolygon,
   type IsoPathLineLayers,
 } from './contouring.ts';
+import { buildInclusionRings, resolveInclusionSegments } from './inclusionBoundary.ts';
 
 type Point = { x: number; y: number };
 
@@ -679,12 +679,14 @@ function emptyStats(status: ContourBlendStats['status']): ContourBlendStats {
   };
 }
 
-function polygonForBoundary(lines: SurveyLine[], polylineId: string): Point[] {
-  const boundaryLines = lines.filter(line =>
-    line.type === 'inclusion' && line.polylineId === polylineId,
-  );
-  const segments = getSegPairs(boundaryLines);
-  return segments.length >= 3 ? buildPolygonFromSegments(segments) : [];
+function polygonForBoundary(
+  lines: SurveyLine[],
+  polylineId: string,
+  points: readonly SurveyPoint[] = [],
+): Point[] {
+  const segments = resolveInclusionSegments(lines, points, polylineId);
+  const ring = buildInclusionRings(segments)[0];
+  return ring ? ring.vertices.map(vertex => ({ x: vertex.x, y: vertex.y })) : [];
 }
 
 function segmentMetadataKey(a: Point, b: Point): string {
@@ -792,6 +794,8 @@ function planContourBlend(options: {
   boundaryPolylineId?: string | null;
   /** Undefined uses the generation's saved value; null requests automatic. */
   maxJoinDistance?: number | null;
+  /** Live survey points; cached line endpoints are only a fallback. */
+  points?: readonly SurveyPoint[];
 }): ContourBlendPlanResult {
   const { generation, baseLines, esriGenerations, boundaries } = options;
   if (esriGenerations.length === 0) {
@@ -822,7 +826,7 @@ function planContourBlend(options: {
     };
   }
 
-  const polygon = polygonForBoundary(baseLines, boundaryRecord.polylineId);
+  const polygon = polygonForBoundary(baseLines, boundaryRecord.polylineId, options.points);
   if (polygon.length < 3) {
     return {
       plan: null,
@@ -885,6 +889,8 @@ export interface PreviewContourBlendOptions {
   generations: ContourGeneration[];
   boundaries: InclusionBoundary[];
   generationId: string;
+  /** Live survey points; cached line endpoints are only a fallback. */
+  points?: readonly SurveyPoint[];
   /** Explicit boundary; omit to use the generation's saved/active boundary. */
   boundaryPolylineId?: string | null;
   /** Null means automatic join distance; omit to use the generation's saved value. */
@@ -914,6 +920,7 @@ export function previewContourBlend(
     boundaries: options.boundaries,
     boundaryPolylineId: options.boundaryPolylineId,
     maxJoinDistance: options.maxJoinDistance,
+    points: options.points,
   });
   if (!planned.plan) {
     return { preview: null, error: planned.message };
@@ -960,6 +967,7 @@ export function applyContourBlends(
   generations: ContourGeneration[],
   boundaries: InclusionBoundary[],
   lineLayers: IsoPathLineLayers,
+  points: readonly SurveyPoint[] = [],
 ): ApplyContourBlendsResult {
   const hasDerivedLines = lines.some(line => line.blendDerived || line.blendHidden);
   const baseLines = getContourBlendBaseLines(lines);
@@ -999,6 +1007,7 @@ export function applyContourBlends(
       baseLines,
       esriGenerations,
       boundaries,
+      points,
     });
     if (!planned.plan) {
       stats[generation.id] = emptyStats(planned.error);

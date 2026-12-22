@@ -147,11 +147,11 @@ export const CONTOUR_CHIP_META: Record<A2UIContourChipId, ContourChipMeta> = {
     color: '#fb923c',
     accent: 'amber',
     glyph: '▶',
-    description: 'Generate contours, import a TIN/LandXML, or create a TIN from the latest contours.',
+    description: 'Generate contours, import an Ai-TIN/LandXML surface, or create a TIN from the latest contours.',
     capability: 'open_contour_actions_chip',
     keywords: ['generate contours', 'contour actions', 'create tin from contours', 'import tin', 'build contours'],
     replyText:
-      'Here are the live <strong>Contour Actions</strong> controls. Review the staged settings, then generate contours, import a <code>.tin</code>/LandXML surface, or create a TIN from the latest contours.',
+      'Here are the live <strong>Contour Actions</strong> controls. Review the staged settings, then generate contours, import a proprietary <code>.ait</code> or LandXML surface, or create a TIN from the latest contours.',
     suggestedQuestions: [
       'Open contour intervals',
       'Open contour generations',

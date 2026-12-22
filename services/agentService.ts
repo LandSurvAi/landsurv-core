@@ -12,7 +12,7 @@
  * @module services/agentService
  */
 
-import { AgentType, MessageRole, ProjectSettings, GeminiChatMessage } from '../types';
+import { AgentType, MessageRole, Settings, ChatMessage } from '../types';
 import { buildAgentWelcome } from './agentWelcome';
 
 /**
@@ -49,7 +49,7 @@ export function createColoredGreeting(
  * @param message - Message text (can include HTML)
  * @returns Chat message object with MODEL role
  */
-export function createGreetingMessage(message: string): GeminiChatMessage {
+export function createGreetingMessage(message: string): ChatMessage {
   return {
     role: MessageRole.MODEL,
     text: message,
@@ -200,7 +200,8 @@ export function getAgentConfig(agentType: AgentType): AgentConfig | undefined {
       agentType: AgentType.RAW_REPLAY,
       displayName: 'Raw Replay',
       greetingMessage: buildAgentWelcome(AgentType.RAW_REPLAY, 'Load a raw field file to replay the observation sequence in 3D and review its deterministic summary.'),
-      suggestedQuestions: ['Open Raw Replay', 'Upload a .rw5 file', 'Explain the field summary'],
+      // The raw-upload Quick Thought card is the only upload entry point.
+      suggestedQuestions: ['Make it night time', 'Turn off the clouds', 'Explain the field summary'],
       logMessage: 'Raw Replay activated.',
     },
     [AgentType.CONTOURING_AGENT]: contouringAgentConfig,
@@ -225,7 +226,7 @@ export function getAgentConfig(agentType: AgentType): AgentConfig | undefined {
  */
 export function buildGpsStakeoutGreeting(
   displayName: string,
-  settings: ProjectSettings
+  settings: Settings
 ): string {
   const projectionInfo = settings.projection?.zoneName
     ? `<strong>${settings.projection.state} - ${settings.projection.zoneName}</strong>`
@@ -246,7 +247,7 @@ export function buildGpsStakeoutGreeting(
  */
 export function isProjectionValidForAgent(
   agentType: AgentType,
-  settings: ProjectSettings
+  settings: Settings
 ): boolean {
   const config = getAgentConfig(agentType);
   

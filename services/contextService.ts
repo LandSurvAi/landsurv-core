@@ -274,7 +274,12 @@ class ContextService {
    * Generate cache key
    */
   private getCacheKey(options: ContextRequestOptions): string {
-    return `${options.projectId}-${options.userId}-${JSON.stringify(options).hashCode()}`;
+    const serialized = JSON.stringify(options);
+    let hash = 0;
+    for (let i = 0; i < serialized.length; i++) {
+      hash = (hash * 31 + serialized.charCodeAt(i)) | 0;
+    }
+    return `${options.projectId}-${options.userId}-${hash.toString(36)}`;
   }
 
   /**

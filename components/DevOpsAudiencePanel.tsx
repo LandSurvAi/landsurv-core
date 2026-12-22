@@ -1,6 +1,6 @@
 import React, { useMemo, useState } from 'react';
 
-export type AudienceSection = 'visitors' | 'subscribers' | 'legal' | 'apikeys';
+export type AudienceSection = 'visitors' | 'usermap' | 'subscribers' | 'legal' | 'apikeys';
 
 export interface AudienceSummary {
   totalVisitors: number;
@@ -9,6 +9,8 @@ export interface AudienceSummary {
   active24h: number;
   signed: number;
   trial: number;
+  /** Approved "it's me" devices kept out of every total above. */
+  developerExcluded?: { visitors: number; pageViews: number };
 }
 
 export interface AudienceVisitorActivity {
@@ -51,6 +53,21 @@ export interface AudienceCounts {
   apiKeys: number;
 }
 
+/** A device that typed "it's me" in chat and is waiting for DevOps review. */
+export interface AudienceDeveloperClaim {
+  fingerprintId: string;
+  status: 'pending' | 'approved' | 'rejected';
+  claimedAt: string;
+  lastClaimedAt: string;
+  reviewedAt: string | null;
+  reviewedBy: string | null;
+  ip: string | null;
+  userAgent: string | null;
+  email: string | null;
+  userId: string | null;
+  ephemeral?: boolean;
+}
+
 interface AudienceNavProps {
   section: AudienceSection;
   onSectionChange: (section: AudienceSection) => void;
@@ -58,10 +75,15 @@ interface AudienceNavProps {
   loading: boolean;
   counts: AudienceCounts;
   summary: AudienceSummary | null;
+  /** When false, approved developer devices are excluded from every total. */
+  showDeveloper: boolean;
+  onToggleDeveloper: () => void;
+  pendingDeveloperClaims: number;
 }
 
 const SECTION_META: Array<{ id: AudienceSection; label: string; hint: string }> = [
   { id: 'visitors', label: 'Visitors', hint: 'Every device and its activity' },
+  { id: 'usermap', label: 'Visitor map', hint: 'Visitor concentrations by city' },
   { id: 'subscribers', label: 'Subscribers', hint: 'Accounts, access and plan state' },
   { id: 'legal', label: 'Legal', hint: 'Signed agreements and consent' },
   { id: 'apikeys', label: 'API keys', hint: 'Issued keys and recent usage' },
@@ -76,7 +98,19 @@ export const AudienceNav: React.FC<AudienceNavProps> = ({
   loading,
   counts,
   summary,
+  showDeveloper,
+  onToggleDeveloper,
+  pendingDeveloperClaims,
 }) => {
+  // The map is another view of the same visitors, so it shares their count.
+  const sectionCounts: Record<AudienceSection, number> = {
+    visitors: counts.visitors,
+    usermap: counts.visitors,
+    subscribers: counts.subscribers,
+    legal: counts.legal,
+    apikeys: counts.apiKeys,
+  };
+
   const metrics = [
     { label: 'Visitors', value: number(summary?.totalVisitors ?? counts.visitors), hint: 'Distinct device fingerprints' },
     { label: 'Page views', value: number(summary?.pageViews ?? 0), hint: 'Recorded page loads' },
@@ -98,14 +132,38 @@ export const AudienceNav: React.FC<AudienceNavProps> = ({
               Fingerprints combine canvas, WebGL, installed fonts, client hints and browser characteristics.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={onRefresh}
-            disabled={loading}
-            className="rounded-lg bg-cyan-600 px-4 py-2 text-sm text-white transition-colors hover:bg-cyan-700 disabled:bg-slate-700 disabled:text-slate-400"
-          >
-            {loading ? 'Refreshing…' : 'Refresh all'}
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={onToggleDeveloper}
+              aria-pressed={showDeveloper}
+              title={
+                showDeveloper
+                  ? 'Approved “it’s me” devices are included in the directory and every audience and deed total. Click to exclude them.'
+                  : 'Approved “it’s me” devices are excluded from the directory and every audience and deed total so your own usage does not skew them. Click to include them.'
+              }
+              className={`inline-flex items-center gap-2 rounded-lg border px-3 py-2 text-sm transition-colors ${
+                showDeveloper
+                  ? 'border-emerald-400/40 bg-emerald-400/10 text-emerald-200'
+                  : 'border-slate-700 bg-slate-900/40 text-slate-300 hover:border-slate-500 hover:text-slate-100'
+              }`}
+            >
+              {showDeveloper ? 'Hide my devices' : 'Show my devices'}
+              {pendingDeveloperClaims > 0 && (
+                <span className="rounded-full bg-amber-400/15 px-1.5 py-0.5 text-[10px] font-semibold tabular-nums text-amber-200">
+                  {pendingDeveloperClaims}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={onRefresh}
+              disabled={loading}
+              className="rounded-lg bg-cyan-600 px-4 py-2 text-sm text-white transition-colors hover:bg-cyan-700 disabled:bg-slate-700 disabled:text-slate-400"
+            >
+              {loading ? 'Refreshing…' : 'Refresh all'}
+            </button>
+          </div>
         </div>
       </div>
 
@@ -122,7 +180,7 @@ export const AudienceNav: React.FC<AudienceNavProps> = ({
       <div className="flex flex-wrap gap-2 border-t border-white/5 px-4 py-3">
         {SECTION_META.map(item => {
           const active = section === item.id;
-          const count = counts[item.id === 'visitors' ? 'visitors' : item.id === 'subscribers' ? 'subscribers' : item.id === 'legal' ? 'legal' : 'apiKeys'];
+          const count = sectionCounts[item.id];
           return (
             <button
               key={item.id}
@@ -143,8 +201,20 @@ export const AudienceNav: React.FC<AudienceNavProps> = ({
             </button>
           );
         })}
-        <span className="ml-auto self-center text-[10px] text-slate-500">
-          {summary ? `${number(summary.pageViews)} page views · ${number(summary.active24h)} active in 24h` : 'Loading audience totals…'}
+        <span className="ml-auto flex flex-wrap items-center justify-end gap-2 self-center text-[10px] text-slate-500">
+          {summary ? (
+            <>
+              <span>{number(summary.pageViews)} page views · {number(summary.active24h)} active in 24h</span>
+              {!showDeveloper && (summary.developerExcluded?.visitors ?? 0) > 0 && (
+                <span
+                  className="rounded-full border border-slate-700 px-2 py-0.5 text-slate-400"
+                  title="Approved “it’s me” devices are not counted in these totals"
+                >
+                  {number(summary.developerExcluded!.visitors)} developer device{summary.developerExcluded!.visitors === 1 ? '' : 's'} excluded
+                </span>
+              )}
+            </>
+          ) : 'Loading audience totals…'}
         </span>
       </div>
     </section>
@@ -211,16 +281,46 @@ interface VisitorDirectoryProps {
   loading: boolean;
   error: string | null;
   onRefresh: () => void;
+  showDeveloper: boolean;
+  developerClaims: AudienceDeveloperClaim[];
+  developerClaimsError?: string | null;
+  loadingDeveloperClaims?: boolean;
+  onReviewDeveloperClaim?: (fingerprintId: string, approve: boolean) => void;
+  reviewingDeveloperFingerprint?: string | null;
 }
 
-export const VisitorDirectory: React.FC<VisitorDirectoryProps> = ({ visitors, loading, error, onRefresh }) => {
+export const VisitorDirectory: React.FC<VisitorDirectoryProps> = ({
+  visitors,
+  loading,
+  error,
+  onRefresh,
+  showDeveloper,
+  developerClaims,
+  developerClaimsError,
+  loadingDeveloperClaims,
+  onReviewDeveloperClaim,
+  reviewingDeveloperFingerprint,
+}) => {
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<VisitorFilter>('all');
   const [expandedId, setExpandedId] = useState<string | null>(null);
 
+  const developerClaimByFingerprint = useMemo(() => {
+    const map = new Map<string, AudienceDeveloperClaim>();
+    for (const claim of developerClaims) map.set(claim.fingerprintId, claim);
+    return map;
+  }, [developerClaims]);
+
+  const pendingDeveloperClaims = useMemo(
+    () => developerClaims.filter(claim => claim.status === 'pending'),
+    [developerClaims],
+  );
+
   const filtered = useMemo(() => {
     const query = search.trim().toLowerCase();
     return visitors.filter(visitor => {
+      const developerClaim = developerClaimByFingerprint.get(visitor.fingerprint_id);
+      if (!showDeveloper && developerClaim?.status === 'approved') return false;
       const methods = visitor.entry_methods ?? (visitor.entry_method ? [visitor.entry_method] : []);
       const identified = Boolean(visitor.name || visitor.email);
       if (filter === 'identified' && !identified) return false;
@@ -240,7 +340,7 @@ export const VisitorDirectory: React.FC<VisitorDirectoryProps> = ({ visitors, lo
       ].filter(Boolean).join(' ').toLowerCase();
       return haystack.includes(query);
     });
-  }, [filter, search, visitors]);
+  }, [developerClaimByFingerprint, filter, search, showDeveloper, visitors]);
 
   return (
     <div className="rounded-xl border border-slate-800 bg-[#08111b]">
@@ -260,6 +360,108 @@ export const VisitorDirectory: React.FC<VisitorDirectoryProps> = ({ visitors, lo
           {loading ? 'Refreshing…' : 'Refresh visitors'}
         </button>
       </div>
+
+      {!showDeveloper && (
+        <div className="border-b border-slate-800/80 bg-amber-500/[0.03] px-4 py-3">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h4 className="text-sm font-semibold text-amber-200">“It’s me” confirmations</h4>
+              <p className="mt-0.5 max-w-2xl text-xs text-slate-500">
+                Anyone can type “it’s me” in chat, so each claim stays pending until you approve it. Approved
+                devices are tagged Developer and excluded from this directory, the audience totals and the deed
+                metrics while your devices are hidden.
+              </p>
+            </div>
+            <span className="rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] tabular-nums text-amber-200">
+              {loadingDeveloperClaims ? 'Loading…' : `${pendingDeveloperClaims.length} pending`}
+            </span>
+          </div>
+
+          <details className="mt-3 rounded-lg border border-slate-800 bg-slate-950/40 px-3 py-2">
+            <summary className="cursor-pointer text-xs font-semibold text-slate-300">
+              Owner dev session — how it works
+            </summary>
+            <div className="mt-2 space-y-2 text-xs text-slate-400">
+              <p>
+                Typing <span className="font-mono text-slate-200">it&apos;s me</span> in chat files a claim for this
+                fingerprint; nothing changes until an operator approves it here. An approved device gains the
+                <span className="text-slate-200"> Decision 1 Inspector</span> entry in the File menu, runs with the
+                inspector enabled, and shows a pulsing red File menu button. The flag is cosmetic — it grants no
+                entitlement, seats, credits or data access.
+              </p>
+              <p>
+                The owner can leave the session from chat without waiting on a review: {' '}
+                <span className="font-mono text-slate-200">it&apos;s not me</span>,{' '}
+                <span className="font-mono text-slate-200">it&apos;s not me anymore</span>,{' '}
+                <span className="font-mono text-slate-200">disable dev mode</span>,{' '}
+                <span className="font-mono text-slate-200">exit dev session</span>,{' '}
+                <span className="font-mono text-slate-200">turn off dev mode</span>,
+                <span className="font-mono text-slate-200"> dev mode off</span> or
+                <span className="font-mono text-slate-200"> stand down</span>. The opt-out is stored on that device
+                (<span className="font-mono">landsurv_developer_session_off</span>), survives reloads and focus
+                refreshes, and is cleared by typing <span className="font-mono text-slate-200">it&apos;s me</span>{' '}
+                again.
+              </p>
+              <p>
+                Leaving does not revoke the claim: the fingerprint stays approved in this ledger and in the
+                Developer-tagged visitor records. Clearing site data on that device while the claim is approved also
+                restores dev mode. Use Reject to actually revoke it.
+              </p>
+            </div>
+          </details>
+
+          {developerClaimsError && (
+            <p role="alert" className="mt-2 text-xs text-rose-300">{developerClaimsError}</p>
+          )}
+
+          {pendingDeveloperClaims.length > 0 ? (
+            <ul className="mt-3 space-y-2">
+              {pendingDeveloperClaims.map(claim => (
+                <li
+                  key={claim.fingerprintId}
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2"
+                >
+                  <div className="min-w-0">
+                    <div
+                      className="devops-demo-sensitive truncate font-mono text-[11px] text-slate-300"
+                      title={claim.fingerprintId}
+                    >
+                      {shortFingerprint(claim.fingerprintId)}
+                    </div>
+                    <div className="devops-demo-sensitive mt-0.5 truncate text-[10px] text-slate-500">
+                      {[claim.email, claim.userId, claim.ip].filter(Boolean).join(' · ') || 'No identity captured'}
+                      {' · claimed '}
+                      {formatShortDate(claim.lastClaimedAt)}
+                    </div>
+                  </div>
+                  <div className="flex shrink-0 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => onReviewDeveloperClaim?.(claim.fingerprintId, true)}
+                      disabled={!onReviewDeveloperClaim || reviewingDeveloperFingerprint === claim.fingerprintId}
+                      className="rounded bg-emerald-700 px-3 py-1 text-[11px] font-semibold text-white transition-colors hover:bg-emerald-600 disabled:bg-slate-700 disabled:text-slate-400"
+                    >
+                      Approve
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onReviewDeveloperClaim?.(claim.fingerprintId, false)}
+                      disabled={!onReviewDeveloperClaim || reviewingDeveloperFingerprint === claim.fingerprintId}
+                      className="rounded bg-slate-700 px-3 py-1 text-[11px] font-semibold text-white transition-colors hover:bg-slate-600 disabled:bg-slate-800 disabled:text-slate-500"
+                    >
+                      Reject
+                    </button>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="mt-2 text-xs text-slate-600">
+              No pending claims. Typing “it’s me” in the app adds one here for confirmation.
+            </p>
+          )}
+        </div>
+      )}
 
       <div className="flex flex-wrap items-center gap-2 border-b border-slate-800/80 px-4 py-3">
         <input
@@ -326,6 +528,7 @@ export const VisitorDirectory: React.FC<VisitorDirectoryProps> = ({ visitors, lo
               {filtered.map(visitor => {
                 const methods = visitor.entry_methods ?? (visitor.entry_method ? [visitor.entry_method] : []);
                 const latestActivity = visitor.activity?.[0];
+                const developerClaim = developerClaimByFingerprint.get(visitor.fingerprint_id);
                 const score = Math.max(0, Math.min(100, Number(visitor.fingerprint_score) || 0));
                 const expanded = expandedId === visitor.fingerprint_id;
                 return (
@@ -336,11 +539,11 @@ export const VisitorDirectory: React.FC<VisitorDirectoryProps> = ({ visitors, lo
                       aria-expanded={expanded}
                     >
                       <td className="px-4 py-3">
-                        <div className="font-medium text-slate-200">
+                        <div className="devops-demo-sensitive font-medium text-slate-200">
                           {visitor.name || visitor.email || 'Anonymous device'}
                         </div>
                         {visitor.name && visitor.email && (
-                          <div className="mt-0.5 text-xs text-cyan-300/80">{visitor.email}</div>
+                          <div className="devops-demo-sensitive mt-0.5 text-xs text-cyan-300/80">{visitor.email}</div>
                         )}
                         <div className="mt-1 flex flex-wrap gap-1">
                           {methods.filter(method => method !== 'page-visit').map(method => (
@@ -353,10 +556,23 @@ export const VisitorDirectory: React.FC<VisitorDirectoryProps> = ({ visitors, lo
                               IP+UA fallback
                             </span>
                           )}
+                          {developerClaim?.status === 'approved' && (
+                            <span className="rounded bg-emerald-900/50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
+                              Developer
+                            </span>
+                          )}
+                          {developerClaim?.status === 'pending' && (
+                            <span
+                              className="rounded bg-amber-900/40 px-1.5 py-0.5 text-[10px] text-amber-300"
+                              title="Waiting for manual confirmation in the Developer confirmation queue"
+                            >
+                              It&apos;s me · pending
+                            </span>
+                          )}
                         </div>
                       </td>
                       <td className="px-4 py-3">
-                        <div className="font-mono text-[11px] text-slate-400" title={visitor.fingerprint_id}>
+                        <div className="devops-demo-sensitive font-mono text-[11px] text-slate-400" title={visitor.fingerprint_id}>
                           {shortFingerprint(visitor.fingerprint_id)}
                         </div>
                         <div className="mt-1 text-[10px] text-slate-600">
@@ -387,11 +603,11 @@ export const VisitorDirectory: React.FC<VisitorDirectoryProps> = ({ visitors, lo
                         </div>
                       </td>
                       <td className="max-w-[180px] px-4 py-3">
-                        <div className="truncate font-mono text-[11px] text-slate-400" title={visitor.last_path || undefined}>
+                        <div className="devops-demo-sensitive truncate font-mono text-[11px] text-slate-400" title={visitor.last_path || undefined}>
                           {visitor.last_path || '—'}
                         </div>
                         {visitor.last_referrer && (
-                          <div className="mt-1 truncate text-[10px] text-slate-600" title={visitor.last_referrer}>
+                          <div className="devops-demo-sensitive mt-1 truncate text-[10px] text-slate-600" title={visitor.last_referrer}>
                             from {visitor.last_referrer}
                           </div>
                         )}
@@ -422,7 +638,7 @@ export const VisitorDirectory: React.FC<VisitorDirectoryProps> = ({ visitors, lo
                                       <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-cyan-400" />
                                       <div className="min-w-0">
                                         <div className="text-xs text-slate-200">{ACTIVITY_LABELS[activity.kind] || activity.kind}</div>
-                                        <div className="mt-0.5 truncate text-[10px] text-slate-500">
+                                        <div className="devops-demo-sensitive mt-0.5 truncate text-[10px] text-slate-500">
                                           {formatDate(activity.at)}
                                           {activity.path ? ` · ${activity.path}` : ''}
                                           {activity.label ? ` · ${activity.label}` : ''}
@@ -440,17 +656,17 @@ export const VisitorDirectory: React.FC<VisitorDirectoryProps> = ({ visitors, lo
                               <div className="mb-2 text-[10px] font-semibold uppercase tracking-[0.16em] text-slate-500">Fingerprint detail</div>
                               <dl className="grid grid-cols-[110px_1fr] gap-x-3 gap-y-1.5 text-xs">
                                 <dt className="text-slate-600">Fingerprint</dt>
-                                <dd className="break-all font-mono text-[10px] text-slate-300">{visitor.fingerprint_id}</dd>
+                                <dd className="devops-demo-sensitive break-all font-mono text-[10px] text-slate-300">{visitor.fingerprint_id}</dd>
                                 <dt className="text-slate-600">Source</dt>
                                 <dd className="text-slate-300">{visitor.fingerprint_source === 'ip-ua' ? 'IP + user-agent fallback' : 'Client fingerprint'}</dd>
                                 <dt className="text-slate-600">First path</dt>
-                                <dd className="break-all text-slate-300">{visitor.first_path || '—'}</dd>
+                                <dd className="devops-demo-sensitive break-all text-slate-300">{visitor.first_path || '—'}</dd>
                                 <dt className="text-slate-600">Referrer</dt>
-                                <dd className="break-all text-slate-300">{visitor.last_referrer || '—'}</dd>
+                                <dd className="devops-demo-sensitive break-all text-slate-300">{visitor.last_referrer || '—'}</dd>
                                 <dt className="text-slate-600">IP address</dt>
-                                <dd className="font-mono text-slate-300">{visitor.ip_address || '—'}</dd>
+                                <dd className="devops-demo-sensitive font-mono text-slate-300">{visitor.ip_address || '—'}</dd>
                                 <dt className="text-slate-600">User agent</dt>
-                                <dd className="break-all text-[10px] text-slate-500">{visitor.user_agent || '—'}</dd>
+                                <dd className="devops-demo-sensitive break-all text-[10px] text-slate-500">{visitor.user_agent || '—'}</dd>
                                 <dt className="text-slate-600">Entry methods</dt>
                                 <dd className="text-slate-300">{methods.length ? methods.map(entryLabel).join(', ') : '—'}</dd>
                                 {(visitor.agreement_version || visitor.terms_version) && (
@@ -471,7 +687,7 @@ export const VisitorDirectory: React.FC<VisitorDirectoryProps> = ({ visitors, lo
                                   {Object.entries(visitor.signals ?? {}).map(([key, value]) => (
                                     <div key={key} className="min-w-0 rounded border border-slate-800 bg-slate-900/40 px-2 py-1">
                                       <div className="truncate text-[9px] uppercase tracking-wide text-slate-600">{key}</div>
-                                      <div className="truncate text-[10px] text-slate-400" title={formatSignalValue(value)}>{formatSignalValue(value)}</div>
+                                      <div className="devops-demo-sensitive truncate text-[10px] text-slate-400" title={formatSignalValue(value)}>{formatSignalValue(value)}</div>
                                     </div>
                                   ))}
                                   {Object.keys(visitor.signals ?? {}).length === 0 && (

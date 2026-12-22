@@ -13,7 +13,14 @@
 // reviews, and AOI decisions are recorded as zero-delta event features so they
 // still form a readable history without being replayable canvas edits.
 
-import type { PointList, SurveyLine, Centerline, ContourLabel, BoundaryFile } from '../../types';
+import type {
+  PointList,
+  SurveyLine,
+  Centerline,
+  ContourLabel,
+  BoundaryFile,
+  SteepSlopeRunResult,
+} from '../../types';
 
 export interface TimelineSnapshot {
   pointLists: PointList[];
@@ -21,6 +28,8 @@ export interface TimelineSnapshot {
   centerlines: Centerline[];
   contourLabels: ContourLabel[];
   boundaryFiles: BoundaryFile[];
+  /** Steep-slope run records shown by the report panel, grouped with their fills. */
+  steepSlopeRuns: SteepSlopeRunResult[];
 }
 
 export type TimelineEntityKind =
@@ -29,7 +38,8 @@ export type TimelineEntityKind =
   | 'line'
   | 'centerline'
   | 'contour-label'
-  | 'boundary-file';
+  | 'boundary-file'
+  | 'steep-slope-run';
 
 export type TimelineDeltaAction = 'add' | 'update' | 'remove';
 
@@ -66,6 +76,8 @@ export type TimelineIcon =
   | 'aoi'
   | 'surface'
   | 'contour'
+  | 'calc'
+  | 'slope'
   | 'station'
   | 'export'
   | 'display'
@@ -114,6 +126,11 @@ export interface TimelineFeatureMeta {
   icon?: TimelineIcon;
   /** Extra hover-card context; not part of replay. */
   detail?: string;
+  /**
+   * Calc object this step created. The Calc lives outside the canvas snapshot,
+   * so suppressing the step toggles its visibility instead of replaying it.
+   */
+  calcId?: string;
 }
 
 export interface TimelineFeature extends TimelineFeatureMeta {
@@ -258,5 +275,6 @@ export function emptyTimelineSnapshot(): TimelineSnapshot {
     centerlines: [],
     contourLabels: [],
     boundaryFiles: [],
+    steepSlopeRuns: [],
   };
 }

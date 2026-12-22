@@ -36,7 +36,7 @@ interface ShadowResponse {
 
 interface A2UIDecisionInspectorProps {
   enabled: boolean;
-  /** Current placement. The inspector is a first-class Floating / Chat / Toolshelf panel. */
+  /** Placement. Docked in the Toolshelf by default; Floating / Chat remain available from the header. */
   dockMode?: DockMode;
   onDockModeChange?: (mode: DockMode) => void;
   onDisable?: () => void;
@@ -104,7 +104,7 @@ function badgeFor(
 
 export const A2UIDecisionInspector: React.FC<A2UIDecisionInspectorProps> = ({
   enabled,
-  dockMode = 'floating',
+  dockMode = 'toolshelf',
   onDockModeChange,
   onDisable,
 }) => {

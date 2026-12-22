@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -26,6 +26,7 @@ import type {
   PointStyleAssignment,
   PointStyleTarget,
 } from '../types.ts';
+import { SettingsContext } from '../types.ts';
 import { freeCadGuard } from '../services/freeCadPolicy.ts';
 import {
   clonePointStudioState,
@@ -205,9 +206,10 @@ const StylePreview: React.FC<{
   style: PointStyle;
   count: number;
   zoom: number;
+  efficiencyEnabled: boolean;
   forceCompressed: boolean;
   forceLabels: boolean;
-}> = ({ style, count, zoom, forceCompressed, forceLabels }) => {
+}> = ({ style, count, zoom, efficiencyEnabled, forceCompressed, forceLabels }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const points = useMemo(() => buildPreviewPoints(count), [count]);
 
@@ -248,7 +250,7 @@ const StylePreview: React.FC<{
       y: height / 2 + (point.y - 0.5) * height * scale,
     }));
     const compressed = forceCompressed || (
-      style.efficiency.enabled
+      efficiencyEnabled
       && (zoom < style.efficiency.detailScaleCutoff || count > style.efficiency.screenPointBudget)
     );
 
@@ -420,6 +422,7 @@ export const PointStudioSurface: React.FC<PointStudioSurfaceProps> = ({
   onNotify,
   a2uiSpec,
 }) => {
+  const settingsContext = useContext(SettingsContext);
   const [draft, setDraft] = useState<PointStudioState>(() => clonePointStudioState(state));
   const draftRef = useRef(draft);
   const [activeStyleId, setActiveStyleId] = useState(() => {
@@ -1074,6 +1077,7 @@ export const PointStudioSurface: React.FC<PointStudioSurfaceProps> = ({
               style={activeStyle}
               count={previewCount}
               zoom={previewZoom}
+              efficiencyEnabled={settingsContext ? settingsContext.settings.pointEfficiencyMode === true : activeStyle.efficiency.enabled}
               forceCompressed={forceCompressed}
               forceLabels={forceLabels}
             />
@@ -1203,7 +1207,17 @@ export const PointStudioSurface: React.FC<PointStudioSurfaceProps> = ({
                 <div className="space-y-2.5">
                   <Section title="Activation" hint="Compression starts when the view is zoomed out or the screen is crowded.">
                     <div className="mb-2 flex flex-wrap items-center gap-1.5">
-                      <Toggle label="Point Efficiency Mode" checked={efficiency.enabled} onChange={value => mutateActiveStyle(style => { style.efficiency.enabled = value; }, 'efficiency-enabled')} />
+                      <Toggle
+                        label="Point Efficiency Mode"
+                        checked={settingsContext ? settingsContext.settings.pointEfficiencyMode === true : efficiency.enabled}
+                        onChange={value => {
+                          if (settingsContext) {
+                            settingsContext.setSettings(prev => ({ ...prev, pointEfficiencyMode: value }));
+                            return;
+                          }
+                          mutateActiveStyle(style => { style.efficiency.enabled = value; }, 'efficiency-enabled');
+                        }}
+                      />
                       {(['current', 'performance', 'balanced', 'detail'] as const).map(preset => (
                         <button
                           key={preset}

@@ -10,9 +10,11 @@
  * before launching their first agent.
  */
 
-export const TOS_EFFECTIVE_DATE = 'November 17, 2026';
-export const TOS_PUBLISHED_ISO = '2026-11-17';
-export const TOS_VERSION = '2.1';
+import { TRADEMARK_RELATIONSHIP } from '../constants/legal.ts';
+
+export const TOS_EFFECTIVE_DATE = 'December 5, 2026';
+export const TOS_PUBLISHED_ISO = '2026-12-05';
+export const TOS_VERSION = '2.3';
 
 export interface TosTakeaway {
   badge: string;
@@ -73,7 +75,7 @@ export const TOS_SECTIONS: TosSectionData[] = [
     number: '1',
     title: '1. The Agreement & Binding Acceptance',
     paragraphs: [
-      'These Terms of Service (the "Terms") form a legally binding contract between you (whether an individual user, a sole-practitioner surveyor or engineer, or a corporate entity, collectively "you" or "User") and LandSurv.ai ("we", "us", "our", or the "Service"), a Pennsylvania-based software provider operating the web platform at landsurv.ai and all of its subdomains, APIs, downloadable CAD connectors, and associated services (collectively, the "Platform").',
+      'These Terms of Service (the "Terms") form a legally binding contract between you (whether an individual user, a sole-practitioner surveyor or engineer, or a corporate entity, collectively "you" or "User") and LSAI, Inc. ("we", "us", "our", or the "Service"), a Delaware corporation (File No. 10855447) that publishes LandSurv.ai™ and operates the web platform at landsurv.ai and all of its subdomains, APIs, downloadable CAD connectors, and associated services (collectively, the "Platform").',
       'By creating an account, executing the in-app first-use electronic signature gate, clicking "I Acknowledge" or "Sign & Continue", entering an API key, redeeming free deed allowances, purchasing a Day Pass or subscription, downloading the LandsurvConnector for Civil 3D / IntelliCAD, or otherwise accessing or using any part of the Platform, you agree to be bound by these Terms, our Legal & Compliance Disclosures (legal.landsurv.ai), our Privacy Policy (privacy.landsurv.ai), and our Data Processing Addendum (dpa.landsurv.ai) where applicable. If you do not agree to every provision of these Terms, do not access or use the Platform.',
       'If you accept these Terms on behalf of a surveying firm, engineering consultancy, government agency, employer, or other legal entity, you represent and warrant that you have full legal authority to bind that entity, and "you" refers to both you individually and that entity.',
     ],
@@ -95,7 +97,7 @@ export const TOS_SECTIONS: TosSectionData[] = [
     paragraphs: [
       'LandSurv.ai is a technical software tool in the same legal and regulatory category as Autodesk Civil 3D, Carlson Survey, Trimble Business Center, QGIS, a scientific calculator, or a spreadsheet. LandSurv.ai is NOT a licensed land surveyor, professional surveying firm, professional engineer (PE), engineering firm, title abstractor, real-estate appraiser, or law firm, and does NOT offer or practice any regulated profession.',
       'Your use of the Platform does not create a surveyor-client, engineer-client, attorney-client, fiduciary, or advisory relationship between you and LandSurv.ai. No output generated, plotted, drafted, or summarized by the Platform constitutes a certified survey plat, sealed engineering drawing, official boundary determination, title opinion, FEMA elevation certificate, RICS Red Book valuation, or legal advice.',
-      'As a Pennsylvania-based software provider, LandSurv.ai operates in strict observance of Pennsylvania’s Engineer, Land Surveyor and Geologist Registration Law (63 Pa. C.S. § 501 et seq.), analogous state licensing statutes across all 50 U.S. jurisdictions, and international frameworks including the Royal Institution of Chartered Surveyors (RICS) Rules of Conduct. Licensed professionals using the Platform remain the "Responsible Charge" practitioner for all professional work product. Full statutory and RICS disclosures at legal.landsurv.ai are incorporated into these Terms by reference.',
+      'As a product of LSAI, Inc., a Delaware corporation, LandSurv.ai is designed for use by licensed professionals and supports compliance with Pennsylvania’s Engineer, Land Surveyor and Geologist Registration Law (63 Pa. C.S. § 501 et seq.) for work performed in Pennsylvania, analogous state licensing statutes across all 50 U.S. jurisdictions, and international frameworks including the Royal Institution of Chartered Surveyors (RICS) Rules of Conduct. Licensed professionals using the Platform remain the "Responsible Charge" practitioner for all professional work product. Full statutory and RICS disclosures at legal.landsurv.ai are incorporated into these Terms by reference.',
     ],
   },
   {
@@ -202,7 +204,7 @@ export const TOS_SECTIONS: TosSectionData[] = [
       },
       {
         lead: 'Subscription Auto-Renewal & Cancellation:',
-        text: 'Recurring subscriptions automatically renew at the end of each billing cycle (monthly or annual) unless cancelled prior to the renewal timestamp. You may cancel at any time via the in-app billing portal or by emailing billing@landsurv.ai; your paid access remains active through the conclusion of the current paid period.',
+        text: 'Recurring subscriptions automatically renew at the end of each billing cycle (monthly or annual) unless cancelled prior to the renewal timestamp. You may cancel at any time via the in-app billing portal or by emailing support@landsurv.ai; your paid access remains active through the conclusion of the current paid period.',
       },
       {
         lead: 'Day Passes & Compute Packs:',
@@ -210,11 +212,11 @@ export const TOS_SECTIONS: TosSectionData[] = [
       },
       {
         lead: 'Refund Policy:',
-        text: 'Except where mandated by applicable consumer protection law, subscription fees are non-refundable. However, if an unintended renewal occurs and you contact billing@landsurv.ai within seven (7) calendar days of the renewal charge without substantial usage during that renewal period, we may, at our reasonable discretion, issue a full or pro-rata refund.',
+        text: 'Except where mandated by applicable consumer protection law, subscription fees are non-refundable. However, if an unintended renewal occurs and you contact support@landsurv.ai within seven (7) calendar days of the renewal charge without substantial usage during that renewal period, we may, at our reasonable discretion, issue a full or pro-rata refund.',
       },
       {
         lead: 'Taxes & Chargebacks:',
-        text: 'Stated prices exclude applicable sales, use, VAT, or withholding taxes. Initiating a credit-card chargeback or payment dispute without first contacting billing@landsurv.ai to allow 10 business days for resolution will result in immediate suspension of your account and revocation of issued keys.',
+        text: 'Stated prices exclude applicable sales, use, VAT, or withholding taxes. Initiating a credit-card chargeback or payment dispute without first contacting support@landsurv.ai to allow 10 business days for resolution will result in immediate suspension of your account and revocation of issued keys.',
       },
     ],
   },
@@ -333,7 +335,7 @@ export const TOS_SECTIONS: TosSectionData[] = [
     number: '13',
     title: '13. Intellectual Property, Trademarks & DMCA Policy',
     paragraphs: [
-      'All proprietary elements of the hosted Platform—including the "LandSurv.ai" name, logos, custom SVG iconography, UI design, cloud backend services, and curated documentation—are protected by United States and international copyright, trademark, and trade-secret laws.',
+      `All proprietary elements of the hosted Platform—including the "LandSurv.ai" name, logos, custom SVG iconography, UI design, cloud backend services, and curated documentation—are protected by United States and international copyright, trademark, and trade-secret laws. LandSurv.ai™ is a trademark ${TRADEMARK_RELATIONSHIP} LSAI, Inc. in the United States and other jurisdictions.`,
       'Feedback License: If you submit bug reports, feature suggestions, survey-code alias proposals, or workflow feedback to us, you grant LandSurv.ai a perpetual, irrevocable, worldwide, royalty-free license to use and incorporate that feedback into the Platform and our open-source projects without compensation or restriction.',
       'DMCA Copyright Notices: LandSurv.ai respects intellectual property rights. If you believe any material accessible on the Platform infringes your copyright, please submit a written notice compliant with the Digital Millennium Copyright Act, 17 U.S.C. § 512(c)(3), to our designated agent at dmca@landsurv.ai. Repeat infringers will have their access terminated.',
     ],
@@ -434,7 +436,7 @@ export const TOS_SECTIONS: TosSectionData[] = [
     number: '19',
     title: '19. Suspension, Termination & Data Export',
     paragraphs: [
-      'You may discontinue use of the Platform at any time and cancel any active subscription through the in-app billing controls or by contacting billing@landsurv.ai.',
+      'You may discontinue use of the Platform at any time and cancel any active subscription through the in-app billing controls or by contacting support@landsurv.ai.',
       'We reserve the right to suspend, throttle, or terminate your access to the hosted Platform or revoke any issued API key—with or without prior notice—if we reasonably determine that: (a) you have breached these Terms or the Acceptable Use Policy; (b) your use poses a security, operational, or legal risk to the Platform or other users; (c) payment fees are overdue or subject to an unresolved chargeback; or (d) we are required to do so by law or an upstream cloud/model provider.',
       'Upon termination, your license to access the hosted Platform ceases immediately, though you may continue to use local files and open-source components under their respective licenses. Where technically and legally feasible, we will provide a thirty (30) day window upon written request for you to export any server-saved .lsvz project archives before permanent deletion. Sections 3, 5, 6, 12, 13, 15, 16, 17, 18, 19, 21, 22, and 23 survive any termination of these Terms.',
     ],
@@ -453,8 +455,8 @@ export const TOS_SECTIONS: TosSectionData[] = [
     number: '21',
     title: '21. Governing Law & Exclusive Venue',
     paragraphs: [
-      'These Terms, and any dispute, claim, or controversy arising out of or relating to these Terms or the Platform, shall be governed by and construed in accordance with the internal laws of the Commonwealth of Pennsylvania, United States, without giving effect to any choice-of-law or conflict-of-laws principles (whether of Pennsylvania or any other jurisdiction), and by applicable United States federal law (including the Federal Arbitration Act). The United Nations Convention on Contracts for the International Sale of Goods (CISG) does not apply.',
-      'Subject to the mandatory arbitration provisions in Section 22, any judicial proceeding permitted under these Terms shall be brought exclusively in the state or federal courts located in the Commonwealth of Pennsylvania, and both you and LandSurv.ai irrevocably consent to the personal jurisdiction and venue of those courts.',
+      'These Terms, and any dispute, claim, or controversy arising out of or relating to these Terms or the Platform, shall be governed by and construed in accordance with the internal laws of the State of Delaware, United States, without giving effect to any choice-of-law or conflict-of-laws principles (whether of Delaware or any other jurisdiction), and by applicable United States federal law (including the Federal Arbitration Act). The United Nations Convention on Contracts for the International Sale of Goods (CISG) does not apply.',
+      'Subject to the mandatory arbitration provisions in Section 22, any judicial proceeding permitted under these Terms shall be brought exclusively in the state or federal courts located in the State of Delaware, and both you and LandSurv.ai irrevocably consent to the personal jurisdiction and venue of those courts.',
     ],
   },
   {
@@ -466,7 +468,7 @@ export const TOS_SECTIONS: TosSectionData[] = [
     conspicuousNote: 'Please read this section carefully — it requires individual arbitration and waives class actions and jury trials.',
     paragraphs: [
       'Informal Resolution First (60-Day Notice): Most technical or billing concerns can be resolved quickly. Before initiating any arbitration or court proceeding, you agree to send a written "Notice of Dispute" describing the nature of the claim and the relief sought to legal@landsurv.ai. You and LandSurv.ai agree to negotiate in good faith for sixty (60) days from receipt of the notice to resolve the matter informally.',
-      'Binding Individual Arbitration: If a dispute is not resolved within 60 days, you and LandSurv.ai agree that any dispute, claim, or controversy arising out of or relating to these Terms or the Platform (a "Dispute") shall be resolved exclusively by final and binding individual arbitration administered by the American Arbitration Association ("AAA") under its Commercial Arbitration Rules (or Consumer Arbitration Rules if you are an individual consumer using the Platform for non-business purposes), before a single neutral arbitrator. The arbitration shall be conducted in English, either remotely by video/written submission or in Pennsylvania.',
+      'Binding Individual Arbitration: If a dispute is not resolved within 60 days, you and LandSurv.ai agree that any dispute, claim, or controversy arising out of or relating to these Terms or the Platform (a "Dispute") shall be resolved exclusively by final and binding individual arbitration administered by the American Arbitration Association ("AAA") under its Commercial Arbitration Rules (or Consumer Arbitration Rules if you are an individual consumer using the Platform for non-business purposes), before a single neutral arbitrator. The arbitration shall be conducted in English, either remotely by video/written submission or in Delaware.',
       'CLASS-ACTION & JURY TRIAL WAIVER: YOU AND LANDSURV.AI AGREE THAT EACH PARTY MAY BRING CLAIMS AGAINST THE OTHER ONLY IN AN INDIVIDUAL CAPACITY, AND NOT AS A PLAINTIFF OR CLASS MEMBER IN ANY PURPORTED CLASS, COLLECTIVE, CONSOLIDATED, MASS, OR REPRESENTATIVE PROCEEDING. UNLESS BOTH YOU AND LANDSURV.AI AGREE OTHERWISE IN WRITING, THE ARBITRATOR MAY NOT CONSOLIDATE MORE THAN ONE PERSON’S CLAIMS. TO THE EXTENT ANY CLAIM PROCEEDS IN COURT RATHER THAN ARBITRATION, BOTH PARTIES WAIVE ANY RIGHT TO A TRIAL BY JURY.',
       'Equitable & Small-Claims Carve-Outs: Notwithstanding the foregoing, either party may: (a) bring an individual action in a small-claims court of competent jurisdiction if the claim qualifies; or (b) seek temporary, preliminary, or permanent injunctive or equitable relief in a court of competent jurisdiction to protect its intellectual property rights, trade secrets, or platform security.',
       '30-Day Right to Opt Out: You may opt out of this arbitration agreement and class-action waiver by sending an email to legal@landsurv.ai with the subject line "Arbitration Opt-Out", stating your full name, account email address, and a clear statement that you wish to opt out of arbitration, within thirty (30) calendar days of first accepting these Terms.',
@@ -502,7 +504,7 @@ export const TOS_SECTIONS: TosSectionData[] = [
       },
       {
         lead: 'Electronic Notices & Signatures:',
-        text: 'You consent to receive all agreements, notices, disclosures, and communications electronically. Electronic signatures captured via the in-app SignatureForm carry the same legal effect as handwritten ink signatures under the U.S. ESIGN Act (15 U.S.C. § 7001 et seq.) and the Pennsylvania Electronic Transactions Act (73 P.S. § 2260.101 et seq.).',
+        text: 'You consent to receive all agreements, notices, disclosures, and communications electronically. Electronic signatures captured via the in-app SignatureForm carry the same legal effect as handwritten ink signatures under the U.S. ESIGN Act (15 U.S.C. § 7001 et seq.), the Delaware Uniform Electronic Transactions Act (6 Del. C. § 12A-101 et seq.), and the Pennsylvania Electronic Transactions Act (73 P.S. § 2260.101 et seq.).',
       },
     ],
   },
@@ -524,7 +526,7 @@ export const TOS_SECTIONS: TosSectionData[] = [
       },
       {
         lead: 'Billing, Subscriptions & Refunds:',
-        text: 'billing@landsurv.ai',
+        text: 'support@landsurv.ai (include the account email used at checkout)',
       },
       {
         lead: 'Security Vulnerability & Abuse Reporting:',
@@ -549,6 +551,13 @@ export const TOS_RELATED_PAGES: Array<{
   description: string;
   accent: 'cyan' | 'emerald' | 'amber' | 'teal';
 }> = [
+  {
+    href: 'https://corporate.landsurv.ai',
+    host: 'corporate.landsurv.ai',
+    title: 'Corporate Information',
+    description: 'LSAI, Inc. Delaware formation facts, file number, and trademark attribution.',
+    accent: 'teal',
+  },
   {
     href: 'https://legal.landsurv.ai',
     host: 'legal.landsurv.ai',

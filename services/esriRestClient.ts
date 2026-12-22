@@ -22,6 +22,9 @@
  *   • Douglas–Peucker path simplification for optional client-side thinning.
  */
 
+import { esriServiceNativeWkid, esriSpatialReferenceWkid } from '../utils/esriSpatialReference.ts';
+import { projectionProj4Key } from '../utils/projections.ts';
+
 // ─── Types ────────────────────────────────────────────────────────────────────
 
 export interface EsriServiceInfoLite {
@@ -94,7 +97,8 @@ export interface EsriFeature<A = Record<string, unknown>> {
 
 export interface EsriQueryResult<A = Record<string, unknown>> {
   features: EsriFeature<A>[];
-  /** Spatial reference of the returned geometry (native SR of the service). */
+  /** Spatial reference of the returned geometry (response-reported when
+   *  present, otherwise the requested output SR). */
   outWkid: number;
   /** Number of pages fetched. */
   pages: number;
@@ -116,6 +120,46 @@ function isRetryableStatus(status: number): boolean {
   return status === 429 || (status >= 500 && status < 600);
 }
 
+const GIS_PROXY_PATH = '/api/proxy-fetch/gis';
+
+function esriHost(url: string): string {
+  try { return new URL(url).host; } catch { return url; }
+}
+
+/**
+ * Retry a GIS request through the backend proxy. Browser CORS failures and
+ * extension/network blocks surface as `TypeError: Failed to fetch` before any
+ * response is available; the server has no such restriction.
+ */
+async function fetchViaBackendGisProxy<T>(
+  url: string,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<T> {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), timeoutMs);
+  const onOuterAbort = () => ctl.abort();
+  signal?.addEventListener('abort', onOuterAbort, { once: true });
+  try {
+    const resp = await fetch(`${GIS_PROXY_PATH}?url=${encodeURIComponent(url)}`, {
+      signal: ctl.signal,
+      headers: { Accept: 'application/json' },
+    });
+    if (!resp.ok) {
+      const detail = await resp.text().catch(() => '');
+      throw new Error(`HTTP ${resp.status}${detail ? ` — ${detail.slice(0, 180)}` : ''}`);
+    }
+    const data = await resp.json() as T & { error?: { code?: number; message?: string } };
+    if (data && typeof data === 'object' && 'error' in data && data.error) {
+      throw new Error(`ArcGIS error ${data.error.code ?? ''}: ${data.error.message ?? ''}`.trim());
+    }
+    return data;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onOuterAbort);
+  }
+}
+
 /**
  * fetch JSON with timeout + retry/backoff + ArcGIS error normalization.
  * Throws Error with a human-readable message on unrecoverable failure.
@@ -126,6 +170,7 @@ export async function fetchEsriJson<T = Record<string, unknown>>(
 ): Promise<T> {
   const { timeoutMs = DEFAULT_TIMEOUT_MS, retries = DEFAULT_RETRIES, signal, log } = opts;
   let lastErr: Error | null = null;
+  let shouldTryProxy = false;
 
   for (let attempt = 0; attempt <= retries; attempt++) {
     if (signal?.aborted) throw new Error('Request aborted');
@@ -164,12 +209,30 @@ export async function fetchEsriJson<T = Record<string, unknown>>(
       lastErr = new Error(msg);
       // Timeouts + network errors are retryable; normalized ArcGIS errors above re-throw directly.
       const retryable = isAbort || !(err instanceof Error) || !msg.startsWith('ArcGIS');
-      if (!retryable || attempt >= retries) throw lastErr;
+      if (!retryable) throw lastErr;
+      if (attempt >= retries) {
+        // Only a transport-level failure can be fixed by changing origin.
+        // HTTP/ArcGIS errors are the service's answer and are not retried.
+        shouldTryProxy = isAbort || err instanceof TypeError || /Failed to fetch|NetworkError|Load failed/i.test(msg);
+        break;
+      }
       log?.(`[esri] ${msg} — retrying (${attempt + 1}/${retries + 1})`, { url });
       await backoff(attempt);
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener('abort', onOuterAbort);
+    }
+  }
+  if (shouldTryProxy) {
+    if (signal?.aborted) throw new Error('Request aborted');
+    log?.('[esri] direct request failed at network level — retrying through backend GIS proxy', { url });
+    try {
+      return await fetchViaBackendGisProxy<T>(url, timeoutMs, signal);
+    } catch (proxyErr) {
+      const proxyMsg = proxyErr instanceof Error ? proxyErr.message : String(proxyErr);
+      throw new Error(
+        `Could not reach ${esriHost(url)} (${lastErr?.message ?? 'network error'}); the server-side GIS proxy also failed: ${proxyMsg}`,
+      );
     }
   }
   throw lastErr ?? new Error('ArcGIS request failed');
@@ -246,8 +309,7 @@ export async function getServiceInfo(url: string, opts: EsriFetchRetryOptions = 
       tables?: Array<{ id?: number; name?: string }>;
     }>(`${url}?f=json`, { ...opts, retries: opts.retries ?? 1 });
 
-    const srObj = svcInfo?.spatialReference ?? svcInfo?.extent?.spatialReference;
-    const nativeWkid = srObj?.latestWkid ?? srObj?.wkid;
+    const nativeWkid = esriServiceNativeWkid(svcInfo) ?? undefined;
     const oidFromFields = svcInfo?.fields?.find(f => f?.type === 'esriFieldTypeOID')?.name;
     const info: EsriServiceInfoLite = {
       nativeWkid,
@@ -295,7 +357,7 @@ async function loadProj4(): Promise<Proj4Fn> {
 
 function hasDef(proj4mod: Proj4Fn, epsg: number): boolean {
   // EPSG:4326/3857 always registered by initProjections; proj4 also ships 4326.
-  try { return !!proj4mod.defs(`EPSG:${epsg}`); } catch { return false; }
+  try { return !!proj4mod.defs(projectionProj4Key(epsg)); } catch { return false; }
 }
 
 /**
@@ -316,7 +378,7 @@ export async function reprojectBbox(
     const corners: [number, number][] = [
       [xmin, ymin], [xmax, ymin], [xmax, ymax], [xmin, ymax],
     ];
-    const out = corners.map(c => proj4mod(`EPSG:${fromEpsg}`, `EPSG:${toEpsg}`, c));
+    const out = corners.map(c => proj4mod(projectionProj4Key(fromEpsg), projectionProj4Key(toEpsg), c));
     const xs = out.map(p => p[0]);
     const ys = out.map(p => p[1]);
     return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
@@ -336,7 +398,7 @@ export async function makePointConverter(
   try {
     const proj4mod = await loadProj4();
     if (!hasDef(proj4mod, fromEpsg) || !hasDef(proj4mod, toEpsg)) return null;
-    return (xy) => proj4mod(`EPSG:${fromEpsg}`, `EPSG:${toEpsg}`, xy);
+    return (xy) => proj4mod(projectionProj4Key(fromEpsg), projectionProj4Key(toEpsg), xy);
   } catch {
     return null;
   }
@@ -425,7 +487,6 @@ export async function queryEsriFeatures<A = Record<string, unknown>>(
   const nativeWkid = info.nativeWkid ?? 4326;
 
   // Reproject the WGS84 bbox into the service's native SR when possible.
-  let geometryParam: string | null = null;
   let inSR = 4326;
   let bboxNative: [number, number, number, number] | null = null;
   if (bboxWgs84) {
@@ -435,70 +496,102 @@ export async function queryEsriFeatures<A = Record<string, unknown>>(
       if (re) { bboxNative = re; inSR = nativeWkid; }
       else log?.('[esri] no proj4 def for native SR — querying in WGS84', { url, nativeWkid });
     }
-    geometryParam = bboxNative.join(',');
-  }
-
-  const baseParams: Record<string, string> = {
-    where,
-    outFields,
-    returnGeometry: String(returnGeometry),
-    outSR: String(nativeWkid),
-    f: 'json',
-  };
-  if (geometryParam) {
-    baseParams.geometry = geometryParam;
-    baseParams.geometryType = 'esriGeometryEnvelope';
-    baseParams.inSR = String(inSR);
-    baseParams.spatialRel = 'esriSpatialRelIntersects';
-  }
-  let effectiveOffset = maxAllowableOffset ?? 0;
-  if (!effectiveOffset && autoGeneralizePxBudget && bboxNative) {
-    effectiveOffset = autoGeneralizationTolerance(bboxNative, autoGeneralizePxBudget);
-  }
-  if (returnGeometry && effectiveOffset > 0) {
-    baseParams.maxAllowableOffset = String(effectiveOffset);
-    baseParams.geometryPrecision = String(geometryPrecision ?? (inSR === 4326 ? 7 : 3));
   }
 
   const pageSize = Math.max(1, Math.min(info.maxRecordCount ?? FALLBACK_PAGE_SIZE, FALLBACK_PAGE_SIZE));
-  const features: EsriFeature<A>[] = [];
-  let pages = 0;
-  let truncated = false;
-  let firstUrl = '';
 
-  for (let page = 0; page < maxPages; page++) {
-    const params = new URLSearchParams(baseParams);
-    if (page > 0 || info.supportsPagination) {
-      // Stable ordering is required for reliable resultOffset pagination.
-      params.set('resultOffset', String(page * pageSize));
-      params.set('resultRecordCount', String(pageSize));
-      if (info.objectIdField) params.set('orderByFields', info.objectIdField);
+  const runAttempt = async (
+    geometryBbox: [number, number, number, number] | null,
+    queryInSR: number,
+    queryOutSR: number,
+  ): Promise<EsriQueryResult<A>> => {
+    const baseParams: Record<string, string> = {
+      where,
+      outFields,
+      returnGeometry: String(returnGeometry),
+      outSR: String(queryOutSR),
+      f: 'json',
+    };
+    if (geometryBbox) {
+      baseParams.geometry = geometryBbox.join(',');
+      baseParams.geometryType = 'esriGeometryEnvelope';
+      baseParams.inSR = String(queryInSR);
+      baseParams.spatialRel = 'esriSpatialRelIntersects';
     }
-    const queryUrl = `${url}/query?${params.toString()}`;
-    if (page === 0) firstUrl = queryUrl;
-    log?.('[esri] query', { page, queryUrl });
-
-    const data = await fetchEsriJson<{
-      features?: EsriFeature<A>[];
-      exceededTransferLimit?: boolean;
-    }>(queryUrl, { timeoutMs, retries, signal, log });
-
-    const pageFeatures = data.features ?? [];
-    features.push(...pageFeatures);
-    pages++;
-
-    const exceeded = !!data.exceededTransferLimit || pageFeatures.length >= pageSize;
-    if (!exceeded || pageFeatures.length === 0) { truncated = false; break; }
-    if (!info.supportsPagination && page === 0) {
-      // Server truncated and cannot paginate — surface it honestly.
-      truncated = true;
-      log?.('[esri] exceededTransferLimit and service does not support pagination', { url });
-      break;
+    let effectiveOffset = maxAllowableOffset ?? 0;
+    if (!effectiveOffset && autoGeneralizePxBudget && geometryBbox) {
+      effectiveOffset = autoGeneralizationTolerance(geometryBbox, autoGeneralizePxBudget);
     }
-    truncated = true; // provisional — cleared when a subsequent page completes the set
-    if (page === maxPages - 1) log?.('[esri] maxPages reached — results truncated', { url, maxPages });
+    if (returnGeometry && effectiveOffset > 0) {
+      baseParams.maxAllowableOffset = String(effectiveOffset);
+      baseParams.geometryPrecision = String(geometryPrecision ?? (queryInSR === 4326 ? 7 : 3));
+    }
+
+    const features: EsriFeature<A>[] = [];
+    let pages = 0;
+    let truncated = false;
+    let firstUrl = '';
+    let responseWkid: number | null = null;
+
+    for (let page = 0; page < maxPages; page++) {
+      const params = new URLSearchParams(baseParams);
+      if (page > 0 || info.supportsPagination) {
+        // Stable ordering is required for reliable resultOffset pagination.
+        params.set('resultOffset', String(page * pageSize));
+        params.set('resultRecordCount', String(pageSize));
+        if (info.objectIdField) params.set('orderByFields', info.objectIdField);
+      }
+      const queryUrl = `${url}/query?${params.toString()}`;
+      if (page === 0) firstUrl = queryUrl;
+      log?.('[esri] query', { page, queryUrl });
+
+      const data = await fetchEsriJson<{
+        features?: EsriFeature<A>[];
+        exceededTransferLimit?: boolean;
+        spatialReference?: unknown;
+      }>(queryUrl, { timeoutMs, retries, signal, log });
+
+      if (responseWkid == null) {
+        responseWkid = esriSpatialReferenceWkid(data.spatialReference);
+      }
+
+      const pageFeatures = data.features ?? [];
+      features.push(...pageFeatures);
+      pages++;
+
+      const exceeded = !!data.exceededTransferLimit || pageFeatures.length >= pageSize;
+      if (!exceeded || pageFeatures.length === 0) { truncated = false; break; }
+      if (!info.supportsPagination && page === 0) {
+        // Server truncated and cannot paginate — surface it honestly.
+        truncated = true;
+        log?.('[esri] exceededTransferLimit and service does not support pagination', { url });
+        break;
+      }
+      truncated = true; // provisional — cleared when a subsequent page completes the set
+      if (page === maxPages - 1) log?.('[esri] maxPages reached — results truncated', { url, maxPages });
+    }
+
+    return {
+      features,
+      outWkid: responseWkid ?? queryOutSR,
+      pages,
+      truncated,
+      queryUrl: firstUrl,
+    };
+  };
+
+  let result = await runAttempt(bboxNative, inSR, nativeWkid);
+
+  // Some ArcGIS Server builds silently return zero features to a projected
+  // envelope (even their own native SR) while answering the same AOI in
+  // WGS84. Retry once in WGS84 before reporting an empty result — the same
+  // guard the contour fetcher applies.
+  if (result.features.length === 0 && bboxWgs84 && inSR !== 4326) {
+    log?.('[esri] native query returned 0 features — retrying in WGS84', { url, nativeWkid });
+    const fallback = await runAttempt(bboxWgs84, 4326, 4326);
+    if (fallback.features.length > 0) result = fallback;
   }
 
-  log?.('[esri] query complete', { url, featureCount: features.length, pages, truncated });
-  return { features, outWkid: nativeWkid, pages, truncated, queryUrl: firstUrl };
+  log?.('[esri] query complete', { url, featureCount: result.features.length, pages: result.pages, truncated: result.truncated });
+  return result;
 }

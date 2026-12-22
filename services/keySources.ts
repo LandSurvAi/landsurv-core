@@ -29,6 +29,10 @@ export interface KeyDetailSnapshot {
   status?: 'active' | 'expired' | 'unknown';
   accessProfile?: string | null;
   permissions?: string[];
+  /** Share keys: the recipient must bind an email before the key works. */
+  requiresRecipientEmail?: boolean;
+  recipientEmail?: string | null;
+  recipientClaimedAt?: string | null;
   isStoredLocally?: boolean;
 }
 
@@ -70,7 +74,7 @@ export const KEY_SOURCE_DEFINITIONS: readonly KeySourceDefinition[] = [
     kind: 'byok',
     heading: 'AI Provider Key',
     description: 'Use your own Google Gemini, OpenAI, xAI, or Anthropic key.',
-    placeholder: 'AIza… · sk-… · xai-… · sk-ant-…',
+    placeholder: 'AIza…',
     inputLabel: 'AI Provider API Key',
     saveLabel: 'Save AI Key',
     accent: 'cyan',

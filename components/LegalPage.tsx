@@ -10,7 +10,7 @@ const LegalPage: React.FC<LegalPageProps> = ({ onClose }) => {
 
   return (
     <div
-      className="fixed inset-0 bg-gray-900/80 backdrop-blur-sm z-[101] flex items-center justify-center p-4 animate-fade-in"
+      className="fixed inset-0 bg-gray-900/80 backdrop-blur-sm z-[9990] flex items-center justify-center p-4 animate-fade-in"
       onClick={onClose}
     >
       <div
@@ -28,7 +28,7 @@ const LegalPage: React.FC<LegalPageProps> = ({ onClose }) => {
             </span>
             <div>
               <h2 className="text-lg sm:text-xl font-bold text-amber-400 tracking-tight">Legal &amp; Compliance</h2>
-              <p className="text-[11px] text-gray-400">Professional Practice, AI Governance &amp; Trust Disclosures</p>
+              <p className="text-[11px] text-gray-400">LandSurv.ai™ is a product of LSAI, Inc. · Professional Practice, AI Governance &amp; Trust Disclosures</p>
             </div>
           </div>
           <button
@@ -238,7 +238,7 @@ const LegalPage: React.FC<LegalPageProps> = ({ onClose }) => {
             <p className="text-xs text-gray-500 leading-relaxed">
               LandSurv.ai is provided "as is" without warranty of any kind, express or implied,
               including merchantability, fitness for a particular purpose, or non-infringement.
-              The platform operators shall not be liable for any claim or damages arising from the
+              LSAI, Inc. shall not be liable for any claim or damages arising from the
               use or inability to use the platform or its outputs.
             </p>
           </div>
@@ -263,6 +263,8 @@ const LegalPage: React.FC<LegalPageProps> = ({ onClose }) => {
             <a href="https://subprocessors.landsurv.ai" target="_blank" rel="noopener noreferrer" className="text-amber-500 hover:text-amber-400 underline underline-offset-2">subprocessors</a>
             {' '}·{' '}
             <a href="https://tos.landsurv.ai" target="_blank" rel="noopener noreferrer" className="text-amber-500 hover:text-amber-400 underline underline-offset-2">tos</a>
+            {' '}·{' '}
+            <a href="https://corporate.landsurv.ai" target="_blank" rel="noopener noreferrer" className="text-amber-500 hover:text-amber-400 underline underline-offset-2">corporate</a>
           </p>
 
           {/* Scroll Indicator */}

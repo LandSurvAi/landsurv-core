@@ -1,4 +1,12 @@
-import type { TinSurface, TinVertex } from '../types.ts';
+import type {
+  AoiBoundary,
+  InclusionBoundary,
+  SurveyLine,
+  SurveyPoint,
+  TinSurface,
+  TinVertex,
+} from '../types.ts';
+import { buildInclusionRings, resolveInclusionSegments } from './inclusionBoundary.ts';
 
 /**
  * Clip a TIN surface to a simple inclusion-boundary polygon.
@@ -418,4 +426,103 @@ export function clipTinToPolygon(
   }
 
   return { ...tin, vertices, triangles };
+}
+
+/* ===========================================================================
+ * Surface scope
+ *
+ * A surface is only valid when it is contained to a closed inclusion
+ * boundary or AOI. These helpers enumerate the closed boundaries on the
+ * drawing, return the ring for one boundary, and verify that a clipped mesh
+ * really respects it. Clipping can silently fall back to the untrimmed mesh
+ * when a ring cannot be triangulated, so no surface is published without the
+ * final containment check.
+ * ========================================================================= */
+
+export type TinBoundaryKind = 'aoi' | 'inclusion';
+
+export interface TinBoundaryChoice {
+  id: string;
+  name: string;
+  kind: TinBoundaryKind;
+  polylineId: string;
+  /** Enclosed plan area, in squared project units. */
+  area: number;
+}
+
+/** Absolute shoelace area of a boundary ring. */
+export function tinPolygonPlanArea(polygon: readonly TinBoundaryPoint[]): number {
+  return Math.abs(signedArea([...polygon]));
+}
+
+/** Closed ring for one named boundary, or null when its linework is open. */
+export function tinBoundaryPolygon(
+  boundary: Pick<InclusionBoundary, 'polylineId'>,
+  lines: readonly SurveyLine[],
+  points: readonly SurveyPoint[],
+): TinBoundaryPoint[] | null {
+  const segments = resolveInclusionSegments(lines, points, boundary.polylineId);
+  const ring = buildInclusionRings(segments)[0];
+  if (!ring) return null;
+  return ring.vertices.map(vertex => ({ x: vertex.x, y: vertex.y }));
+}
+
+/**
+ * Every closed boundary that can legally contain a surface. AOIs are offered
+ * first because a held AOI is the stronger workspace scope, then named
+ * inclusion boundaries. Open chains and duplicate polyline ids are skipped.
+ */
+export function tinBoundaryChoices(
+  inclusionBoundaries: readonly InclusionBoundary[],
+  aoiBoundaries: readonly AoiBoundary[],
+  lines: readonly SurveyLine[],
+  points: readonly SurveyPoint[],
+): TinBoundaryChoice[] {
+  const seen = new Set<string>();
+  const choices: TinBoundaryChoice[] = [];
+
+  const add = (boundary: InclusionBoundary, kind: TinBoundaryKind) => {
+    const key = boundary.polylineId || boundary.id;
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    const polygon = tinBoundaryPolygon(boundary, lines, points);
+    if (!polygon) return;
+    choices.push({
+      id: boundary.id,
+      name: boundary.name,
+      kind,
+      polylineId: boundary.polylineId,
+      area: tinPolygonPlanArea(polygon),
+    });
+  };
+
+  for (const aoi of aoiBoundaries) add(aoi, 'aoi');
+  for (const inclusion of inclusionBoundaries) add(inclusion, 'inclusion');
+  return choices;
+}
+
+/**
+ * True when every triangle of `tin` lies on the requested side of the ring.
+ * Used as a hard gate after clipping so a failed trim never produces an
+ * unbounded surface.
+ */
+export function tinSurfaceRespectsBoundary(
+  tin: TinSurface,
+  polygon: TinBoundaryPoint[],
+  mode: TinBoundaryMode = 'inside',
+): boolean {
+  const ring = dedupeRing(polygon);
+  if (ring.length < 3 || tin.triangles.length === 0) return false;
+  const keepInside = mode !== 'outside';
+
+  for (const [ia, ib, ic] of tin.triangles) {
+    const a = tin.vertices[ia];
+    const b = tin.vertices[ib];
+    const c = tin.vertices[ic];
+    if (!a || !b || !c) return false;
+    const cx = (a.easting + b.easting + c.easting) / 3;
+    const cy = (a.northing + b.northing + c.northing) / 3;
+    if (pointInPolygon(cx, cy, ring) !== keepInside) return false;
+  }
+  return true;
 }

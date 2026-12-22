@@ -118,6 +118,9 @@ export const REPLAY_CHANNELS: readonly ReplayChannelDeclaration[] = [
   { id: 'pdf.rotation', surface: 'pdf-viewer', keyframe: true, diff: 'replace' },
   { id: 'pdf.fileIndex', surface: 'pdf-viewer', keyframe: true, diff: 'replace' },
 
+  // Raw Replay 3D scene — procedural soundscape state (deterministic replay).
+  { id: 'rawReplay.audio', surface: 'raw-replay', keyframe: true, diff: 'replace' },
+
   // CAD manager (wave 2).
   { id: 'cad.manager', surface: 'cad', keyframe: true, diff: 'replace' },
 ];

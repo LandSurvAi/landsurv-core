@@ -11,6 +11,7 @@ import type { BoundaryFile, SurveyPoint, DeedSummary } from '../types.ts';
 import { parseBearingToRadians, parseDistance, direct, directCurve, calculateClosure } from '../utils/cogo.ts';
 import { XMarkIcon } from './icons.tsx';
 import { findBoundaryFileForTract } from '../utils/boundaryTractFiles.ts';
+import { readableTractDescription } from '../utils/boundaryDescriptions.ts';
 
 interface PobInput {
   mode: 'point' | 'coords';
@@ -168,7 +169,7 @@ function quickClosure(file: BoundaryFile, pointMap: Map<string, SurveyPoint>): s
     }));
     const cl = calculateClosure(lines, pointMap);
     if (!cl) return '—';
-    const prec = cl.linearPrecision ?? 0;
+    const prec = cl.misclosureDistance > 0 ? cl.totalDistance / cl.misclosureDistance : 0;
     return prec > 0 ? `1 : ${Math.round(prec).toLocaleString()}` : '—';
   } catch { return '—'; }
 }
@@ -674,8 +675,16 @@ const DeedSummaryPanel: React.FC<DeedSummaryPanelProps> = ({
                           {parcelLine && (
                             <div className="text-[10px] text-gray-400 truncate">{parcelLine}</div>
                           )}
-                          {t?.snippet && !file && (
-                            <div className="text-[10px] text-gray-400 italic line-clamp-3" title={t.snippet}>“{t.snippet}”</div>
+                          {t && (t.description || t.snippet) && !file && (
+                            <div className="space-y-0.5">
+                              <div className="text-[10px] leading-snug text-gray-200">{readableTractDescription(t)}</div>
+                              <div className="text-[9px] leading-snug text-amber-300/70">
+                                AI summary — may be inaccurate. Verify against the recorded deed.
+                              </div>
+                              {t.snippet && (
+                                <div className="text-[9px] text-gray-500 italic line-clamp-2" title={t.snippet}>“{t.snippet}”</div>
+                              )}
+                            </div>
                           )}
                           {file && (
                             <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[10px] text-gray-400">

@@ -10,7 +10,7 @@
  * and left the worker without an offline shell.
  */
 
-const CACHE_VERSION = 'v1.40.0';
+const CACHE_VERSION = 'v1.41.0';
 const APP_SHELL_CACHE = `landsurv-shell-${CACHE_VERSION}`;
 const STATIC_ASSET_CACHE = `landsurv-static-${CACHE_VERSION}`;
 const RUNTIME_CACHE = `landsurv-runtime-${CACHE_VERSION}`;

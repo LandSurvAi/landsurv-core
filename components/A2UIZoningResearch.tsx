@@ -397,7 +397,7 @@ export const A2UIZoningResearch: React.FC<Props> = ({
 
             {arcgisServiceUrl ? (
               <div className="mb-2 h-40 w-full overflow-hidden rounded-md border border-white/10">
-                <ArcGISZoningMap serviceUrl={arcgisServiceUrl} place={context.place} />
+                <ArcGISZoningMap serviceUrl={arcgisServiceUrl} />
               </div>
             ) : showEmbeddedViewer && data.mapUrl ? (
               <div className="mb-2 h-44 w-full overflow-hidden rounded-md border border-white/10 bg-slate-950">

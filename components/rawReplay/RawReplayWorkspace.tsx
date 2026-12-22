@@ -3,8 +3,10 @@ import type { SurveyLine, SurveyPoint, TinSurface } from '../../types';
 import { parseRawSurvey } from '../../services/rawReplay/parser';
 import { buildRawSummary, buildRawSummaryAt, type RawSummaryRow } from '../../services/rawReplay/summary';
 import { gnssReferenceLabel, resolveBase } from '../../services/rawReplay/baseStations';
+import { analyzeSurfaceElevations } from '../../services/rawReplay/surfaceQuality';
 import type { RawImportOptions, RawSurvey } from '../../services/rawReplay/types';
 import { RAW_REPLAY_ACCEPT } from '../../services/rawReplay/types';
+import SurfaceOutlierPrompt from './SurfaceOutlierPrompt';
 
 const RawReplayScene = lazy(() => import('./RawReplayScene'));
 
@@ -102,13 +104,16 @@ export default function RawReplayWorkspace({
   const [gridOpacity, setGridOpacity] = useState(1);
   const [showSightRays, setShowSightRays] = useState(true);
   const [showTower, setShowTower] = useState(true);
+  const [showWildlife, setShowWildlife] = useState(true);
   const [importOpen, setImportOpen] = useState(false);
   const [importOptions, setImportOptions] = useState<RawImportOptions>({
     pointList: true,
     traverse: true,
-    tin: false,
+    tin: true,
     attachRaw: true,
   });
+  const [includeSurfaceOutliers, setIncludeSurfaceOutliers] = useState(false);
+  const [surfacePromptOpen, setSurfacePromptOpen] = useState(false);
   const [flash, setFlash] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -152,6 +157,17 @@ export default function RawReplayWorkspace({
   }, [flash]);
 
   const observations = survey?.observations ?? [];
+  const surfaceElevationReport = useMemo(
+    () => (survey ? analyzeSurfaceElevations(survey.observations, survey.job.units) : null),
+    [survey],
+  );
+  useEffect(() => {
+    if (!survey) {
+      setSurfacePromptOpen(false);
+      return;
+    }
+    if ((surfaceElevationReport?.total ?? 0) > 0) setSurfacePromptOpen(true);
+  }, [survey?.parsedAt, surfaceElevationReport?.total]);
   const lastIndex = Math.max(0, observations.length - 1);
   const current = observations[Math.min(playhead, lastIndex)];
   const currentSetup = current ? survey?.setups.find(setup => setup.id === current.setupId) : undefined;
@@ -246,7 +262,7 @@ export default function RawReplayWorkspace({
 
   const confirmImport = () => {
     if (!survey) return;
-    onImport(survey, importOptions);
+    onImport(survey, { ...importOptions, includeSurfaceOutliers });
     setImportOpen(false);
     setFlash('Raw Replay data added to this project. The raw file remains attached.');
   };
@@ -458,6 +474,8 @@ export default function RawReplayWorkspace({
                   gridSpacing={gridSpacing}
                   gridOpacity={gridOpacity}
                   showTin={showTin}
+                  showWildlife={showWildlife}
+                  includeSurfaceOutliers={includeSurfaceOutliers}
                   projectPoints={projectPoints}
                   projectLines={projectLines}
                   tinSurfaces={tinSurfaces}
@@ -473,6 +491,7 @@ export default function RawReplayWorkspace({
                 <Toggle active={showSightRays} onClick={() => setShowSightRays(value => !value)} label="Sight rays" />
                 <Toggle active={showTower} onClick={() => setShowTower(value => !value)} label="Base tower" />
                 <Toggle active={showGrid} onClick={() => setShowGrid(value => !value)} label="Grid" />
+                <Toggle active={showWildlife} onClick={() => setShowWildlife(value => !value)} label="Wildlife" />
               </div>
 
               {survey.stats.coordinateCount === 0 && (
@@ -682,6 +701,10 @@ export default function RawReplayWorkspace({
                 </label>
               ))}
             </div>
+            <p className="mt-3 rounded border border-amber-300/15 bg-amber-300/[0.04] px-3 py-2 text-[9px] leading-4 text-slate-400">
+              The generated TIN is a field-review surface. For design-grade terrain, build a surface from
+              contours, breaklines and surveyed control after import.
+            </p>
             <div className="mt-4 flex justify-end gap-2">
               <button type="button" onClick={() => setImportOpen(false)} className="rounded border border-slate-600 px-3 py-1.5 text-[10px] text-slate-300">Cancel</button>
               <button
@@ -696,6 +719,15 @@ export default function RawReplayWorkspace({
           </div>
         </div>
       )}
+
+      <SurfaceOutlierPrompt
+        report={surfaceElevationReport}
+        units={survey?.job.units ?? 'us-survey-feet'}
+        open={surfacePromptOpen}
+        onIgnore={() => { setIncludeSurfaceOutliers(false); setSurfacePromptOpen(false); }}
+        onInclude={() => { setIncludeSurfaceOutliers(true); setSurfacePromptOpen(false); }}
+        onClose={() => setSurfacePromptOpen(false)}
+      />
     </div>
   );
 }

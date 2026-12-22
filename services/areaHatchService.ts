@@ -239,20 +239,17 @@ export function buildAreaHatches(
   return hatches;
 }
 
+/**
+ * Soil map units are annotated with their map-unit symbol only (e.g. BaB, Cy).
+ * The series name and hydrologic group stay in the attributes/panel reports so
+ * the plan stays legible at map scale.
+ */
 function soilLabelLines(
   area: MapAreaFeature,
-  report?: SoilReportLookup | null,
+  _report?: SoilReportLookup | null,
 ): string[] {
-  const mukey = String(area.attributes?.mukey ?? '');
-  const musym = String(area.attributes?.musym ?? 'SOIL').toUpperCase();
-  const muname = String(area.attributes?.muname ?? '').trim();
-  const hydGroup = report?.[mukey]?.hydgrpdcd?.toUpperCase()
-    ?? String(area.attributes?.hydgrpdcd ?? '').toUpperCase();
-
-  const lines = [`SOIL ${musym}`];
-  lines.push(...wrapAreaLabelText(muname, 34, 2));
-  if (hydGroup) lines.push(`HSG ${hydGroup}`);
-  return lines.filter(Boolean);
+  const musym = String(area.attributes?.musym ?? 'SOIL').trim().toUpperCase();
+  return musym ? [musym] : [];
 }
 
 export function buildAreaLabels(
@@ -277,6 +274,7 @@ export function buildAreaLabels(
       lines: kind === 'flood' ? area.labelLines : soilLabelLines(area, report),
       category: kind === 'flood' ? 'flood-zones' : 'soil-map-units',
       source: area.source,
+      layer: area.layer,
       generationId: area.generationId,
     }))
     .filter(label => label.lines.length > 0);

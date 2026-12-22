@@ -1,3 +1,7 @@
+import type { AreaCommandScope } from './areaCommand.ts';
+import { findHelpTopicForQuery } from '../data/help/helpContent.ts';
+import { inverse, formatBearing } from './cogo.ts';
+
 /**
  * Parsing, alias expansion, and execution registry for 2D CAD canvas command line.
  * Deterministic (non-AI). Can be extended later with AI/JEV hooks.
@@ -25,6 +29,10 @@ export interface CommandContext {
   onStartAlignedDimension?: () => void;
   /** Start interactive DIST: two canvas picks, reported in the command readout. */
   onStartDistance?: () => void;
+  /** Start interactive INVERSE: two canvas picks, reported as bearing and distance. */
+  onStartInverse?: () => void;
+  /** Resolve a survey point number for the typed `INVERSE 102 105` form. */
+  findPointByNumber?: (pointNumber: string) => { easting: number; northing: number } | null;
   onStartInclusion?: () => void;
   onToggleOrtho?: () => void;
   /** Open the selection Properties dialog. */
@@ -99,6 +107,8 @@ export interface CommandContext {
     scale?: number;
     angleDeg?: number;
   }) => void;
+  /** Measure AREA from the selection, active inclusion, deed boundary, or view. */
+  onMeasureArea?: (scope: AreaCommandScope) => CommandResult;
   /** Open the floating, operation-anchored prompt for a multi-input command. */
   onPrompt?: (prompt: CommandPromptSpec) => void;
   /** Linear unit abbreviation shown by prompt fields, e.g. "ft". */
@@ -141,6 +151,8 @@ export interface HelpEntry {
   note?: string;
   /** Deterministic command executed when this row is clicked in docked A2UI help. */
   run?: string;
+  /** Every other typed alias that reaches this command, derived from COMMAND_ALIASES. */
+  aliases?: string[];
 }
 
 export interface HelpGroup {
@@ -157,6 +169,10 @@ export interface CommandResult {
   helpGroups?: HelpGroup[];
   /** Italic footnotes shown under the help groups. */
   helpNotes?: string[];
+  /** Open this help topic instead of printing the command reference. */
+  helpTopicId?: string;
+  /** Open the searchable guide index with this query instead. */
+  helpQuery?: string;
 }
 
 /** One value box in a multi-input command prompt. */
@@ -189,7 +205,8 @@ export interface CommandPromptSpec {
   submit: (values: Record<string, string>) => CommandResult;
 }
 
-const COMMAND_ALIASES: Record<string, string> = {
+/** Every typed command-line alias mapped to the verb it executes. */
+export const COMMAND_ALIASES: Record<string, string> = {
   l: 'line',
   line: 'line',
   pl: 'line',
@@ -305,6 +322,10 @@ const COMMAND_ALIASES: Record<string, string> = {
   di: 'distance',
   dist: 'distance',
   distance: 'distance',
+  inverse: 'inverse',
+  inv: 'inverse',
+  ii: 'inverse',
+  area: 'area',
 };
 
 /** Short human descriptions used by the command line's live hint chip. */
@@ -334,6 +355,8 @@ export const COMMAND_DESCRIPTIONS: Record<string, string> = {
   select_all: 'Select every visible entity',
   deselect: 'Clear the selection',
   distance: 'Measure between two points',
+  inverse: 'Bearing and distance between two points or survey point numbers',
+  area: 'Measure area of closed objects, or click inside an area; multiple picks are totaled',
   aligned_dimension: 'Place an aligned dimension between two points',
   text: 'Place annotation text with the in-canvas editor',
   ortho: 'Toggle orthogonal drawing',
@@ -439,7 +462,9 @@ export const HELP_GROUPS: HelpGroup[] = [
       { command: 'L', description: 'Start LINE', note: 'A arc · C close · M mend · R resume/radius · T tangent · U undo' },
       { command: 'C', description: 'Start CIRCLE', note: 'TTR / T toggles · D diameter/radius · R radius' },
       { command: 'H', description: 'Toggle HATCH', note: 'A area · S object' },
-      { command: 'I', description: 'Start INCLUSION', note: 'A arc · L line' },
+      { command: 'A', description: 'Measure AREA of the selection, active inclusion, deed boundary, or view', note: 'not while drafting an arc or hatching' },
+      { command: 'I', description: 'Start INCLUSION', note: 'single tap · II starts INVERSE' },
+      { command: 'II', description: 'Start INVERSE with a double tap', note: 'double-tap I · bearing + distance between two picks' },
       { command: 'P', description: 'Start POINT placement', note: 'Esc finish' },
       { command: 'A / L', description: 'Arc / line submode for a live baseline or PLINE', note: 'after first point' },
       { command: 'Space', description: 'Activate the CAD command line' },
@@ -456,8 +481,11 @@ export const HELP_GROUPS: HelpGroup[] = [
     entries: [
       { command: 'ZOOM / ZE', description: 'Zoom extents', note: 'typed ZOOM / ZE · Z key = box zoom' },
       { command: 'U / REDO', description: 'Undo and redo the last change' },
-      { command: 'ALL / SA / DS', description: 'Select all / deselect' },
+      { command: 'ALL / SA / SELECTALL', description: 'Select every visible entity' },
+      { command: 'DS / DESELECT', description: 'Clear the selection' },
       { command: 'DI', description: 'Distance and azimuth between two points', note: 'two canvas picks · or type E,N pairs' },
+      { command: 'INVERSE / INV', description: 'Bearing and distance between two points', note: 'two canvas picks · INVERSE 102 105 · or type E,N pairs' },
+      { command: 'AREA', description: 'Area, perimeter and vertex count of closed objects, with a running total', note: 'AREA [selection | inclusion | boundary | view] · select objects or click inside · Enter finish · A key measures' },
       { command: 'ORTHO / F8', description: 'Toggle orthogonal drawing', note: 'O in draw mode' },
       { command: 'PROP / PROPERTIES', description: 'Open the selection properties panel' },
       { command: 'KEY / APIKEY', description: 'Access key status' },
@@ -513,18 +541,35 @@ const HELP_RUNS: Record<string, string> = {
   'PA': 'pa',
   'ZOOM / ZE': 'ze',
   'U / REDO': 'u',
-  'ALL / SA / DS': 'all',
+  'ALL / SA / SELECTALL': 'all',
+  'DS / DESELECT': 'ds',
   'DI': 'di',
+  'INVERSE / INV': 'inverse',
+  'A': 'area',
+  'AREA': 'area',
   'ORTHO / F8': 'ortho',
   'PROP / PROPERTIES': 'prop',
   'KEY / APIKEY': 'key',
   'CLEAR / CLS': 'clear',
   'HELP / ?': 'help',
 };
+
+/** Every typed alias that resolves to `verb`, in alias-table order. */
+export function aliasesForCommand(verb: string): string[] {
+  return Object.keys(COMMAND_ALIASES).filter(alias => COMMAND_ALIASES[alias] === verb);
+}
+
 for (const group of HELP_GROUPS) {
   for (const entry of group.entries) {
     const run = HELP_RUNS[entry.command];
     if (run) entry.run = run;
+    if (!run) continue;
+    // The row already spells out part of the alias set; list the rest so every
+    // typed alias in COMMAND_ALIASES is documented by the reference.
+    const verb = COMMAND_ALIASES[run] ?? run;
+    const shown = new Set(entry.command.split('/').map(token => token.trim().toLowerCase()));
+    const aliases = aliasesForCommand(verb).filter(alias => !shown.has(alias));
+    if (aliases.length) entry.aliases = aliases;
   }
 }
 
@@ -534,6 +579,7 @@ export const HELP_NOTES: string[] = [
   'Bare-key shortcuts: F starts FILLET, D starts an aligned dimension, and X deletes the selection. Delete or Backspace also delete; EXPLODE is the full command for exploding polylines and hatches.',
   'TT starts TEXT and BB starts BOUNDARY LINE by double-tapping T or B. Single-tap B is BASELINE outside SELECT and BOX inside SELECT. Single-tap T remains TRIM.',
   'DI takes two canvas picks. Typed DI x1,y1 x2,y2 still reports immediately.',
+  'A measures AREA without leaving the drawing: the selection first, then the active inclusion/AOI, active deed boundary, and the closed area under the view center. While an ARC is being drafted or HATCH is active, A keeps its submode meaning.',
   'REC is interactive: pick the first corner, then the opposite corner in either diagonal order. REC x1,y1 x2,y2 remains available for typed placement.',
   'Coordinates are E,N in feet. Typed distances, radii and spacings use the current linear unit.',
   'Angles are degrees, counter-clockwise positive. Hold Shift to snap to 15° increments.',
@@ -696,6 +742,52 @@ const applyDistance = (args: string[]): CommandResult => {
     return { status: 'error', message: 'DIST: Both points must be coordinate pairs (e.g. 0,0 and 100,50).' };
   }
   return measureDistanceBetweenPoints(p1, p2);
+};
+
+/** Format the survey inverse (quadrant bearing and distance) between two points. */
+export const measureInverseBetweenPoints = (
+  p1: { easting: number; northing: number },
+  p2: { easting: number; northing: number },
+): CommandResult => {
+  const dE = p2.easting - p1.easting;
+  const dN = p2.northing - p1.northing;
+  const result = inverse(
+    { northing: p1.northing, easting: p1.easting },
+    { northing: p2.northing, easting: p2.easting },
+  );
+  return {
+    status: 'info',
+    message: `INVERSE: Bearing ${formatBearing(result.bearing)}, distance ${result.distance.toFixed(3)} (ΔE ${dE.toFixed(3)}, ΔN ${dN.toFixed(3)}).`,
+    links: [{ action: 'open-text-editor', label: 'Open in Text Editor' }],
+  };
+};
+
+/** Resolve an INVERSE argument: an E,N pair, or a survey point number. */
+const resolveInverseArgument = (
+  token: string,
+  ctx: CommandContext,
+): { point: { easting: number; northing: number }; pointNumber?: string } | null => {
+  const coordinate = parseCoordinateToken(token);
+  if (coordinate) return { point: coordinate };
+  const key = token.trim();
+  const point = key ? ctx.findPointByNumber?.(key) ?? null : null;
+  if (!point) return null;
+  return { point: { easting: point.easting, northing: point.northing }, pointNumber: key };
+};
+
+/** Validate and inverse between two typed coordinate pairs or point numbers. */
+const applyInverse = (args: string[], ctx: CommandContext): CommandResult => {
+  const p1 = resolveInverseArgument(args[0], ctx);
+  const p2 = resolveInverseArgument(args[1], ctx);
+  if (!p1 || !p2) {
+    return {
+      status: 'error',
+      message: 'INVERSE: Both picks must be survey point numbers or E,N pairs — e.g. INVERSE 102 105 or INVERSE 0,0 100,50.',
+    };
+  }
+  const result = measureInverseBetweenPoints(p1.point, p2.point);
+  if (!p1.pointNumber || !p2.pointNumber) return result;
+  return { ...result, message: `${result.message} Points ${p1.pointNumber} → ${p2.pointNumber}.` };
 };
 
 const applyFillet = (radius: number, ctx: CommandContext): CommandResult => {
@@ -1264,6 +1356,55 @@ export function executeCanvasCommand(cmd: ParsedCommand, ctx: CommandContext): C
       return { status: 'error', message: 'DIST: Pick two points, or type DI x1,y1 x2,y2 — e.g. DI 0,0 100,50.' };
     }
 
+    case 'inverse': {
+      if (args.length > 2) {
+        return { status: 'error', message: 'INVERSE: Pick two points, or type INVERSE 102 105 / INVERSE x1,y1 x2,y2.' };
+      }
+      if (args.length === 2) return applyInverse(args, ctx);
+      if (args.length === 1) {
+        return { status: 'error', message: 'INVERSE: Give both picks — e.g. INVERSE 102 105 or INVERSE 0,0 100,50.' };
+      }
+      if (ctx.onStartInverse) {
+        ctx.onStartInverse();
+        return {
+          status: 'ok',
+          message: 'INVERSE: Pick the first point, then the second [II starts it directly · Esc to cancel]',
+        };
+      }
+      return { status: 'error', message: 'INVERSE: Pick two points, or type INVERSE 102 105 / INVERSE x1,y1 x2,y2.' };
+    }
+
+    case 'area': {
+      if (!ctx.onMeasureArea) {
+        return { status: 'error', message: 'AREA: Area measurement is unavailable in this view.' };
+      }
+      const scopeWords: Record<string, AreaCommandScope> = {
+        selection: 'selection',
+        selected: 'selection',
+        object: 'selection',
+        objects: 'selection',
+        inclusion: 'inclusion',
+        aoi: 'inclusion',
+        boundary: 'boundary',
+        deed: 'boundary',
+        view: 'viewport',
+        viewport: 'viewport',
+        screen: 'viewport',
+      };
+      const filler = new Set(['of', 'the', 'this', 'that', 'my', 'a', 'an']);
+      let scope: AreaCommandScope = 'auto';
+      for (const token of args) {
+        const word = token.toLowerCase();
+        if (filler.has(word)) continue;
+        const mapped = scopeWords[word];
+        if (!mapped) {
+          return { status: 'error', message: 'AREA: Type AREA, or name a scope: AREA [selection | inclusion | boundary | view].' };
+        }
+        scope = mapped;
+      }
+      return ctx.onMeasureArea(scope);
+    }
+
     case 'properties':
       if (!ctx.onOpenProperties) {
         return { status: 'error', message: 'PROPERTIES: The properties panel is not available in this view.' };
@@ -1329,7 +1470,23 @@ export function executeCanvasCommand(cmd: ParsedCommand, ctx: CommandContext): C
         message: `Coordinate E: ${cmd.coordinate?.easting}, N: ${cmd.coordinate?.northing}`,
       };
 
-    case 'help':
+    case 'help': {
+      const helpQuery = args.join(' ').trim();
+      if (helpQuery) {
+        const topic = findHelpTopicForQuery(helpQuery);
+        if (topic) {
+          return {
+            status: 'info',
+            message: `Opening the guide: ${topic.title}.`,
+            helpTopicId: topic.id,
+          };
+        }
+        return {
+          status: 'info',
+          message: `No exact guide for "${helpQuery}". Browsing guides.`,
+          helpQuery,
+        };
+      }
       return {
         status: 'info',
         message: [
@@ -1338,8 +1495,8 @@ export function executeCanvasCommand(cmd: ParsedCommand, ctx: CommandContext): C
           'MODIFY — Q (select), B (box), T (trim), F (fillet — select exactly two straight lines, then type the radius; bare F opens the radius pad), EX (extend), CP / CC (copy — pick a base point then as many destinations as needed), OS (offset [distance]), M (move — bare M picks a snapped base point and destination with a live ghost preview, M dx,dy moves immediately), RO / R (rotate — bare RO or the R key picks a base point with snaps and a live ghost preview, then takes a clicked point or typed angle (Shift snaps to 15°); RO angle [pivot] rotates immediately), S / SC (scale — bare S or SC picks a snapped reference point with a live ghost preview, then takes a clicked point or typed factor; S or SC factor [pivot] scales immediately), MI (mirror — bare MI picks two snapped axis points with a live ghost preview, MI x1,y1 x2,y2 mirrors immediately), J (join), EXPLODE (explode), X / E / DEL (delete).',
           'ARRAYS — AR rows cols rowSpacing colSpacing (rectangular), PA count fillAngle [center] (polar; default selection center). Typing bare AR opens a UCS-style X/Y manipulator: drag a handle for spacing, Shift-drag for quantity, Alt-drag for span, or type any value. The direction ring sets the array angle. The unused axis keeps its preloaded 1 quantity / 0 spacing, so you only enter the axis you need. Typing bare PA opens the compact ring manipulator.',
           'SELECTION — run a modify/array command with nothing selected and it waits for picks: left-click entities, drag a window to box select, MMB pans, Enter applies, Esc cancels.',
-          'SHORTCUTS — Z box zoom · Q select · S scale · SS timeline sketch · B baseline (box in SELECT) · BB boundary line · T trim · TT text · A/L arc or line submode · O ortho · Space CAD line · Shift+Space AI agent · Enter finish · Esc cancel · Shift 15° snap · F FILLET · D DIMALIGNED · X delete.',
-          'UTILITY — Z (box zoom), ZE (zoom extents), U (undo), REDO, ALL (select all), DS (deselect), DI (pick two points for distance), ORTHO, KEY, CLEAR, HELP / ?, PROP / PROPERTIES (selection properties panel).',
+          'SHORTCUTS — Z box zoom · Q select · S scale · SS timeline sketch · A measure AREA (outside ARC drafting/HATCH) · B baseline (box in SELECT) · BB boundary line · T trim · TT text · A/L arc or line submode · O ortho · Space CAD line · Shift+Space AI agent · Enter finish · Esc cancel · Shift 15° snap · F FILLET · D DIMALIGNED · X delete.',
+          'UTILITY — Z (box zoom), ZE (zoom extents), U (undo), REDO, ALL (select all), DS (deselect), DI (pick two points for distance), AREA (measure the selection, active inclusion, deed boundary, or view), ORTHO, KEY, CLEAR, HELP / ?, PROP / PROPERTIES (selection properties panel).',
           'Coords are E,N (feet). Typed distances/radii/spacings use the current linear unit; angles are degrees, counter-clockwise positive.',
           'LINKS — use the buttons after a result to open it in the Text Editor, open the Properties panel, or copy it.',
         ].join('\n'),
@@ -1347,6 +1504,7 @@ export function executeCanvasCommand(cmd: ParsedCommand, ctx: CommandContext): C
         helpGroups: HELP_GROUPS,
         helpNotes: HELP_NOTES,
       };
+    }
 
     default:
       return {

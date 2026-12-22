@@ -3,19 +3,30 @@ export function getStoredUserApiKey(): string | null {
     return null;
   }
 
-  return localStorage.getItem('landsurv_user_api_key');
+  // `landsurv_user_api_key` is the canonical slot, but older sessions and the
+  // Enabling Key panel may only have written `landsurv_service_key`. Both hold
+  // the same LandSurv `lsa_…` credential, and the backend accepts either as a
+  // Bearer token.
+  return localStorage.getItem('landsurv_user_api_key')
+    || localStorage.getItem('landsurv_service_key');
 }
 
 export function withOptionalUserApiKeyHeaders(headers: Record<string, string> = {}): Record<string, string> {
-  const apiKey = getStoredUserApiKey();
-  if (!apiKey) {
-    return headers;
+  const next = { ...headers };
+
+  // Billing identity for hosted-AI routes. The server trusts this id, never the
+  // checkout email (which anyone can type).
+  if (typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
+    const userId = localStorage.getItem('landsurv_user_id');
+    if (userId) next['x-landsurv-user-id'] = userId;
   }
 
-  return {
-    ...headers,
-    Authorization: `Bearer ${apiKey}`,
-  };
+  const apiKey = getStoredUserApiKey();
+  if (apiKey) {
+    next.Authorization = `Bearer ${apiKey}`;
+  }
+
+  return next;
 }
 
 export interface ApiKeyEntitlements {

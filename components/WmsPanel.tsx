@@ -17,11 +17,17 @@ interface WmsPanelProps {
 
 const wmsPresets = [
     { name: 'USGS Topo', url: 'https://basemap.nationalmap.gov/arcgis/services/USGSTopo/MapServer/WMSServer' },
-    { name: 'USGS Imagery', url: 'https://basemap.nationalmap.gov/arcgis/services/USGSImageryTopo/MapServer/WMSServer' },
+    { name: 'USGS Imagery + Topo', url: 'https://basemap.nationalmap.gov/arcgis/services/USGSImageryTopo/MapServer/WMSServer' },
     { name: 'USGS Imagery Only', url: 'https://basemap.nationalmap.gov/arcgis/services/USGSImageryOnly/MapServer/WMSServer' },
+    { name: 'USGS 3DEP Elevation Hillshade', url: 'https://elevation.nationalmap.gov/arcgis/services/3DEPElevation/ImageServer/WMSServer' },
+    { name: 'FEMA National Flood Hazard (NFHL)', url: 'https://hazards.fema.gov/arcgis/services/public/NFHLWMS/MapServer/WMSServer' },
+    { name: 'New Jersey NJGIN Natural Leaf-Off Ortho', url: 'https://img.nj.gov/imagerywms/Natural2020' },
+    { name: 'Minnesota MnGeo Composite Ortho', url: 'https://imageserver.gisdata.mn.gov/cgi-bin/mncomp' },
+    { name: 'Pennsylvania PASDA PEMA 2021–2023', url: 'https://imagery.pasda.psu.edu/arcgis/services/pasda/PEMAImagery2021_2023/MapServer/WMSServer' },
+    { name: 'New York NYSGIS Latest Ortho', url: 'https://orthos.dhses.ny.gov/arcgis/services/Latest/MapServer/WMSServer' },
+    { name: 'Vermont VCGI Color Ortho', url: 'https://maps.vcgi.vermont.gov/arcgis/services/EGC_services/IMG_VCGI_CLR_WM_CACHE/MapServer/WMSServer' },
+    { name: 'West Virginia WVGISTC Leaf-Off Ortho', url: 'https://services.wvgis.wvu.edu/arcgis/services/Imagery_BaseMaps_EarthCover/wv_imagery_WVGISTC_leaf_off/MapServer/WMSServer' },
     { name: 'ArcGIS Online - USA', url: 'https://sampleserver6.arcgisonline.com/arcgis/services/USA/MapServer/WMSServer' },
-    { name: 'ArcGIS Online - World Time Zones', url: 'https://sampleserver6.arcgisonline.com/arcgis/services/WorldTimeZones/MapServer/WMSServer' },
-    { name: 'ArcGIS Online - US Census', url: 'https://sampleserver6.arcgisonline.com/arcgis/services/Census/MapServer/WMSServer' },
 ];
 
 const WmsPanel: React.FC<WmsPanelProps> = ({

@@ -45,9 +45,9 @@ export interface C3DSyncEvent {
 export type C3DSyncEventHandler = (event: C3DSyncEvent) => void;
 
 // Extended state type to include CAD Manager
-interface SyncState extends Partial<SessionState> {
+type SyncState = Omit<Partial<SessionState>, 'cadManagerState'> & {
   cadManagerState?: CadManagerState;
-}
+};
 
 // Generate WebSocket URL based on environment
 function getWebSocketUrl(path: string): string {

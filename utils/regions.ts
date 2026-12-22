@@ -1,5 +1,5 @@
 /**
- * Region detection and regional presets for the Gulf-first rollout.
+ * Region detection and regional presets.
  *
  * Detection is advisory: it never rewrites an existing project. Callers must
  * use `regionPresetForNewProject` (or check `shouldOfferRegionPreset`) before
@@ -42,6 +42,13 @@ export interface RegionConfig {
 }
 
 export const AED_PER_USD = 3.6725;
+
+/** UAE market is disabled for now. Set true to restore UAE detection and presets. */
+export const UAE_MARKET_ENABLED = false;
+
+function enabledRegion(region: RegionCode): RegionCode | null {
+  return region === 'AE' && !UAE_MARKET_ENABLED ? null : region;
+}
 
 /** Dubai Local Transverse Mercator (Dubai Municipality Survey Department). */
 export const DUBAI_LOCAL_TM_PROJ4 =
@@ -147,16 +154,16 @@ export function normalizeRegionCode(value: unknown): RegionCode | null {
 
   const upper = raw.toUpperCase();
   if (upper === 'AE' || upper === 'SA' || upper === 'US' || upper === 'GLOBAL') {
-    return upper as RegionCode;
+    return enabledRegion(upper as RegionCode);
   }
 
   const normalized = raw.toLowerCase().replace(/_/g, '-');
-  if (normalized === 'uae' || normalized === 'united arab emirates' || normalized === 'dubai') return 'AE';
+  if (normalized === 'uae' || normalized === 'united arab emirates' || normalized === 'dubai') return enabledRegion('AE');
   if (normalized === 'ksa' || normalized === 'saudi' || normalized === 'saudi arabia' || normalized === 'riyadh') return 'SA';
   if (normalized === 'usa' || normalized === 'united states' || normalized === 'america') return 'US';
   if (normalized === 'international' || normalized === 'world' || normalized === 'worldwide') return 'GLOBAL';
 
-  if (normalized.endsWith('-ae')) return 'AE';
+  if (normalized.endsWith('-ae')) return enabledRegion('AE');
   if (normalized.endsWith('-sa')) return 'SA';
   if (normalized.endsWith('-us')) return 'US';
   return null;
@@ -166,7 +173,7 @@ export function regionFromTimeZone(timeZone: string | null | undefined): RegionC
   if (!timeZone) return null;
   const normalized = timeZone.trim();
   for (const config of Object.values(REGIONS)) {
-    if (config.timeZones.includes(normalized)) return config.code;
+    if (config.timeZones.includes(normalized)) return enabledRegion(config.code);
   }
   if (/^America\//.test(normalized)) return 'US';
   return null;
@@ -178,7 +185,7 @@ export function regionFromLocale(locale: string | null | undefined): RegionCode 
   if (!normalized) return null;
   for (const config of Object.values(REGIONS)) {
     if (config.localePrefixes.some(prefix => normalized === prefix.toLowerCase() || normalized.startsWith(`${prefix.toLowerCase()}-`))) {
-      return config.code;
+      return enabledRegion(config.code);
     }
   }
   return null;
@@ -241,6 +248,7 @@ export function regionPresetForNewProject(
   if (input.hasExistingProject) return null;
   if (input.currentProjectionEpsg != null) return null;
   if (region !== 'AE' && region !== 'SA') return null;
+  if (region === 'AE' && !UAE_MARKET_ENABLED) return null;
 
   const config = getRegionConfig(region);
   return {

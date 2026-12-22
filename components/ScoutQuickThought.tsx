@@ -32,6 +32,13 @@ export const ScoutQuickThought: React.FC = () => {
     scoutActivityStore.getActiveRunCount,
     scoutActivityStore.getActiveRunCount,
   );
+  // A sign-in card owns the slot while it is open; showing both would split
+  // the one thing the user has to act on.
+  const credentialRequest = React.useSyncExternalStore(
+    scoutActivityStore.subscribe,
+    scoutActivityStore.getCredentialRequest,
+    scoutActivityStore.getCredentialRequest,
+  );
   const [, forceTick] = useState(0);
 
   useEffect(() => {
@@ -47,6 +54,9 @@ export const ScoutQuickThought: React.FC = () => {
     };
   }, [narration]);
 
+  if (credentialRequest && (credentialRequest.status === 'pending' || credentialRequest.status === 'authenticating')) {
+    return null;
+  }
   if (!narration && activeCount === 0) return null;
 
   const runId = narration?.runId ?? primary?.id;

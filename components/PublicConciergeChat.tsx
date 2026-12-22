@@ -6,7 +6,7 @@ import { useAppState } from '../contexts/AppStateContext.tsx';
 import { useUIState } from '../contexts/UIStateContext.tsx';
 
 /**
- * Public-facing concierge chat ("Ask LandSurv.ai").
+ * Public-facing LSAI chat ("Ask LSAI").
  *
  * Two surfaces:
  *  - `PublicConciergeChat` — the inline launcher used on the lock screen. The
@@ -440,7 +440,7 @@ export const PublicConciergeChat: React.FC<PublicConciergeChatProps> = ({ compac
       addNotification({
         kind: 'concierge-chat',
         severity: 'error',
-        title: 'LandSurv Concierge',
+        title: 'LSAI',
         message,
       });
     } finally {
@@ -459,8 +459,8 @@ export const PublicConciergeChat: React.FC<PublicConciergeChatProps> = ({ compac
         className={`p-2 text-yellow-400 hover:bg-yellow-500/10 rounded-full transition-colors pointer-events-auto ${
           !bulbHasConversation ? 'animate-pulse-yellow-glow' : ''
         }`}
-        title="Ask LandSurv.ai Concierge"
-        aria-label="Open LandSurv.ai Concierge"
+        title="Ask LSAI"
+        aria-label="Open LSAI"
       >
         <LightbulbIcon className="w-5 h-5" />
       </button>
@@ -476,7 +476,7 @@ export const PublicConciergeChat: React.FC<PublicConciergeChatProps> = ({ compac
             <div className="flex items-center gap-2">
               <ConciergeMark size="sm" />
               <span className="text-[13px] font-semibold tracking-tight text-white">
-                LandSurv Concierge
+                LSAI
               </span>
               <span className="rounded-full bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300 ring-1 ring-inset ring-emerald-500/20">
                 Free
@@ -510,7 +510,7 @@ export const PublicConciergeChat: React.FC<PublicConciergeChatProps> = ({ compac
           <div className="border-t border-white/5 px-3.5 py-2">
             <MetaRow
               remaining={MAX_MESSAGES - userMessageCount}
-              hint="Public assistant — don't share private data"
+              hint="LSAI public chat — don't share private data"
             />
           </div>
         </div>
@@ -534,7 +534,7 @@ export const PublicConciergeChat: React.FC<PublicConciergeChatProps> = ({ compac
           placeholder={
             limitReached
               ? 'Session limit reached — launch the app to continue'
-              : 'Ask the concierge anything — agents, LSVZ, pricing…'
+              : 'Ask LSAI anything — agents, LSVZ, pricing…'
           }
           onFocus={() => {
             setIsFocused(true);
@@ -547,7 +547,7 @@ export const PublicConciergeChat: React.FC<PublicConciergeChatProps> = ({ compac
           <div className="mt-1.5 px-1">
             <MetaRow
               remaining={MAX_MESSAGES - userMessageCount}
-              hint="Public assistant — don't share private data"
+              hint="LSAI public chat — don't share private data"
             />
           </div>
         )}
@@ -727,7 +727,7 @@ const ConciergeDialog: React.FC<ConciergeDialogProps> = ({
       ref={dialogRef}
       role="dialog"
       aria-modal={isSheet}
-      aria-label="LandSurv Concierge"
+      aria-label="LSAI"
       className={`fixed flex flex-col overflow-hidden border border-white/10 bg-gray-950/95 backdrop-blur-xl ${
         isSheet ? 'rounded-t-2xl' : 'rounded-2xl'
       }`}
@@ -748,7 +748,7 @@ const ConciergeDialog: React.FC<ConciergeDialogProps> = ({
           <div className="min-w-0">
             <div className="flex items-center gap-2">
               <h2 className="truncate text-[13px] font-semibold tracking-tight text-white">
-                LandSurv Concierge
+                LSAI
               </h2>
               <span className="rounded-full bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300 ring-1 ring-inset ring-emerald-500/20">
                 Free

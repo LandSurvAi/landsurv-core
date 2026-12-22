@@ -12,7 +12,7 @@
  *  - Custom hatches are stored on StandardDefinition.hatches[] and persist in .lsvz
  */
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   HatchDefinition,
   HatchPatternLine,
@@ -26,6 +26,7 @@ import {
   getHatchByName,
 } from '../../services/hatchLibrary';
 import type { CanvasHatch } from '../../types';
+import { calcStore } from '../../services/calcStore.ts';
 import { DecimalInput } from '../DecimalInput.tsx';
 
 // ─── Props ────────────────────────────────────────────────────────────────────
@@ -243,6 +244,25 @@ export function HatchManagerPanel({
   const [editError, setEditError] = useState<string | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
   const importRef = useRef<HTMLInputElement>(null);
+
+  // Calc-generated hatches stay owned by their Calc; the list shows them as one
+  // group so a take-off reads as a single CAD object instead of loose hatches.
+  const calcSnapshot = useSyncExternalStore(
+    calcStore.subscribe,
+    calcStore.getSnapshot,
+    calcStore.getSnapshot,
+  );
+  const orderedHatches = useMemo(() => {
+    const manual = canvasHatches.filter(ch => !ch.calcId);
+    const groups = new Map<string, CanvasHatch[]>();
+    for (const ch of canvasHatches) {
+      if (!ch.calcId) continue;
+      const group = groups.get(ch.calcId) ?? [];
+      group.push(ch);
+      groups.set(ch.calcId, group);
+    }
+    return [...manual, ...[...groups.values()].flat()];
+  }, [canvasHatches]);
 
   // Live placement parameters
   const [hatchScale, setHatchScale] = useState<number>(1);
@@ -944,12 +964,62 @@ export function HatchManagerPanel({
               </div>
             ) : (
               <div className="space-y-1.5">
-                {canvasHatches.map(ch => {
+                {orderedHatches.map((ch, index) => {
                   const pat = getHatchByName(ch.patternName, customHatches) ?? STANDARD_HATCHES[1];
                   const holeCount = ch.loops.filter(l => l.isHole).length;
+                  const groupCalc = ch.calcId
+                    ? calcSnapshot.calcs.find(calc => calc.id === ch.calcId) ?? null
+                    : null;
+                  const groupHatchCount = ch.calcId
+                    ? orderedHatches.filter(hatch => hatch.calcId === ch.calcId).length
+                    : 0;
+                  const startsGroup = Boolean(ch.calcId) && ch.calcId !== orderedHatches[index - 1]?.calcId;
                   return (
+                    <React.Fragment key={ch.id}>
+                    {startsGroup && (
+                      <div
+                        data-testid={`calc-hatch-group-${ch.calcId}`}
+                        className="rounded-lg border border-emerald-500/25 bg-emerald-500/[0.05] px-2 py-1.5"
+                      >
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span
+                            aria-hidden="true"
+                            className="h-2 w-2 shrink-0 rounded-full"
+                            style={{ backgroundColor: groupCalc?.color ?? '#34d399' }}
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate text-[11px] font-semibold text-emerald-100">
+                              {groupCalc?.name ?? 'Calc take-off'}
+                            </div>
+                            <div className="text-[9.5px] text-slate-500">
+                              Calc-managed · {groupHatchCount} hatch{groupHatchCount === 1 ? '' : 'es'} · pattern, scale, angle, colour, and visibility live in the Calc panel
+                            </div>
+                          </div>
+                          {groupCalc && (
+                            <button
+                              type="button"
+                              aria-label={`${groupCalc.visible ? 'Hide' : 'Show'} ${groupCalc.name} hatches`}
+                              onClick={() => calcStore.setVisible(groupCalc.id, !groupCalc.visible)}
+                              className={`rounded px-2 py-1 text-[10px] font-semibold ${
+                                groupCalc.visible
+                                  ? 'bg-white/[0.06] text-slate-300 hover:text-white'
+                                  : 'bg-amber-500/20 text-amber-300'
+                              }`}
+                            >
+                              {groupCalc.visible ? 'Hide' : 'Show'}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => window.dispatchEvent(new CustomEvent('landsurv:panel-alert', { detail: { panelId: 'calc' } }))}
+                            className="rounded border border-emerald-500/30 px-2 py-1 text-[10px] font-semibold text-emerald-200 hover:bg-emerald-500/15"
+                          >
+                            Edit in Calc
+                          </button>
+                        </div>
+                      </div>
+                    )}
                     <div
-                      key={ch.id}
                       className="flex flex-wrap items-center gap-2.5 rounded-lg border border-white/[0.08] bg-[#0b1420]/90 p-2"
                     >
                       <HatchPreviewCanvas
@@ -978,62 +1048,82 @@ export function HatchManagerPanel({
                           )}
                         </div>
                         <div className="mt-1 flex flex-wrap items-center gap-2 text-[10.5px] text-slate-400">
-                          <label className="inline-flex items-center gap-1">
-                            Pattern:
-                            <select
-                              value={ch.patternName}
-                              onChange={e => onUpdateCanvasHatch?.(ch.id, { patternName: e.target.value })}
-                              className="rounded border border-white/10 bg-[#070d16] px-1 py-0.5 font-mono text-[10px] text-slate-200"
-                            >
-                              {allPatterns.map(p => (
-                                <option key={p.name} value={p.name}>{p.name}</option>
-                              ))}
-                            </select>
-                          </label>
-                          <label className="inline-flex items-center gap-1">
-                            Scale:
-                            <DecimalInput
-                              min={0.05}
-                              value={ch.scale}
-                              onValueChange={scale => onUpdateCanvasHatch?.(ch.id, { scale })}
-                              className="w-14 rounded border border-white/10 bg-[#070d16] px-1 py-0.5 font-mono text-[10px] text-slate-200"
-                              aria-label={`Scale for ${ch.patternName} hatch`}
-                            />
-                          </label>
-                          <label className="inline-flex items-center gap-1">
-                            Angle:
-                            <input
-                              type="number"
-                              step="15"
-                              value={ch.angleDeg}
-                              onChange={e => onUpdateCanvasHatch?.(ch.id, { angleDeg: parseFloat(e.target.value) || 0 })}
-                              className="w-14 rounded border border-white/10 bg-[#070d16] px-1 py-0.5 font-mono text-[10px] text-slate-200"
-                            />
-                          </label>
+                          {ch.calcId ? (
+                            <span className="font-mono text-[10px] text-slate-400">
+                              {ch.patternName} · scale {ch.scale} · {ch.angleDeg}° · {Math.round((ch.opacity ?? 0.45) * 100)}% opacity
+                            </span>
+                          ) : (
+                            <>
+                              <label className="inline-flex items-center gap-1">
+                                Pattern:
+                                <select
+                                  value={ch.patternName}
+                                  onChange={e => onUpdateCanvasHatch?.(ch.id, { patternName: e.target.value })}
+                                  className="rounded border border-white/10 bg-[#070d16] px-1 py-0.5 font-mono text-[10px] text-slate-200"
+                                >
+                                  {allPatterns.map(p => (
+                                    <option key={p.name} value={p.name}>{p.name}</option>
+                                  ))}
+                                </select>
+                              </label>
+                              <label className="inline-flex items-center gap-1">
+                                Scale:
+                                <DecimalInput
+                                  min={0.05}
+                                  value={ch.scale}
+                                  onValueChange={scale => onUpdateCanvasHatch?.(ch.id, { scale })}
+                                  className="w-14 rounded border border-white/10 bg-[#070d16] px-1 py-0.5 font-mono text-[10px] text-slate-200"
+                                  aria-label={`Scale for ${ch.patternName} hatch`}
+                                />
+                              </label>
+                              <label className="inline-flex items-center gap-1">
+                                Angle:
+                                <input
+                                  type="number"
+                                  step="15"
+                                  value={ch.angleDeg}
+                                  onChange={e => onUpdateCanvasHatch?.(ch.id, { angleDeg: parseFloat(e.target.value) || 0 })}
+                                  className="w-14 rounded border border-white/10 bg-[#070d16] px-1 py-0.5 font-mono text-[10px] text-slate-200"
+                                />
+                              </label>
+                            </>
+                          )}
                         </div>
                       </div>
                       <div className="flex items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => onUpdateCanvasHatch?.(ch.id, { hidden: !ch.hidden })}
-                          className={`rounded px-2 py-1 text-[10px] font-semibold ${
-                            ch.hidden
-                              ? 'bg-amber-500/20 text-amber-300'
-                              : 'bg-white/[0.06] text-slate-300 hover:text-white'
-                          }`}
-                        >
-                          {ch.hidden ? 'Hidden' : 'Visible'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onDeleteCanvasHatch?.(ch.id)}
-                          className="rounded bg-rose-500/15 hover:bg-rose-500/30 px-2 py-1 text-[10px] font-semibold text-rose-300"
-                          title="Delete hatch entity"
-                        >
-                          Delete
-                        </button>
+                        {ch.calcId ? (
+                          <span
+                            className="rounded bg-emerald-500/10 px-2 py-1 text-[10px] font-semibold text-emerald-300"
+                            title="Calc hatches are edited on the Calc that owns them"
+                          >
+                            Calc-managed
+                          </span>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => onUpdateCanvasHatch?.(ch.id, { hidden: !ch.hidden })}
+                              className={`rounded px-2 py-1 text-[10px] font-semibold ${
+                                ch.hidden
+                                  ? 'bg-amber-500/20 text-amber-300'
+                                  : 'bg-white/[0.06] text-slate-300 hover:text-white'
+                              }`}
+                            >
+                              {ch.hidden ? 'Hidden' : 'Visible'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onDeleteCanvasHatch?.(ch.id)}
+                              className="rounded bg-rose-500/15 hover:bg-rose-500/30 px-2 py-1 text-[10px] font-semibold text-rose-300"
+                              title="Delete hatch entity"
+                            >
+                              Delete
+                            </button>
+                          </>
+                        )}
                       </div>
                     </div>
+                    </React.Fragment>
                   );
                 })}
               </div>

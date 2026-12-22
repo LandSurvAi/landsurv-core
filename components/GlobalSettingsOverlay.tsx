@@ -40,8 +40,7 @@ export const GlobalSettingsOverlay: React.FC = () => {
       {showBanner && (
         <div
           role="status"
-          className="fixed top-0 inset-x-0 z-[9999] bg-amber-600/95 text-white px-4 py-2 shadow-lg flex items-center justify-center gap-3 text-sm"
-          style={{ backdropFilter: 'blur(4px)' }}
+          className="fixed top-0 inset-x-0 z-[9999] bg-black text-neutral-100 border-b border-white/10 border-l-4 border-l-amber-500 px-4 py-2 shadow-lg shadow-black/50 flex items-center justify-center gap-3 text-sm"
         >
           <span className="text-base">📣</span>
           <span className="flex-1 text-center font-medium">{banner}</span>
@@ -52,7 +51,7 @@ export const GlobalSettingsOverlay: React.FC = () => {
                 setBannerDismissed(banner);
               }
             }}
-            className="ml-2 px-2 py-0.5 rounded hover:bg-amber-700 text-xs"
+            className="ml-2 px-2 py-0.5 rounded text-neutral-300 hover:text-white hover:bg-white/10 text-xs"
             aria-label="Dismiss announcement"
           >
             ✕
@@ -78,7 +77,7 @@ export const GlobalSettingsOverlay: React.FC = () => {
             )}
             <p className="text-xs text-slate-500 mt-6">
               If you need access immediately, contact{' '}
-              <a href="mailto:msersen@gmail.com" className="text-amber-400 underline">
+              <a href="mailto:admin@landsurv.ai" className="text-amber-400 underline">
                 support
               </a>
               .

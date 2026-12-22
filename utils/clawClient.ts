@@ -7,6 +7,14 @@
  */
 
 import { isBlocklisted, recordBlockedAttempt, buildBlockedToolResult } from './clawCompliance';
+import {
+  detectScoutCredentialLoginWall,
+  findScoutCredentialPortal,
+  MONTGOMERY_RECORDER_PORTAL,
+} from '../constants/scoutCredentialPortals';
+import { isScoutPortalAuthenticated, requestScoutCredentials } from '../services/scoutCredentials';
+import { scoutActivityStore } from '../services/scoutActivityStore';
+import type { ScoutCredentialField } from '../types';
 
 export type ClawContentPart =
   | { type: 'text'; text: string }
@@ -108,6 +116,85 @@ function extractResolvedUrl(content: ClawContentPart[] | undefined): string | nu
  *  but they expose whatever host is loaded. Must inherit the blocklist gate. */
 const CURRENT_PAGE_TOOLS = new Set<string>(['scrape_text', 'scrape_html', 'extract_links', 'screenshot', 'get_page_info']);
 
+// Scout's only credential surface. It is handled locally: the card collects the
+// values and posts them to the guarded backend login route; this tool never
+// carries a password to the model or to Scout's public REST surface.
+const REQUEST_CREDENTIALS_TOOL = 'request_credentials';
+const CREDENTIAL_DETECTION_TOOLS = new Set<string>([
+  'navigate', 'scrape_text', 'scrape_html', 'get_page_info', 'extract_links', 'click', 'wait_for_selector',
+]);
+
+const CREDENTIAL_FIELDS = new Set<string>(['username', 'email', 'password', 'code']);
+
+function readCredentialFields(value: unknown): ScoutCredentialField[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const fields = value
+    .map(item => String(item ?? '').trim().toLowerCase())
+    .filter((item): item is ScoutCredentialField => CREDENTIAL_FIELDS.has(item));
+  return fields.length ? [...new Set(fields)] : undefined;
+}
+
+function handleCredentialDirective(args: Record<string, unknown>, session: string): ClawToolResponse {
+  const portalHint = typeof args.portal === 'string' ? args.portal : '';
+  const argUrl = typeof args.url === 'string' ? args.url : '';
+  const currentUrl = _lastResolvedBySession.get(session) || '';
+  const portal = findScoutCredentialPortal(portalHint || null, argUrl || currentUrl)
+    // The beachhead defaults only when the model named nothing at all; an
+    // explicit but unknown portal must fail rather than substitute Montgomery.
+    ?? (!portalHint && !argUrl ? MONTGOMERY_RECORDER_PORTAL : null);
+
+  if (!portal) {
+    return {
+      tool: REQUEST_CREDENTIALS_TOOL,
+      content: [{
+        type: 'text',
+        text: 'ERROR: request_credentials only supports verified sign-in portals. '
+          + 'Currently available: pa-montgomery-recorder (Montgomery County Recorder of Deeds). '
+          + 'Pass portal="pa-montgomery-recorder" and the portal URL Scout is on.',
+      }],
+    };
+  }
+
+  const fields = readCredentialFields(args.fields);
+  const notice = typeof args.notice === 'string' ? args.notice.trim().slice(0, 240) : undefined;
+  requestScoutCredentials({
+    portal,
+    runId: scoutActivityStore.getSnapshot()?.id ?? null,
+    ...(fields ? { fields } : {}),
+    ...(notice ? { notice } : {}),
+  });
+  const asked = fields?.length ? ` It asks for: ${fields.join(', ')}.` : '';
+  return {
+    tool: REQUEST_CREDENTIALS_TOOL,
+    content: [{
+      type: 'text',
+      text: `A sign-in card for ${portal.label} is open in Quick Thought.${asked} `
+        + 'The user enters their own credentials there; they are never sent to you and must never be requested in chat. '
+        + 'Do not call request_credentials again for this portal. '
+        + 'End this turn and wait for the user to sign in, then continue from the portal search page.',
+    }],
+  };
+}
+
+/**
+ * After a page-reading tool, offer a sign-in when the page is a verified
+ * portal's login wall. Only fires while Scout is on the portal host and the
+ * page actually shows a login form, so ordinary search results never prompt.
+ */
+function maybeOfferCredentialsAfterTool(
+  tool: string,
+  session: string,
+  response: ClawToolResponse,
+): void {
+  if (!CREDENTIAL_DETECTION_TOOLS.has(tool)) return;
+  const text = response.content?.find(part => part.type === 'text')?.text ?? '';
+  if (!text) return;
+  const resolved = extractResolvedUrl(response.content) || _lastResolvedBySession.get(session) || '';
+  const portal = detectScoutCredentialLoginWall(resolved, text);
+  if (!portal || isScoutPortalAuthenticated(portal.id)) return;
+  requestScoutCredentials({ portal, runId: scoutActivityStore.getSnapshot()?.id ?? null });
+}
+
 async function clearBrowserState(session: string = CLAW_SESSION): Promise<void> {
   // Fire-and-forget. We use fetchClawTool (the un-gated raw call) because
   // reset_session has no URL and is not on the blocklist; we just don't want
@@ -151,6 +238,21 @@ export async function callClawTool(
   const id = _nextId();
   const startedAt = Date.now();
   emit({ id, tool: name, args, startedAt, status: 'running' });
+
+  // Credential requests never leave the browser. The card collects the values
+  // and the guarded backend route fills Scout's session; the model only sees
+  // that a prompt is open.
+  if (name === REQUEST_CREDENTIALS_TOOL) {
+    const response = handleCredentialDirective(args, session);
+    const first = response.content[0];
+    const failed = first?.type === 'text' && first.text.startsWith('ERROR');
+    emit({
+      id, tool: name, args, startedAt, endedAt: Date.now(),
+      status: failed ? 'error' : 'ok',
+      preview: first?.type === 'text' ? first.text.slice(0, 240) : undefined,
+    });
+    return response;
+  }
 
   // ------------------------------------------------------------------------
   // PERMISSIVE-SOURCE POLICY — hard block (PRE-FETCH).
@@ -234,9 +336,14 @@ export async function callClawTool(
       }
       // Track resolved URL for subsequent current-page tool gating.
       _lastResolvedBySession.set(session, resolved);
+    } else if (name === 'get_page_info') {
+      const resolved = extractResolvedUrl(json.content);
+      if (resolved) _lastResolvedBySession.set(session, resolved);
     } else if (name === 'reset_session') {
       _lastResolvedBySession.set(session, null);
     }
+
+    maybeOfferCredentialsAfterTool(name, session, json);
 
     const firstText = json.content?.find(p => p.type === 'text') as { text?: string } | undefined;
     const preview = (firstText?.text || '').slice(0, 240);

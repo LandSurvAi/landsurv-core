@@ -51,7 +51,7 @@ export const isFileSaveCanceled = (error: unknown): boolean => {
 };
 
 /** Native file types the app can write straight to disk. */
-export type SaveFileKind = 'lsvz' | 'dxf';
+export type SaveFileKind = 'lsvz' | 'dxf' | 'xml';
 
 const SAVE_FILE_TYPES: Record<SaveFileKind, { description: string; accept: Record<string, string[]> }> = {
   lsvz: {
@@ -61,6 +61,10 @@ const SAVE_FILE_TYPES: Record<SaveFileKind, { description: string; accept: Recor
   dxf: {
     description: 'AutoCAD drawing exchange format',
     accept: { 'application/dxf': ['.dxf'] },
+  },
+  xml: {
+    description: 'LandXML 1.2',
+    accept: { 'application/xml': ['.xml'] },
   },
 };
 

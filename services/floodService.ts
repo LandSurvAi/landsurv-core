@@ -90,7 +90,9 @@ export interface FloodFetchResult {
 export interface FloodFetchOptions {
   /** Also pull FEMA Base Flood Elevation lines. Default true. */
   includeBfe?: boolean;
-  /** Pull the complete NFHL map stack, not just zone rings and BFE lines. Default true. */
+  /** Pull the complete NFHL reference stack, not just zone rings and BFE lines.
+   *  Default false: the standard fetch plots flood zones and BFEs only, and the
+   *  extra reference layers are opt-in from the Flood panel. */
   includeAllLayers?: boolean;
 }
 
@@ -128,8 +130,9 @@ export interface FemaNfhlLayerDef {
   /** Attribute fields to use for the on-canvas label, in priority order. */
   labelFields?: string[];
   /** Keep the layer's attributes/labels but never emit its polygon linework.
-   *  FIRM panels and base-index sheets are rectangular reference tiles that
-   *  otherwise draw a grid of white boxes across the flood map. */
+   *  FIRM panels, base-index sheets and availability tiles are rectangular
+   *  reference tiles that otherwise draw a grid of white boxes across the
+   *  flood map. */
   metadataOnly?: boolean;
 }
 
@@ -139,7 +142,7 @@ export interface FemaNfhlLayerDef {
  * handled by their dedicated pipelines; the rest are fetched generically.
  */
 export const FEMA_NFHL_LAYERS: readonly FemaNfhlLayerDef[] = [
-  { id: 0,  name: 'NFHL Availability',             cadLayer: 'FEMA-NFHL-AVAILABILITY', geometry: 'polygon',  lineType: 'fema-other' },
+  { id: 0,  name: 'NFHL Availability',             cadLayer: 'FEMA-NFHL-AVAILABILITY', geometry: 'polygon',  lineType: 'fema-other',      metadataOnly: true },
   { id: 1,  name: 'LOMRs',                         cadLayer: 'FEMA-NFHL-LOMR',         geometry: 'polygon',  lineType: 'fema-lomr',       labelFields: ['CASE_NO'] },
   { id: 3,  name: 'FIRM Panels',                   cadLayer: 'FEMA-NFHL-FIRM-PANEL',   geometry: 'polygon',  lineType: 'fema-firm-panel', labelFields: ['FIRM_PAN'], metadataOnly: true },
   { id: 4,  name: 'Base Index',                    cadLayer: 'FEMA-NFHL-BASE-INDEX',   geometry: 'polygon',  lineType: 'fema-firm-panel', labelFields: ['FIRM_PAN'], metadataOnly: true },
@@ -729,8 +732,21 @@ export async function fetchFemaFloodHazards(
   // boundaries at display fidelity — dramatically fewer vertices).
   type FeatureAttrs = { FLD_ZONE?: string; ZONE_SUBTY?: string; STATIC_BFE?: number; SFHA_TF?: string; FLD_AR_ID?: string };
 
-  // BFE lines live on a different service; start that request alongside the
-  // polygon query and degrade gracefully when the BFE layer is unavailable.
+  const result = await queryEsriFeatures<FeatureAttrs>({
+    url: FEMA_NFHL_FLOOD_HAZ_URL,
+    bboxWgs84,
+    outFields: 'FLD_ZONE,ZONE_SUBTY,STATIC_BFE,SFHA_TF,FLD_AR_ID',
+    autoGeneralizePxBudget: 4000,
+  });
+
+  // Start the optional queries only after the core flood-zone request has
+  // completed. Firing the full NFHL stack (30+ layers) first can exhaust the
+  // browser's per-host connection budget and starve the query that actually
+  // draws the flood map. These layers still run in parallel with each other
+  // and degrade independently.
+
+  // BFE lines live on a different service; fetch them alongside the auxiliary
+  // stack and degrade gracefully when the BFE layer is unavailable.
   const bfePromise: Promise<{ result: BfeLineFetchResult | null; error?: string }> =
     options.includeBfe === false
       ? Promise.resolve({ result: null, error: 'BFE lines not requested.' })
@@ -740,21 +756,14 @@ export async function fetchFemaFloodHazards(
         );
 
   // The rest of the NFHL map stack (panels, cross-sections, jurisdictions,
-  // LOMRs/LOMAs, water, levees, structures, etc.) starts alongside the zone
-  // and BFE queries. One unavailable layer never blocks the core flood map.
-  const auxPromise = options.includeAllLayers === false
-    ? Promise.resolve({ lines: [] as SurveyLine[], nfhl: emptyFemaNfhlSummary() })
-    : fetchNfhlLayerStack(bboxWgs84, targetEpsg).catch(() => ({
+  // LOMRs/LOMAs, water, levees, structures, etc.). One unavailable layer
+  // never blocks the core flood map.
+  const auxPromise = options.includeAllLayers === true
+    ? fetchNfhlLayerStack(bboxWgs84, targetEpsg).catch(() => ({
         lines: [] as SurveyLine[],
         nfhl: { ...emptyFemaNfhlSummary(), errorCount: 1 },
-      }));
-
-  const result = await queryEsriFeatures<FeatureAttrs>({
-    url: FEMA_NFHL_FLOOD_HAZ_URL,
-    bboxWgs84,
-    outFields: 'FLD_ZONE,ZONE_SUBTY,STATIC_BFE,SFHA_TF,FLD_AR_ID',
-    autoGeneralizePxBudget: 4000,
-  });
+      }))
+    : Promise.resolve({ lines: [] as SurveyLine[], nfhl: emptyFemaNfhlSummary() });
 
   // Client-side reprojection: service-native SR → project EPSG.
   const ptConvert = targetEpsg

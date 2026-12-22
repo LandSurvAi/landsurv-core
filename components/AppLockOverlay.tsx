@@ -76,7 +76,7 @@ const AppLockOverlay: React.FC<AppLockOverlayProps> = ({ isLocked, onShowApiKeyD
         </div>
       </div>
 
-      {/* Public LSVZ Lite concierge — also available on the lock screen so visitors can ask questions before signing up */}
+      {/* Public LSAI — also available on the lock screen so visitors can ask questions before signing up */}
       <PublicConciergeChat />
       </div>
       <DemoRequestModal isOpen={showDemoModal} onClose={() => setShowDemoModal(false)} />

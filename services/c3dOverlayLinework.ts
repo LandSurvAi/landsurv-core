@@ -23,7 +23,7 @@ import { SurveyLine } from '../types';
 const CORE_LINE_TYPES = new Set<string>(['breakline', 'inclusion', 'exclusion']);
 
 /** Transient editing aids that must never reach the drawing. */
-const TRANSIENT_LINE_TYPES = new Set<string>(['shrinkwrap-preview']);
+const TRANSIENT_LINE_TYPES = new Set<string>(['shrinkwrap-preview', 'steep-slope-preview']);
 
 const COORD_DECIMALS = 4;
 const SCALE = 10 ** COORD_DECIMALS;

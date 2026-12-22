@@ -428,7 +428,54 @@ export function getSurveyMaterialKit(scene: Scene): SurveyMaterialKit {
     6,
   );
 
-  // Helper for crisp PBR material construction
+  // Pre-seed a synchronous, lossless RGBA8 split-sum GGX BRDF LUT on the scene
+  // BEFORE creating any PBRMaterial. Without this, Babylon asynchronously decodes
+  // a base64 PNG and runs RGBDTextureTools.ExpandRGBDTexture via postProcessManager,
+  // which leaves PBR pole sub-meshes unready ("going missing") or causes 1/0 = Inf
+  // whiteout in MS_BRDF_ENERGY_CONSERVATION across multi-camera viewports.
+  if (!scene.environmentBRDFTexture) {
+    const lutSize = 64;
+    const lutData = new Uint8Array(lutSize * lutSize * 4);
+    for (let y = 0; y < lutSize; y++) {
+      const perceptualRoughness = (y + 0.5) / lutSize;
+      const roughness = Math.max(0.02, perceptualRoughness * perceptualRoughness);
+      for (let x = 0; x < lutSize; x++) {
+        const ndotv = Math.max(0.01, (x + 0.5) / lutSize);
+        // Karis analytical split-sum GGX approximation -> Babylon correlated (x = B, y = A + B)
+        const c0 = -1 * perceptualRoughness * 0.65 + 0.04;
+        const fresnel = Math.pow(1 - ndotv, 5);
+        const bTerm = Math.min(1, Math.max(0, fresnel * (1 - perceptualRoughness * 0.78)));
+        const aTerm = Math.min(1 - bTerm, Math.max(0.08, (1 - fresnel) * (1 - roughness * 0.32) + c0 * 0.15));
+        const total = Math.min(1, Math.max(0.14, aTerm + bTerm));
+        const idx = (y * lutSize + x) * 4;
+        lutData[idx] = Math.round(bTerm * 255);
+        lutData[idx + 1] = Math.round(total * 255);
+        lutData[idx + 2] = Math.round(total * 255);
+        lutData[idx + 3] = 255;
+      }
+    }
+    const syncBrdf = RawTexture.CreateRGBATexture(
+      lutData,
+      lutSize,
+      lutSize,
+      scene,
+      false,
+      false,
+      Texture.BILINEAR_SAMPLINGMODE,
+    );
+    syncBrdf.name = 'survey-sync-brdf-lut';
+    syncBrdf.isRGBD = false;
+    syncBrdf.wrapU = Texture.CLAMP_ADDRESSMODE;
+    syncBrdf.wrapV = Texture.CLAMP_ADDRESSMODE;
+    const internalBrdf = syncBrdf.getInternalTexture();
+    if (internalBrdf) internalBrdf.isReady = true;
+    scene.environmentBRDFTexture = syncBrdf;
+  }
+
+  // Helper for crisp, NaN-proof PBR material construction.
+  // Note: `anisotropy` is intentionally avoided on procedural cylinders/boxes
+  // that lack vertex tangent buffers; screen-space derivative tangents divide
+  // by zero at grazing cylinder silhouettes and endcaps, flashing pure white.
   const makePbr = (
     name: string,
     hex: string,
@@ -442,7 +489,10 @@ export function getSurveyMaterialKit(scene: Scene): SurveyMaterialKit {
       clearCoat?: number;
       clearCoatRoughness?: number;
       alpha?: number;
-      anisotropy?: number;
+      envIntensity?: number;
+      directIntensity?: number;
+      /** Scales metallic F0 so grazing sky reflections cannot clip to white. */
+      metallicF0Factor?: number;
     },
   ): PBRMaterial => {
     const mat = new PBRMaterial(name, scene);
@@ -450,8 +500,14 @@ export function getSurveyMaterialKit(scene: Scene): SurveyMaterialKit {
     mat.albedoColor = base;
     mat.metallic = metallic;
     mat.roughness = roughness;
-    mat.environmentIntensity = 0.85;
-    mat.directIntensity = 1.25;
+    mat.environmentIntensity = opts?.envIntensity ?? 0.72;
+    mat.directIntensity = opts?.directIntensity ?? 1.1;
+    mat.forceNormalForward = true;
+    mat.enableSpecularAntiAliasing = true;
+    mat.brdf.useEnergyConservation = false;
+    if (opts?.metallicF0Factor != null) {
+      mat.metallicF0Factor = opts.metallicF0Factor;
+    }
     if (opts?.emissiveScale) {
       mat.emissiveColor = base.scale(opts.emissiveScale);
     }
@@ -465,11 +521,7 @@ export function getSurveyMaterialKit(scene: Scene): SurveyMaterialKit {
     if (opts?.clearCoat) {
       mat.clearCoat.isEnabled = true;
       mat.clearCoat.intensity = opts.clearCoat;
-      mat.clearCoat.roughness = opts.clearCoatRoughness ?? 0.08;
-    }
-    if (opts?.anisotropy) {
-      mat.anisotropy.isEnabled = true;
-      mat.anisotropy.intensity = opts.anisotropy;
+      mat.clearCoat.roughness = opts.clearCoatRoughness ?? 0.16;
     }
     if (opts?.alpha != null && opts.alpha < 1) {
       mat.alpha = opts.alpha;
@@ -478,134 +530,155 @@ export function getSurveyMaterialKit(scene: Scene): SurveyMaterialKit {
     return mat;
   };
 
-  const castMagnesiumDark = makePbr('pbr-cast-magnesium-dark', '#252e38', 0.48, 0.46, {
+  const castMagnesiumDark = makePbr('pbr-cast-magnesium-dark', '#252e38', 0.42, 0.48, {
     bump: castGrainNormal,
     bumpLevel: 0.42,
     emissiveScale: 0.05,
   });
 
-  const castAnthracite = makePbr('pbr-cast-anthracite', '#182028', 0.35, 0.52, {
+  const castAnthracite = makePbr('pbr-cast-anthracite', '#182028', 0.32, 0.54, {
     bump: castGrainNormal,
     bumpLevel: 0.38,
     emissiveScale: 0.04,
   });
 
-  const matteGraphite = makePbr('pbr-matte-graphite', '#10151b', 0.18, 0.68, {
+  const matteGraphite = makePbr('pbr-matte-graphite', '#10151b', 0.16, 0.68, {
     bump: castGrainNormal,
     bumpLevel: 0.28,
     emissiveScale: 0.03,
   });
 
-  const machinedAluminum = makePbr('pbr-machined-aluminum', '#cfd8e0', 0.88, 0.24, {
+  // Bright machined metals keep their edge highlights, but their F0 and
+  // environment response are bounded so tablet trim, GNSS collars, and Torx
+  // fasteners cannot flash into solid white patches at grazing view angles.
+  const machinedAluminum = makePbr('pbr-machined-aluminum', '#a7b3bf', 0.64, 0.42, {
     bump: brushedMetalNormal,
-    bumpLevel: 0.32,
-    anisotropy: 0.55,
-    emissiveScale: 0.04,
+    bumpLevel: 0.30,
+    emissiveScale: 0.03,
+    envIntensity: 0.4,
+    directIntensity: 0.9,
+    metallicF0Factor: 0.55,
   });
 
-  const hardenedSteel = makePbr('pbr-hardened-steel', '#9aa6b2', 0.92, 0.20, {
+  const hardenedSteel = makePbr('pbr-hardened-steel', '#7f8b97', 0.68, 0.38, {
     bump: brushedMetalNormal,
-    bumpLevel: 0.28,
-    anisotropy: 0.45,
-    emissiveScale: 0.04,
+    bumpLevel: 0.26,
+    emissiveScale: 0.03,
+    envIntensity: 0.36,
+    directIntensity: 0.88,
+    metallicF0Factor: 0.55,
   });
 
-  const brassHardware = makePbr('pbr-brass-hardware', '#d4a238', 0.86, 0.26, {
+  const brassHardware = makePbr('pbr-brass-hardware', '#b8892e', 0.7, 0.38, {
     bump: brushedMetalNormal,
     bumpLevel: 0.25,
-    emissiveScale: 0.06,
+    emissiveScale: 0.05,
+    envIntensity: 0.38,
+    directIntensity: 0.9,
+    metallicF0Factor: 0.6,
   });
 
-  const knurledSteel = makePbr('pbr-knurled-steel', '#8e9ba8', 0.88, 0.30, {
+  const knurledSteel = makePbr('pbr-knurled-steel', '#7f8c99', 0.68, 0.4, {
     bump: knurlNormal,
-    bumpLevel: 0.78,
-    emissiveScale: 0.04,
+    bumpLevel: 0.72,
+    emissiveScale: 0.03,
+    envIntensity: 0.34,
+    directIntensity: 0.86,
+    metallicF0Factor: 0.55,
   });
 
-  const knurledBlackAnodized = makePbr('pbr-knurled-black', '#1b222a', 0.62, 0.38, {
+  const knurledBlackAnodized = makePbr('pbr-knurled-black', '#1b222a', 0.52, 0.42, {
     bump: knurlNormal,
-    bumpLevel: 0.82,
+    bumpLevel: 0.75,
     emissiveScale: 0.03,
   });
 
-  const safetyYellowCoat = makePbr('pbr-safety-yellow-coat', '#f5b301', 0.14, 0.32, {
+  const safetyYellowCoat = makePbr('pbr-safety-yellow-coat', '#f5b301', 0.12, 0.36, {
     bump: fiberglassGrainNormal,
-    bumpLevel: 0.30,
-    clearCoat: 0.55,
-    clearCoatRoughness: 0.16,
+    bumpLevel: 0.28,
+    clearCoat: 0.38,
+    clearCoatRoughness: 0.20,
+    emissiveScale: 0.10,
+  });
+
+  const safetyOrangeCoat = makePbr('pbr-safety-orange-coat', '#f96302', 0.14, 0.38, {
+    bump: castGrainNormal,
+    bumpLevel: 0.24,
+    clearCoat: 0.35,
+    clearCoatRoughness: 0.22,
     emissiveScale: 0.12,
   });
 
-  const safetyOrangeCoat = makePbr('pbr-safety-orange-coat', '#f96302', 0.16, 0.34, {
+  const leicaTealSlate = makePbr('pbr-survey-teal-slate', '#1f3a44', 0.32, 0.5, {
     bump: castGrainNormal,
-    bumpLevel: 0.26,
-    clearCoat: 0.5,
-    clearCoatRoughness: 0.18,
-    emissiveScale: 0.14,
-  });
-
-  const leicaTealSlate = makePbr('pbr-survey-teal-slate', '#1f3a44', 0.38, 0.42, {
-    bump: castGrainNormal,
-    bumpLevel: 0.35,
-    clearCoat: 0.25,
-    clearCoatRoughness: 0.25,
-    emissiveScale: 0.08,
+    bumpLevel: 0.32,
+    clearCoat: 0.16,
+    clearCoatRoughness: 0.32,
+    emissiveScale: 0.06,
   });
 
   const rubberGrip = makePbr('pbr-tpu-rubber-grip', '#0d1116', 0.04, 0.84, {
     bump: rubberRibNormal,
-    bumpLevel: 0.72,
+    bumpLevel: 0.68,
     emissiveScale: 0.02,
   });
 
-  const carbonFiberWeave = makePbr('pbr-carbon-fiber-3k', '#ffffff', 0.48, 0.22, {
+  // Never use #ffffff albedoColor or mirror clearCoat=1.0 on thin carbon tubes:
+  // grazing Fresnel on a 30mm shaft otherwise reflects solid sky-white.
+  const carbonFiberWeave = makePbr('pbr-carbon-fiber-3k', '#b8c4d0', 0.26, 0.34, {
     albedoTex: carbonWeaveAlbedo,
     bump: carbonWeaveNormal,
-    bumpLevel: 0.95,
-    clearCoat: 1.0,
-    clearCoatRoughness: 0.06,
-    anisotropy: 0.78,
+    bumpLevel: 0.68,
+    clearCoat: 0.22,
+    clearCoatRoughness: 0.26,
+    envIntensity: 0.48,
+    directIntensity: 0.92,
   });
-  carbonFiberWeave.emissiveColor = new Color3(0.03, 0.04, 0.05);
+  carbonFiberWeave.emissiveColor = new Color3(0.025, 0.03, 0.038);
 
-  const radomeMatteWhite = makePbr('pbr-radome-white', '#f3f6f9', 0.05, 0.34, {
+  // Softer off-white so the GNSS dome keeps its shaded curvature under direct
+  // sun instead of clipping into a flat white cap.
+  const radomeMatteWhite = makePbr('pbr-radome-white', '#d2dae2', 0.04, 0.56, {
     bump: castGrainNormal,
-    bumpLevel: 0.16,
-    clearCoat: 0.38,
-    clearCoatRoughness: 0.20,
-    emissiveScale: 0.14,
+    bumpLevel: 0.14,
+    envIntensity: 0.4,
+    directIntensity: 0.82,
+    emissiveScale: 0.05,
   });
 
-  const objectiveLensGlass = makePbr('pbr-objective-lens', '#07263d', 0.15, 0.05, {
-    clearCoat: 1.0,
-    clearCoatRoughness: 0.02,
-    emissiveScale: 0.38,
+  const objectiveLensGlass = makePbr('pbr-objective-lens', '#07263d', 0.15, 0.08, {
+    clearCoat: 0.85,
+    clearCoatRoughness: 0.06,
+    emissiveScale: 0.35,
   });
   objectiveLensGlass.clearCoat.isTintEnabled = true;
   objectiveLensGlass.clearCoat.tintColor = Color3.FromHexString('#38bdf8');
 
-  const prismCornerCubeGlass = makePbr('pbr-prism-retro-glass', '#159ab8', 0.20, 0.04, {
-    clearCoat: 1.0,
-    clearCoatRoughness: 0.02,
+  const prismCornerCubeGlass = makePbr('pbr-prism-retro-glass', '#159ab8', 0.20, 0.08, {
+    clearCoat: 0.85,
+    clearCoatRoughness: 0.06,
     alpha: 0.28,
-    emissiveScale: 0.45,
+    emissiveScale: 0.42,
   });
 
-  const prismCopperCoat = makePbr('pbr-prism-copper-back', '#c85a32', 0.92, 0.18, {
+  const prismCopperCoat = makePbr('pbr-prism-copper-back', '#c85a32', 0.86, 0.22, {
+    emissiveScale: 0.25,
+  });
+
+  const spiritBubbleVial = makePbr('pbr-spirit-vial', '#4ade80', 0.08, 0.14, {
+    clearCoat: 0.5,
+    clearCoatRoughness: 0.12,
+    alpha: 0.84,
     emissiveScale: 0.28,
   });
 
-  const spiritBubbleVial = makePbr('pbr-spirit-vial', '#4ade80', 0.08, 0.08, {
-    clearCoat: 0.9,
-    clearCoatRoughness: 0.04,
-    alpha: 0.84,
-    emissiveScale: 0.32,
-  });
-
-  const screenCoverGlass = makePbr('pbr-tablet-cover-glass', '#09131d', 0.10, 0.06, {
-    clearCoat: 0.95,
-    clearCoatRoughness: 0.04,
-    alpha: 0.22,
+    // Soft Outdoor Anti-Glare Satin Glass Specular Material over LCD
+  const screenCoverGlass = makePbr('pbr-tablet-cover-glass', '#07111b', 0.04, 0.3, {
+    clearCoat: 0.2,
+    clearCoatRoughness: 0.26,
+    alpha: 0.06,
+    envIntensity: 0.3,
+    directIntensity: 0.2,
   });
   // The cover glass must not write depth over the LCD texture beneath it.
   screenCoverGlass.disableDepthWrite = true;
@@ -643,14 +716,17 @@ export function getSurveyMaterialKit(scene: Scene): SurveyMaterialKit {
   return kit;
 }
 
+/** Screen personality painted on the shared LandSurv.ai field tablet. */
+export type LandSurvCollectorMode = 'robotic' | 'gnss' | 'field';
+
 /**
  * Generates a high-DPI widescreen Windows 11 Field Survey Tablet display material
  * featuring the prominent "LandSurv.ai" brand name wordmark, live topo/traverse
- * map canvas, RTK/Robotic status bar, and tactile field measurement telemetry.
+ * map canvas, field status bar, and tactile field measurement telemetry.
  */
 export function createLandSurvTabletScreenMaterial(
   scene: Scene,
-  mode: 'robotic' | 'gnss',
+  mode: LandSurvCollectorMode,
 ): StandardMaterial {
   const matName = `mat-landsurv-tablet-screen-${mode}`;
   const existing = scene.getMaterialByName(matName);
@@ -685,7 +761,11 @@ export function createLandSurvTabletScreenMaterial(
     ctx.fillText('.ai', 30 + mainW + 1, 50);
 
     // Mode pill badge in header
-    const pillText = mode === 'gnss' ? 'RTK FIXED · 18 SAT' : 'ATR LOCK · 1" ROBOTIC';
+    const pillText = mode === 'gnss'
+      ? 'RTK FIXED · 18 SAT'
+      : mode === 'robotic'
+        ? 'ATR LOCK · 1" ROBOTIC'
+        : 'FIELD READY · LIVE';
     ctx.font = '700 22px "Segoe UI", system-ui, sans-serif';
     const pillW = ctx.measureText(pillText).width + 36;
     const pillX = width - pillW - 140;
@@ -832,24 +912,217 @@ export function createLandSurvTabletScreenMaterial(
     ctx.textAlign = 'center';
     ctx.font = '800 32px "Inter", "Segoe UI", sans-serif';
     ctx.fillStyle = '#ffffff';
-    ctx.fillText(mode === 'gnss' ? 'MEASURE EPOCH' : 'MEASURE SHOT', sideX + sideW / 2, 552);
+    ctx.fillText(
+      mode === 'gnss' ? 'MEASURE EPOCH' : mode === 'robotic' ? 'MEASURE SHOT' : 'MEASURE',
+      sideX + sideW / 2,
+      552,
+    );
 
     // Bottom Windows 11 Taskbar strip
-    ctx.fillStyle = '#091522';
+    ctx.fillStyle = '#07111c';
     ctx.fillRect(0, height - 48, width, 48);
+    ctx.fillStyle = 'rgba(34, 211, 238, 0.24)';
+    ctx.fillRect(0, height - 48, width, 1.5);
     ctx.textAlign = 'left';
-    ctx.font = '600 20px "Segoe UI", sans-serif';
+    ctx.font = '600 19px "Segoe UI", sans-serif';
     ctx.fillStyle = '#94a3b8';
     ctx.fillText('WIN 11 PRO  ·  LandSurv.ai Field Collector v26.11', 26, height - 23);
+    ctx.textAlign = 'right';
+    ctx.fillStyle = '#67e8f9';
+    ctx.fillText('BT 5.3 · LTE · NTRIP', width - 26, height - 23);
   });
 
   const mat = new StandardMaterial(matName, scene);
-  mat.diffuseTexture = tex;
+  // Pure self-illuminated IPS outdoor display (`disableLighting = true`) so direct
+  // sun Phong specular never blows out a white circle across the CAD map; subtle
+  // outdoor sky/sun reflections come solely from the PBR Gorilla Glass cover layer!
+  // Babylon's StandardMaterial ADDS the emissive texture to `emissiveColor`
+  // (emissiveColor += texture), so the tint must stay black — a white tint sums
+  // with the artwork and saturates the whole LCD to flat white.
+  mat.diffuseColor = Color3.Black();
+  mat.specularColor = Color3.Black();
   mat.emissiveTexture = tex;
-  mat.emissiveColor = new Color3(0.95, 0.98, 1.0);
-  mat.specularColor = new Color3(0.28, 0.34, 0.38);
-  mat.specularPower = 96;
+  mat.emissiveColor = Color3.Black();
+  mat.disableLighting = true;
+  mat.fogEnabled = false;
   return mat;
+}
+
+export interface LandSurvTabletTelemetry {
+  northing?: number | null;
+  easting?: number | null;
+  elevation?: number | null;
+  rodHeight?: number | null;
+  horizontalDistance?: number | null;
+  pointLabel?: string;
+  unitLabel?: string;
+  gnssQuality?: string;
+  satellites?: number | null;
+  streaming?: boolean;
+  /** True when this shot is deliberately omitted from the generated surface. */
+  surfaceCut?: boolean;
+  /** Surface elevation under the pole tip for a cut shot. */
+  surfaceElevation?: number | null;
+}
+
+const TABLET_REPAINT_MS = 80;
+const tabletRepaintAt = new Map<string, number>();
+
+/**
+ * Repaints the live telemetry cards on an existing LandSurv.ai tablet screen.
+ * The brand header and map viewport stay painted; only the numeric sidebar and
+ * the LIVE badge refresh, so a playing replay streams real field values.
+ */
+export function updateLandSurvTabletScreen(
+  scene: Scene,
+  mode: LandSurvCollectorMode,
+  telemetry: LandSurvTabletTelemetry,
+): void {
+  const material = scene.getMaterialByName(`mat-landsurv-tablet-screen-${mode}`);
+  if (!(material instanceof StandardMaterial)) return;
+  const texture = material.emissiveTexture ?? material.diffuseTexture;
+  if (!(texture instanceof DynamicTexture)) return;
+
+  const repaintKey = `${scene.uniqueId}:${mode}`;
+  const now = Date.now();
+  if (now - (tabletRepaintAt.get(repaintKey) ?? 0) < TABLET_REPAINT_MS) return;
+  tabletRepaintAt.set(repaintKey, now);
+
+  const ctx = texture.getContext() as CanvasRenderingContext2D | null;
+  if (!ctx) return;
+
+  const formatNumber = (value: number | null | undefined, digits: number): string => (
+    value == null || !Number.isFinite(value)
+      ? '—'
+      : value.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })
+  );
+  const unit = telemetry.unitLabel ?? 'ft';
+  const pointLabel = telemetry.pointLabel ?? 'FIELD';
+  const cards = [
+    { label: 'NORTHING', value: formatNumber(telemetry.northing, 3) },
+    { label: 'EASTING', value: formatNumber(telemetry.easting, 3) },
+    {
+      label: 'ELEV / HR',
+      value: `${formatNumber(telemetry.elevation, 2)} · ${telemetry.rodHeight == null ? '—' : telemetry.rodHeight.toFixed(2)}${unit}`,
+    },
+    {
+      label: 'PRECISION',
+      value: mode === 'gnss'
+        ? `${(telemetry.gnssQuality ?? 'fixed').toUpperCase()}${telemetry.satellites != null ? ` · ${telemetry.satellites} SAT` : ''}`
+        : mode === 'robotic'
+          ? `${pointLabel}${telemetry.horizontalDistance != null ? ` · HD ${telemetry.horizontalDistance.toFixed(2)}` : ''}`
+          : `${telemetry.gnssQuality ? telemetry.gnssQuality.toUpperCase() : pointLabel}${telemetry.satellites != null ? ` · ${telemetry.satellites} SAT` : telemetry.horizontalDistance != null ? ` · HD ${telemetry.horizontalDistance.toFixed(2)}` : ''}`,
+    },
+  ];
+
+  // Dynamic header status pill (switches live between RTK FIXED / FLOAT · N SAT and ATR LOCK / FIELD READY)
+  const texWidth = 1024;
+  const isGnssLive = Boolean(telemetry.gnssQuality || telemetry.satellites != null);
+  const liveHeaderPill = isGnssLive
+    ? `RTK ${(telemetry.gnssQuality ?? 'FIXED').toUpperCase()}${telemetry.satellites != null ? ` · ${telemetry.satellites} SAT` : ''}`
+    : telemetry.horizontalDistance != null
+      ? 'ATR LOCK · ROBOTIC'
+      : 'FIELD READY · LIVE';
+  ctx.textBaseline = 'middle';
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#0f2236';
+  ctx.fillRect(460, 18, texWidth - 585, 58);
+  ctx.font = '700 21px "Segoe UI", system-ui, sans-serif';
+  const dynPillW = Math.min(390, ctx.measureText(liveHeaderPill).width + 34);
+  const dynPillX = texWidth - dynPillW - 134;
+  ctx.fillStyle = isGnssLive ? 'rgba(163, 230, 53, 0.18)' : 'rgba(34, 211, 238, 0.18)';
+  ctx.strokeStyle = isGnssLive ? '#a3e635' : '#22d3ee';
+  ctx.lineWidth = 2.5;
+  ctx.beginPath();
+  ctx.roundRect(dynPillX, 24, dynPillW, 46, 10);
+  ctx.fill();
+  ctx.stroke();
+  ctx.fillStyle = isGnssLive ? '#bef264' : '#67e8f9';
+  ctx.fillText(liveHeaderPill, dynPillX + 17, 48);
+
+  const sideX = 698;
+  const sideW = 304;
+  ctx.textBaseline = 'middle';
+  ctx.textAlign = 'left';
+  cards.forEach((card, index) => {
+    const cy = 116 + index * 92;
+    ctx.fillStyle = '#0b1928';
+    ctx.fillRect(sideX - 6, cy - 3, sideW + 12, 84);
+    ctx.fillStyle = '#0e2033';
+    ctx.strokeStyle = '#1e3a52';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.roundRect(sideX, cy, sideW, 78, 10);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.font = '600 17px "Segoe UI", sans-serif';
+    ctx.fillStyle = '#7dd3fc';
+    ctx.fillText(card.label, sideX + 16, cy + 24);
+
+    let valueSize = 26;
+    ctx.font = `700 ${valueSize}px "Consolas", "Segoe UI", monospace`;
+    while (valueSize > 15 && ctx.measureText(card.value).width > sideW - 32) {
+      valueSize -= 1;
+      ctx.font = `700 ${valueSize}px "Consolas", "Segoe UI", monospace`;
+    }
+    ctx.fillStyle = '#f8fafc';
+    ctx.fillText(card.value, sideX + 16, cy + 56);
+  });
+
+  // LIVE badge in the lower-right of the map viewport.
+  const mapX = 22;
+  const mapY = 116;
+  const mapW = 656;
+  const mapH = 496;
+
+  // Dynamic surface-lock banner. It is repainted on every update (cut or not),
+  // so a stale CUT badge can never remain baked into the static map artwork.
+  const cutBannerW = 380;
+  const cutBannerH = 46;
+  const cutBannerX = mapX + 12;
+  const cutBannerY = mapY + 12;
+  ctx.fillStyle = telemetry.surfaceCut ? 'rgba(58, 9, 16, 0.94)' : 'rgba(5, 13, 22, 0.9)';
+  ctx.fillRect(cutBannerX, cutBannerY, cutBannerW, cutBannerH);
+  ctx.strokeStyle = telemetry.surfaceCut ? 'rgba(251, 113, 133, 0.8)' : 'rgba(34, 211, 238, 0.32)';
+  ctx.lineWidth = 1.5;
+  ctx.strokeRect(cutBannerX + 0.5, cutBannerY + 0.5, cutBannerW - 1, cutBannerH - 1);
+  ctx.textAlign = 'left';
+  ctx.font = '700 17px "Segoe UI", sans-serif';
+  ctx.fillStyle = telemetry.surfaceCut ? '#fda4af' : '#67e8f9';
+  ctx.fillText(telemetry.surfaceCut ? 'CUT · NOT IN SURFACE' : 'ON SURFACE', cutBannerX + 14, cutBannerY + 16);
+  ctx.font = '600 14px "Consolas", "Segoe UI", monospace';
+  ctx.fillStyle = telemetry.surfaceCut ? '#fecdd3' : '#94a3b8';
+  ctx.fillText(
+    telemetry.surfaceCut && telemetry.surfaceElevation != null
+      ? `TIP EL ${formatNumber(telemetry.surfaceElevation, 2)} ${unit}`
+      : pointLabel,
+    cutBannerX + 14,
+    cutBannerY + 34,
+  );
+
+  const badgeW = 178;
+  const badgeH = 32;
+  const badgeX = mapX + mapW - badgeW - 10;
+  const badgeY = mapY + mapH - badgeH - 10;
+  ctx.fillStyle = 'rgba(5, 13, 22, 0.94)';
+  ctx.fillRect(badgeX, badgeY, badgeW, badgeH);
+  ctx.strokeStyle = 'rgba(34, 211, 238, 0.4)';
+  ctx.lineWidth = 1.5;
+  ctx.strokeRect(badgeX + 0.5, badgeY + 0.5, badgeW - 1, badgeH - 1);
+  ctx.fillStyle = telemetry.streaming === false ? '#f59e0b' : '#4ade80';
+  ctx.beginPath();
+  ctx.arc(badgeX + 16, badgeY + badgeH / 2, 5, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.font = '700 15px "Segoe UI", sans-serif';
+  ctx.fillStyle = '#e2e8f0';
+  ctx.fillText(
+    telemetry.streaming === false ? 'PAUSED · LandSurv.ai' : 'LIVE · LandSurv.ai',
+    badgeX + 28,
+    badgeY + badgeH / 2 + 1,
+  );
+
+  texture.update(true);
 }
 
 /**
@@ -977,6 +1250,9 @@ export function createPrismTargetPlateMaterial(scene: Scene): PBRMaterial {
   mat.emissiveColor = new Color3(0.28, 0.28, 0.28);
   mat.metallic = 0.12;
   mat.roughness = 0.42;
+  mat.forceNormalForward = true;
+  mat.enableSpecularAntiAliasing = true;
+  mat.brdf.useEnergyConservation = false;
   mat.bumpTexture = kit.castGrainNormal;
   mat.bumpTexture.level = 0.28;
   return mat;
@@ -1042,15 +1318,19 @@ export function createCornerCubeFacetMaterial(scene: Scene): PBRMaterial {
     ctx.stroke();
   });
 
+  getSurveyMaterialKit(scene);
   const mat = new PBRMaterial(matName, scene);
   mat.albedoTexture = tex;
   mat.emissiveTexture = tex;
   mat.emissiveColor = new Color3(0.72, 0.78, 0.82);
   mat.metallic = 0.55;
-  mat.roughness = 0.05;
+  mat.roughness = 0.08;
+  mat.forceNormalForward = true;
+  mat.enableSpecularAntiAliasing = true;
+  mat.brdf.useEnergyConservation = false;
   mat.clearCoat.isEnabled = true;
-  mat.clearCoat.intensity = 1.0;
-  mat.clearCoat.roughness = 0.02;
+  mat.clearCoat.intensity = 0.85;
+  mat.clearCoat.roughness = 0.06;
   return mat;
 }
 
@@ -1070,18 +1350,20 @@ export function createGraduatedPoleMaterial(scene: Scene): StandardMaterial {
   const width = 256;
   const height = 1024;
   const tex = createCanvasTextureSafe(scene, 'tex-graduated-range-pole', width, height, ctx => {
-    const bands = 8;
+    // Five equal alternating 1-foot red/white divisions across the painted tube.
+    // The steel tip below the tube is additional length, not part of these bands.
+    const bands = 5;
     const bandH = height / bands;
     for (let b = 0; b < bands; b++) {
       const isRed = b % 2 === 0;
       ctx.fillStyle = isRed ? '#dc2626' : '#f8fafc';
       ctx.fillRect(0, b * bandH, width, bandH);
 
-      // Anodized collar seam line
+      // Anodized 1-foot band seam line
       ctx.fillStyle = 'rgba(15, 23, 42, 0.38)';
       ctx.fillRect(0, b * bandH, width, 3);
 
-      // Fine surveyor graduation tick marks along front strip
+      // Tenth-of-a-foot surveyor graduation tick marks along front strip
       ctx.fillStyle = isRed ? '#ffffff' : '#0f172a';
       for (let t = 1; t < 10; t++) {
         const ty = b * bandH + (t / 10) * bandH;

@@ -189,7 +189,11 @@ export class GeoAiService {
           success: true,
           featureCount: cvFeatures.length,
           targetLayer,
-          features: cvFeatures,
+          features: cvFeatures.map(feature => ({
+            ...feature,
+            layer: targetLayer,
+            coordinates: feature.coordinates.map(point => ({ x: point.x, y: point.y, z: point.z ?? 0 })),
+          })),
           engine: 'cv-client',
         };
       }

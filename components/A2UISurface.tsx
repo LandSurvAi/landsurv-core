@@ -49,6 +49,7 @@ import { A2UIZoningSources } from './A2UIZoningSources.tsx';
 import { A2UICadManager } from './A2UICadManager.tsx';
 import { A2UIInputForm } from './A2UIInputForm.tsx';
 import { A2UISelectionPrompt } from './A2UISelectionPrompt.tsx';
+import { A2UIPointEfficiencyPrompt } from './A2UIPointEfficiencyPrompt.tsx';
 import { A2UICacpManifestExplorer } from './A2UICacpManifestExplorer.tsx';
 import { A2UICacpReview } from './A2UICacpReview.tsx';
 import { A2UISettingsSurface } from './A2UISettingsSurface.tsx';
@@ -62,6 +63,12 @@ import { KeyManagementPanel } from './KeyManagementPanel.tsx';
 import { DockModeControl, type DockMode } from './DockModeControl.tsx';
 import type { KeyDetailSnapshot } from '../services/keySources.ts';
 import type { ByokProvider } from '../services/providerKeys.ts';
+import type { DeedProcessingTuning } from '../services/deedProcessingTuning.ts';
+import { findHelpTopicForSurface } from '../data/help/helpContent.ts';
+import { openHelpIndex, openHelpTopic } from '../services/helpSurfaces.ts';
+import { HelpTopicSurface } from './help/HelpTopicSurface.tsx';
+import { HelpIndexSurface } from './help/HelpIndexSurface.tsx';
+import { SurfaceHelpButton } from './help/SurfaceHelpButton.tsx';
 
 // Lazy-load PDF-backed intake components so pdfjs-dist is only loaded when a PDF intake widget is rendered
 const CivilDrafterFileUpload = lazy(() => import('./CivilDrafterFileUpload.tsx'));
@@ -92,17 +99,20 @@ export const WORKSPACE_TOOL_LABELS: Record<A2UIWorkspaceToolId, string> = {
   'roading-panel': 'Roading Studio',
   'road-links': 'Road Links',
   'stormwater-quick-check': 'Stormwater Quick-Check',
-  'dirt-volume-panel': 'Dirt Volume',
+  'dirt-volume-panel': 'Earth Volume',
   'redline-workspace': 'Redline Workspace',
   'road-paint-studio': 'Road Paint Studio',
   'tin-surfaces': 'TIN Surfaces',
   'point-studio': 'Point Studio',
   'point-tools': 'Point Tools',
-  'surveyors-eye': 'Surveyors Eye',
+  'visual-qa': 'Visual QA',
   'legend': 'Legend',
   'area-of-interest': 'Area of Interest',
+  'surface-overview': 'Surface Review',
   'draw-menu': 'Draw & Edit',
   'command-help': 'Command Help',
+  'parcel-data': 'Parcel Data',
+  'calc': 'Calc',
 };
 
 export interface A2UIKeyEntryStatus {
@@ -116,6 +126,8 @@ export interface A2UIKeyEntryStatus {
 }
 
 export interface A2UIHostContextValue {
+  /** Close a standalone/floating/docked surface by payload identity. */
+  onDismissA2UISurface?: (payload: A2UIPayload) => void;
   // Point Editor
   onPointsUploaded?: (points: SurveyPoint[], fileName: string) => void;
   onPointEditorSessionStart?: () => void;
@@ -159,6 +171,9 @@ export interface A2UIHostContextValue {
   boundaryDeedFiles?: BoundaryFile[];
   boundaryComputingTractIds?: string[];
   boundaryActiveFileId?: string;
+  /** Deed parse speed shown on the Deed Summary card (model + thinking level). */
+  deedProcessingTuning?: DeedProcessingTuning;
+  onDeedProcessingTuningChange?: (patch: Partial<DeedProcessingTuning>) => void;
   onBoundaryProcessTracts?: (tractIds: string[], summary?: DeedSummary) => void;
   onBoundaryParseFullDeed?: () => void;
   onBoundaryOpenEditor?: (fileId?: string) => void;
@@ -178,11 +193,20 @@ export interface A2UIHostContextValue {
   ) => void;
   // GIS Agent
   onGisUploaded?: (content: string, fileName: string, source?: 'file' | 'url') => void;
+  /** Universal GIS binary/archive drop (.zip Shapefile, .shp, .tif/.tiff DEM or Ortho GeoTIFF, .kml, .kmz, .gpx, Esri JSON). */
+  onUniversalGisFileDropped?: (file: File) => Promise<void> | void;
   inclusionBoundaries?: InclusionBoundary[];
   activeInclusionBoundaryId?: string | null;
   /** Held AOIs; active AOI takes precedence over inclusion clipping. */
   aoiBoundaries?: AoiBoundary[];
   activeAoiBoundaryId?: string | null;
+  /**
+   * Normalized 0..1 plan-view segments for each held AOI (x east, y north).
+   * Used by the AOI surface to draw a small north-up footprint thumbnail.
+   */
+  aoiFootprints?: Record<string, Array<[[number, number], [number, number]]>>;
+  /** Enclosed area of each held AOI in square feet, keyed by AOI id. */
+  aoiAreas?: Record<string, number>;
   onStartAoiDraw?: () => void;
   onSetActiveAoi?: (id: string | null) => void;
   onDeleteAoi?: (id: string) => void;
@@ -195,6 +219,8 @@ export interface A2UIHostContextValue {
   onCreateAoiFromAddress?: (address: string) =>
     | { ok: boolean; message?: string }
     | Promise<{ ok: boolean; message?: string }>;
+  onLookupAddress?: (query: string) => Promise<{ ok: boolean; error?: string }>;
+  activeAddressLabel?: string | null;
   hasInclusionLines?: boolean;
   getInclusionBboxWgs84?: (boundaryId: string | null) => [number, number, number, number] | null;
   // Zoning Agent
@@ -216,6 +242,7 @@ export interface A2UIHostContextValue {
   // Stationing & CL
   onCenterlineSessionStart?: () => void;
   onClFileUploaded?: (content: string, fileName: string) => void;
+  onImportCenterlineLandXml?: () => void;
   // Roading Agent
   centerlineCount?: number;
   onRoadingSynthesizeExisting?: () => void;
@@ -293,7 +320,9 @@ export interface A2UIHostContextValue {
   /** Live credential state for the inline key-entry surface. */
   keyEntryStatus?: A2UIKeyEntryStatus;
   /** Save a LandSurv Enabling Key without routing it through chat. */
-  onSubmitServiceKey?: (serviceKey: string) => boolean | Promise<boolean>;
+  onSubmitServiceKey?: (
+    serviceKey: string,
+  ) => boolean | 'claim_required' | Promise<boolean | 'claim_required'>;
   /** Save a generic BYOK key when no provider-specific handler is wired. */
   onSubmitApiKey?: (apiKey: string) => boolean | Promise<boolean>;
   /** Save a BYOK key into its provider slot. */
@@ -396,11 +425,13 @@ export interface A2UIHostContextValue {
   tinSurfaces?: TinSurface[];
   /** Contour generations available for "Create from Contours". */
   contourGenerationCount?: number;
+  /** Closed boundaries that can contain a contour-built surface. */
+  tinBoundaryCount?: number;
   isImportingTin?: boolean;
   tinImportStatus?: string | null;
   onImportTinSurface?: () => void;
   onCreateTinFromContours?: () => void;
-  onExportTinSurface?: (tinId: string, format: 'landxml' | 'native') => void;
+  onExportTinSurface?: (tinId: string, format: 'landxml' | 'ait') => void;
   /** Default style for surfaces without an explicit display mode. */
   tinDefaultDisplayMode?: 'wireframe' | 'shaded';
   /** Draw, hide, or restyle one surface on the canvas. */
@@ -441,6 +472,11 @@ interface A2UISurfaceProps {
   dockMode?: DockMode;
   /** Full CAD Manager workspace rendered by the floating/docked presentation. */
   cadManagerContent?: React.ReactNode;
+  /**
+   * The key dialog supplies its own brand header, so it hides the surface's
+   * credential-vault bar and inline upgrade action to avoid stacked chrome.
+   */
+  keyEntryChrome?: boolean;
 }
 
 const DataViewTabs: React.FC<{
@@ -487,13 +523,23 @@ const SurfaceActions: React.FC<{
   dockMode?: DockMode;
   onFullscreen?: () => void;
   onMinimize?: () => void;
-}> = ({ onPopOut, onDock, onChat, dockMode, onFullscreen, onMinimize }) => {
-  if (!onPopOut && !onDock && !onChat && !onFullscreen && !onMinimize) return null;
+  /** Registered help topic for this surface, when it has one. */
+  helpTopicId?: string;
+}> = ({ onPopOut, onDock, onChat, dockMode, onFullscreen, onMinimize, helpTopicId }) => {
+  if (!onPopOut && !onDock && !onChat && !onFullscreen && !onMinimize && !helpTopicId) return null;
   const mode: DockMode = dockMode ?? (onDock && onPopOut ? 'chat' : onDock ? 'toolshelf' : 'floating');
   const buttonClass =
     'inline-flex items-center gap-1 rounded border border-cyan-500/40 bg-cyan-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-cyan-300 transition-colors hover:border-cyan-400 hover:bg-cyan-500/20 hover:text-cyan-100';
   return (
     <div className="flex shrink-0 items-center gap-1.5">
+      {helpTopicId && (
+        <SurfaceHelpButton
+          topicId={helpTopicId}
+          source="surface_chrome"
+          label="Open help for this surface"
+          testId="a2ui-surface-inline-help"
+        />
+      )}
       {(onDock || onPopOut || onChat) && (
         <DockModeControl
           mode={mode}
@@ -539,6 +585,7 @@ export const A2UISurface: React.FC<A2UISurfaceProps> = ({
   presentation = 'inline',
   dockMode,
   cadManagerContent,
+  keyEntryChrome = true,
 }) => {
   const host = useContext(A2UIHostContext);
   const fileDrop = useA2UIFileDrop({
@@ -596,6 +643,8 @@ export const A2UISurface: React.FC<A2UISurfaceProps> = ({
             files={host.boundaryDeedFiles ?? []}
             computingTractIds={new Set(host.boundaryComputingTractIds ?? [])}
             activeFileId={host.boundaryActiveFileId}
+            processingTuning={host.deedProcessingTuning}
+            onProcessingTuningChange={host.onDeedProcessingTuningChange}
             actions={
               <SurfaceActions
                 onPopOut={onPopOut}
@@ -683,6 +732,31 @@ export const A2UISurface: React.FC<A2UISurfaceProps> = ({
     );
   }
 
+  if (payload.kind === 'point-efficiency-prompt') {
+    if (!payload.pointEfficiencyPrompt) return null;
+    return (
+      <div data-testid="a2ui-surface-point-efficiency-prompt" className="mt-3 w-full">
+        <div className="mb-1.5 flex items-center justify-between gap-2 px-0.5">
+          <span className="inline-flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-[0.14em] text-amber-300">
+            <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
+            Point Efficiency
+          </span>
+          <SurfaceActions
+            onPopOut={onPopOut}
+            onDock={onDock}
+            onChat={onChat}
+            onFullscreen={onFullscreen}
+            onMinimize={onMinimize}
+          />
+        </div>
+        <A2UIPointEfficiencyPrompt
+          spec={payload.pointEfficiencyPrompt}
+          onDismiss={() => host.onDismissA2UISurface?.(payload)}
+        />
+      </div>
+    );
+  }
+
   if (payload.kind === 'settings') {
     return (
       <div data-testid="a2ui-surface-settings" className="mt-3 w-full">
@@ -723,29 +797,33 @@ export const A2UISurface: React.FC<A2UISurfaceProps> = ({
     return (
       <div
         data-testid="a2ui-surface-key-entry"
-        className={embedded ? 'flex h-full min-h-0 flex-col' : 'mt-3 w-full'}
+        className={
+          keyEntryChrome ? (embedded ? 'flex h-full min-h-0 flex-col' : 'mt-3 w-full') : 'w-full'
+        }
       >
-        <div className="mb-1.5 flex items-center justify-between gap-2 px-0.5">
-          <span className="inline-flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-[0.14em] text-emerald-300">
-            <KeyRound className="h-3 w-3" />
-            API Keys
-          </span>
-          <div className="flex shrink-0 items-center gap-1.5">
-            <span className="rounded border border-emerald-400/25 bg-emerald-400/10 px-1.5 py-0.5 text-[8.5px] font-semibold uppercase tracking-wide text-emerald-200">
-              A2UI
+        {keyEntryChrome && (
+          <div className="mb-1.5 flex items-center justify-between gap-2 px-0.5">
+            <span className="inline-flex items-center gap-1.5 font-mono text-[9px] font-bold uppercase tracking-[0.16em] text-emerald-300/80">
+              <KeyRound className="h-3 w-3" />
+              Credential vault
             </span>
-            <SurfaceActions
-              onPopOut={onPopOut}
-              onDock={onDock}
-              onChat={onChat}
-              onFullscreen={onFullscreen}
-              onMinimize={onMinimize}
-            />
+            <div className="flex shrink-0 items-center gap-1.5">
+              <span className="rounded border border-emerald-400/30 bg-emerald-400/10 px-1.5 py-0.5 font-mono text-[8px] font-semibold uppercase tracking-[0.12em] text-emerald-300">
+                A2UI
+              </span>
+              <SurfaceActions
+                onPopOut={onPopOut}
+                onDock={onDock}
+                onChat={onChat}
+                onFullscreen={onFullscreen}
+                onMinimize={onMinimize}
+              />
+            </div>
           </div>
-        </div>
-        <div className={embedded ? 'min-h-0 flex-1 overflow-y-auto' : ''}>
+        )}
+        <div className={keyEntryChrome && embedded ? 'min-h-0 flex-1 overflow-y-auto' : ''}>
           <KeyManagementPanel
-            variant="surface"
+            variant={keyEntryChrome ? 'surface' : 'modal'}
             currentKeyDetails={status.currentKeyDetails}
             hasLandSurvKey={status.hasLandSurvKey}
             hasGoogleApiKey={status.hasGoogleApiKey}
@@ -909,8 +987,9 @@ export const A2UISurface: React.FC<A2UISurfaceProps> = ({
     // chrome. Drop the duplicated workspace heading there, but keep it in the
     // inline chat card where it is the only title.
     const hideToolHeading =
-      (toolId === 'surveyors-eye' || toolId === 'area-of-interest' || isLightweightCanvasTool) && embedded;
+      (toolId === 'visual-qa' || toolId === 'area-of-interest' || toolId === 'surface-overview' || toolId === 'parcel-data' || isLightweightCanvasTool) && embedded;
     const hasSurfaceActions = Boolean(onPopOut || onDock || onChat || onFullscreen || onMinimize);
+    const helpTopic = findHelpTopicForSurface(toolId);
     const rendered = host.renderWorkspaceTool?.(toolId, presentation, payload);
     return (
       <div
@@ -931,6 +1010,7 @@ export const A2UISurface: React.FC<A2UISurfaceProps> = ({
               onChat={onChat}
               onFullscreen={onFullscreen}
               onMinimize={onMinimize}
+              helpTopicId={helpTopic?.id}
             />
           </div>
         )}
@@ -1425,6 +1505,59 @@ export const A2UISurface: React.FC<A2UISurfaceProps> = ({
     );
   }
 
+  if (payload.kind === 'help-topic') {
+    return (
+      <div data-testid="a2ui-surface-help-topic" className="mt-3 w-full">
+        <div className="mb-1.5 flex items-center justify-between gap-2 px-0.5">
+          <span className="inline-flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-[0.14em] text-stone-300">
+            <span className="h-1.5 w-1.5 rounded-full bg-stone-400" />
+            Guide
+          </span>
+          <SurfaceActions
+            onPopOut={onPopOut}
+            onDock={onDock}
+            onChat={onChat}
+            onFullscreen={onFullscreen}
+            onMinimize={onMinimize}
+          />
+        </div>
+        <div className="overflow-hidden rounded-xl border border-white/15 bg-[#0b0b0c]/95">
+          <HelpTopicSurface
+            topicId={payload.helpTopicId ?? ''}
+            onOpenTopic={topicId => openHelpTopic(topicId, 'related')}
+            onBrowseIndex={() => openHelpIndex({ source: 'related' })}
+          />
+        </div>
+      </div>
+    );
+  }
+
+  if (payload.kind === 'help-index') {
+    return (
+      <div data-testid="a2ui-surface-help-index" className="mt-3 w-full">
+        <div className="mb-1.5 flex items-center justify-between gap-2 px-0.5">
+          <span className="inline-flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-[0.14em] text-stone-300">
+            <span className="h-1.5 w-1.5 rounded-full bg-stone-400" />
+            Guides
+          </span>
+          <SurfaceActions
+            onPopOut={onPopOut}
+            onDock={onDock}
+            onChat={onChat}
+            onFullscreen={onFullscreen}
+            onMinimize={onMinimize}
+          />
+        </div>
+        <div className="overflow-hidden rounded-xl border border-white/15 bg-[#0b0b0c]/95">
+          <HelpIndexSurface
+            initialQuery={payload.helpQuery}
+            onOpenTopic={topicId => openHelpTopic(topicId, 'related')}
+          />
+        </div>
+      </div>
+    );
+  }
+
   if (payload.kind !== 'upload-widget') {
     return null;
   }
@@ -1568,6 +1701,14 @@ export const A2UISurface: React.FC<A2UISurfaceProps> = ({
               host.onGisUploaded?.(content, fileName, source);
               setIsCollapsed(true);
             }}
+            onUniversalGisFileDropped={
+              host.onUniversalGisFileDropped
+                ? async (file) => {
+                    await host.onUniversalGisFileDropped?.(file);
+                    setIsCollapsed(true);
+                  }
+                : undefined
+            }
             inclusionBoundaries={host.inclusionBoundaries}
             activeInclusionBoundaryId={host.activeInclusionBoundaryId}
             hasInclusionLines={host.hasInclusionLines}
@@ -1639,6 +1780,7 @@ export const A2UISurface: React.FC<A2UISurfaceProps> = ({
             }}
             onGoBack={handleDismiss}
             backButtonTitle="Hide"
+            onImportLandXml={host.onImportCenterlineLandXml}
           />
         );
 

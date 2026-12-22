@@ -1,5 +1,6 @@
 import React from 'react';
 import { HELP_GROUPS, type HelpAccent, type HelpGroup } from '../utils/canvasCommands';
+import { SurfaceHelpButton } from './help/SurfaceHelpButton.tsx';
 
 const ACCENTS: Record<HelpAccent, { text: string; dot: string; border: string }> = {
   cyan: { text: 'text-cyan-300', dot: 'bg-cyan-300', border: 'border-cyan-500/25' },
@@ -32,9 +33,17 @@ export const A2UICommandHelp: React.FC<A2UICommandHelpProps> = ({ groups = HELP_
           <p className="text-[9px] font-bold uppercase tracking-[0.18em] text-cyan-300">Command Reference</p>
           <p className="mt-0.5 text-[9.5px] text-slate-500">Click a command to run it on the canvas.</p>
         </div>
-        <span className="shrink-0 rounded border border-white/10 bg-white/[0.035] px-1.5 py-0.5 font-mono text-[8.5px] font-semibold tabular-nums text-slate-400">
-          {groups.length} groups · {commandCount}
-        </span>
+        <div className="flex shrink-0 items-center gap-1.5">
+          <span className="rounded border border-white/10 bg-white/[0.035] px-1.5 py-0.5 font-mono text-[8.5px] font-semibold tabular-nums text-slate-400">
+            {groups.length} groups · {commandCount}
+          </span>
+          <SurfaceHelpButton
+            topicId="command-reference-help"
+            source="surface_chrome"
+            label="Open help for the command reference"
+            testId="a2ui-command-help-guide"
+          />
+        </div>
       </div>
 
       <div className="space-y-1.5">
@@ -63,6 +72,11 @@ export const A2UICommandHelp: React.FC<A2UICommandHelpProps> = ({ groups = HELP_
                       <span className="block truncate underline decoration-slate-600 decoration-dotted underline-offset-2 group-hover:decoration-cyan-300">
                         {entry.command}
                       </span>
+                      {entry.aliases?.length ? (
+                        <span className="mt-0.5 block truncate text-[8.5px] font-normal text-slate-500 group-hover:text-cyan-200/70">
+                          alias {entry.aliases.join(' · ').toUpperCase()}
+                        </span>
+                      ) : null}
                       {entry.note ? (
                         <span className="mt-0.5 block truncate text-[8.5px] font-normal italic text-slate-500 group-hover:text-cyan-200/70">
                           {entry.note}

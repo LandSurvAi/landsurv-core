@@ -334,10 +334,10 @@ export const GateLogPanel: React.FC<GateLogPanelProps> = ({
                     <td className="whitespace-nowrap px-4 py-3 text-sm text-slate-300">
                       {formatArrival(entry.createdAt)}
                       {entry.createdBy && (
-                        <span className="mt-0.5 block text-[10px] text-slate-500">by {entry.createdBy}</span>
+                        <span className="devops-demo-sensitive mt-0.5 block text-[10px] text-slate-500">by {entry.createdBy}</span>
                       )}
                     </td>
-                    <td className="px-4 py-3 text-sm font-medium text-white">{entry.visitorName}</td>
+                    <td className="devops-demo-sensitive px-4 py-3 text-sm font-medium text-white">{entry.visitorName}</td>
                     <td className="px-4 py-3">
                       <span className="rounded border border-cyan-500/30 bg-cyan-500/10 px-2 py-0.5 text-xs font-semibold text-cyan-200">
                         {gateLabel(entry.gate)}
@@ -352,7 +352,7 @@ export const GateLogPanel: React.FC<GateLogPanelProps> = ({
                         {entry.signed ? 'Signed' : 'Did not sign'}
                       </span>
                     </td>
-                    <td className="max-w-md px-4 py-3 text-sm text-slate-300">{entry.note || '—'}</td>
+                    <td className="devops-demo-sensitive max-w-md px-4 py-3 text-sm text-slate-300">{entry.note || '—'}</td>
                   </tr>
                 ))}
               </tbody>

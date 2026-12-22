@@ -44,6 +44,7 @@ const PREFERRED_KEYS = [
   'contourelevft',
   'contourelevationft',
   'elevation',
+  'elevationft',
   'elev',
   'elevft',
   'elevm',
@@ -54,6 +55,12 @@ const PREFERRED_KEYS = [
   'contourmeters',
   'contlevel',
   'contourvalue',
+  'feet',
+  'zval',
+  'zvalue',
+  'height',
+  'heightft',
+  'spot',
 ];
 
 /** Numeric fields that are never the contour elevation. */
@@ -62,9 +69,12 @@ const BLOCKED_KEYS = new Set([
   'oid',
   'fid',
   'fcode',
+  'ftype',
   'shape',
   'shapelength',
   'shapearea',
+  'stlengthshape',
+  'stareashape',
   'contourinterval',
   'contourunits',
   'nedresolution',
@@ -74,6 +84,9 @@ const BLOCKED_KEYS = new Set([
   'loaddate',
   'loadeddate',
   'cellid',
+  'idxcont',
+  'indexflag',
+  'isindex',
 ]);
 
 function normalizeKey(key: string): string {
@@ -113,14 +126,30 @@ export function readContourUnits(attrs: Record<string, unknown>): ContourUnits {
  * happens to equal the source interval (for example 2 ft).
  */
 export function readContourClass(attrs: Record<string, unknown>): ContourClass {
-  const entry = Object.entries(attrs).find(([key]) => {
+  for (const [key, raw] of Object.entries(attrs)) {
     const normalized = normalizeKey(key);
-    return normalized === 'contourty' || normalized === 'contourtype';
-  });
-  if (!entry) return null;
-  const value = String(entry[1] ?? '').toLowerCase();
-  if (/\bindex\b/.test(value)) return 'major';
-  if (/\b(?:intermediate|supplemental|depression)\b/.test(value)) return 'minor';
+    if (
+      normalized === 'contourty' ||
+      normalized === 'contourtype' ||
+      normalized === 'linetype' ||
+      normalized === 'feattype' ||
+      normalized === 'type' ||
+      normalized === 'class' ||
+      normalized === 'subtype'
+    ) {
+      const value = String(raw ?? '').toLowerCase();
+      if (/\b(?:index|major)\b/.test(value)) return 'major';
+      if (/\b(?:intermediate|supplemental|depression|minor|normal)\b/.test(value)) return 'minor';
+    }
+    if (normalized === 'idxcont' || normalized === 'indexflag' || normalized === 'isindex') {
+      if (raw === 1 || raw === true || String(raw).toLowerCase() === 'y' || String(raw).toLowerCase() === 'yes') {
+        return 'major';
+      }
+      if (raw === 0 || raw === false || String(raw).toLowerCase() === 'n' || String(raw).toLowerCase() === 'no') {
+        return 'minor';
+      }
+    }
+  }
   return null;
 }
 

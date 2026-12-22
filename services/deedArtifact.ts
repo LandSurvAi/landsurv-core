@@ -247,7 +247,6 @@ export async function buildDeedArtifactLsvz(artifact: DeedArtifact): Promise<{ b
       linesVisible: true,
       centerlinesVisible: true,
       activeBoundaryFileId: boundaryFiles[0]?.id ?? null,
-      showRotatedBearings: false,
     },
     deedArtifact: {
       capturedAt: artifact.capturedAt,

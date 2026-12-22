@@ -41,8 +41,10 @@ export interface ErrorReportInput {
 }
 
 type Listener = (input: ErrorReportInput) => void;
+type ScopeListener = (inScope: boolean) => void;
 
 let listeners: Listener[] = [];
+let scopeListeners: ScopeListener[] = [];
 
 // Synchronous scope flag. The main app shell sets this true while the header
 // (and therefore the NotificationCenter bell) is mounted, and false otherwise.
@@ -50,7 +52,27 @@ let notificationBarInScope = false;
 
 /** Called by the main app shell marker to toggle bell visibility scope. */
 export function setNotificationBarInScope(value: boolean): void {
+  if (notificationBarInScope === value) return;
   notificationBarInScope = value;
+  for (const listener of scopeListeners) {
+    try {
+      listener(value);
+    } catch {
+      // A failing listener must never break scope tracking.
+    }
+  }
+}
+
+/**
+ * Subscribe to bell scope changes. The app shell uses this to clear any
+ * out-of-scope red banner once the bell mounts — the report is already mirrored
+ * into the bell, so a stale boot-time banner must not greet the user.
+ */
+export function subscribeToNotificationScope(listener: ScopeListener): () => void {
+  scopeListeners.push(listener);
+  return () => {
+    scopeListeners = scopeListeners.filter((l) => l !== listener);
+  };
 }
 
 /** True while the notification bell is mounted and can surface errors. */

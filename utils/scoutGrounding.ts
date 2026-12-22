@@ -23,6 +23,7 @@ import type {
   ScoutRejectReason,
 } from '../types.ts';
 import { reverseGeocodeUs } from './reverseGeocode.ts';
+import { matchStatePortalInText } from '../constants/stateGisDirectory.ts';
 
 export const SCOUT_GROUNDING_VERSION = 1;
 export const SCOUT_GROUNDING_CACHE_KEY = 'scout.grounding.v1';
@@ -327,18 +328,127 @@ export function extentsIntersect(
   return !(a[2] < b[0] - pad || a[0] > b[2] + pad || a[3] < b[1] - pad || a[1] > b[3] + pad);
 }
 
-function candidateStateAbbr(candidate: ScoutGroundingCandidate): string | undefined {
-  const explicit = stateAbbrForName(candidate.state);
-  if (explicit) return explicit;
-  const text = `${candidate.label} ${candidate.url}`;
-  const abbrMatch = text.match(/\b(?:AL|AK|AZ|AR|CA|CO|CT|DE|DC|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY)\b/);
-  if (abbrMatch) return stateAbbrForName(abbrMatch[0]);
+/**
+ * Postal codes that are also common English words. Like Scout's Python gate,
+ * these only count as a state when the text styles them as one or places them
+ * next to GIS vocabulary.
+ */
+const AMBIGUOUS_STATE_ABBRS = new Set([
+  'AL', 'AR', 'CA', 'CO', 'DE', 'HI', 'ID', 'IN', 'LA',
+  'MA', 'ME', 'MO', 'MT', 'NE', 'OH', 'OK', 'OR',
+]);
+
+const STATE_ABBRS_BY_ABBR = new Set(Object.values(STATE_ABBRS));
+
+const GIS_CONTEXT_WORDS = new Set([
+  'gis', 'arcgis', 'geospatial', 'aerial', 'ortho', 'orthoimagery', 'imagery',
+  'lidar', 'dem', 'elevation', 'contour', 'contours', 'parcel', 'parcels',
+  'cadastral', 'clearinghouse', 'portal', 'map', 'maps', 'data', 'state',
+  'county', 'rest', 'services', 'server',
+]);
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** States declared by an official `<state>.gov` / `<state>.us` host. */
+function hostStateAbbrs(url: string): string[] {
+  let host = '';
+  try {
+    host = new URL(url, 'https://placeholder.invalid').hostname.toLowerCase();
+  } catch {
+    return [];
+  }
+  const labels = host.split('.').filter(Boolean);
+  if (labels.length < 2) return [];
+  const tld = labels[labels.length - 1];
+  if (tld !== 'gov' && tld !== 'us') return [];
+  const out: string[] = [];
+  for (const label of labels.slice(0, -1)) {
+    const abbr = stateAbbrForName(label);
+    if (abbr) out.push(abbr);
+  }
+  return out;
+}
+
+/**
+ * Every state named by a URL, title, or metadata blob.
+ *
+ * Detection is token-based, so `NJ_Contours` and `new-jersey` count while
+ * `/inventory/` and `Parcels` do not. `matchStatePortalInText` adds clearinghouse
+ * brands (PASDA, NJGIN, MassGIS, ...) and full state names.
+ */
+function statesInText(text: string): Set<string> {
+  const found = new Set<string>();
+  if (!text) return found;
+  // Treat URL/path separators as word boundaries so "Delaware_River" is read
+  // as "Delaware River" (a waterway), not the state of Delaware.
+  text = text.replace(/[_./\\-]+/g, ' ');
+
+  // "Indiana County" is a Pennsylvania county and "Delaware River" is a shared
+  // waterway; neither names the state of Indiana or Delaware. Mask those before
+  // portal-brand matching sees them.
+  const stateNameAlternation = Object.keys(STATE_ABBRS)
+    .sort((a, b) => b.length - a.length)
+    .map(escapeRegExp)
+    .join('|');
+  const PLACE_AFTER_STATE = 'county|river|valley|bay|basin|watershed|estuary|creek|canal|bridge|avenue|ave|street|road|turnpike|pike';
+  const withoutPlaceNames = text.replace(
+    new RegExp(`\\b(?:${stateNameAlternation})\\s+(?:${PLACE_AFTER_STATE})\\b`, 'gi'),
+    ' ',
+  );
+  const portal = matchStatePortalInText(withoutPlaceNames);
+  if (portal) found.add(portal.abbr);
+
+  const tokens: string[] = text.toLowerCase().match(/[a-z]{2,}/g) ?? [];
+  tokens.forEach((token, index) => {
+    const upper = token.toUpperCase();
+    if (!STATE_ABBRS_BY_ABBR.has(upper)) return;
+    if (!AMBIGUOUS_STATE_ABBRS.has(upper)) {
+      found.add(upper);
+      return;
+    }
+    const styled = new RegExp(`(?<![A-Za-z])${upper}(?![A-Za-z])`).test(text);
+    const neighbours = new Set(tokens.slice(Math.max(0, index - 1), index + 2));
+    if (styled || [...neighbours].some(word => GIS_CONTEXT_WORDS.has(word))) {
+      found.add(upper);
+    }
+  });
+
   for (const [name, abbr] of Object.entries(STATE_ABBRS)) {
-    if (new RegExp(`\\b${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(text)) {
-      return abbr;
+    const placeAfter = 'county|river|valley|bay|basin|watershed|estuary|creek|canal|bridge|avenue|ave|street|road|turnpike|pike';
+    if (new RegExp(`(?<![a-z])${escapeRegExp(name)}(?![a-z])(?!\\s+(?:${placeAfter})\\b)`, 'i').test(text)) {
+      found.add(abbr);
+    }
+    // Only multi-word names need a squashed form ("newjersey"); single-word
+    // names are covered by the matcher above and must not bypass the
+    // place-name guard ("Indiana County", "Delaware River").
+    if (name.includes(' ')) {
+      const squashed = name.replace(/[^a-z]/gi, '').toLowerCase();
+      if (tokens.includes(squashed)) found.add(abbr);
     }
   }
-  return undefined;
+
+  return found;
+}
+
+/** States a candidate exposes through its declared field, URL, and label. */
+export function candidateStateAbbrs(candidate: ScoutGroundingCandidate): Set<string> {
+  const found = new Set<string>();
+  const explicit = stateAbbrForName(candidate.state);
+  if (explicit) found.add(explicit);
+  for (const abbr of hostStateAbbrs(candidate.url)) found.add(abbr);
+  for (const abbr of statesInText(candidate.url)) found.add(abbr);
+  for (const abbr of statesInText(candidate.label)) found.add(abbr);
+  return found;
+}
+
+/** Single declared/detected state, or undefined when the candidate is multi-state. */
+export function candidateStateAbbr(candidate: ScoutGroundingCandidate): string | undefined {
+  const explicit = stateAbbrForName(candidate.state);
+  if (explicit) return explicit;
+  const states = [...candidateStateAbbrs(candidate)];
+  return states.length === 1 ? states[0] : undefined;
 }
 
 /**
@@ -351,7 +461,7 @@ export function candidateGroundingDecision(
   bbox: [number, number, number, number],
 ): ScoutGroundingDecision {
   const resolvedAbbr = resolution.stateAbbr ?? stateAbbrForName(resolution.state);
-  const candidateAbbr = candidateStateAbbr(candidate);
+  const candidateAbbrs = candidateStateAbbrs(candidate);
   const intersects = candidate.extent ? extentsIntersect(candidate.extent, bbox) : false;
 
   if (isFederalGisSource(candidate.provider, candidate.label)) {
@@ -369,8 +479,8 @@ export function candidateGroundingDecision(
     };
   }
 
-  if (candidateAbbr) {
-    if (candidateAbbr === resolvedAbbr) {
+  if (candidateAbbrs.size > 0) {
+    if (resolvedAbbr && candidateAbbrs.has(resolvedAbbr)) {
       const countyKey = String(candidate.county ?? '').replace(/\s+county$/i, '').trim().toLowerCase();
       const resolvedCounty = String(resolution.county ?? '').trim().toLowerCase();
       if (countyKey && resolvedCounty && countyKey !== resolvedCounty) {
@@ -384,16 +494,19 @@ export function candidateGroundingDecision(
         message: 'Candidate is inside the grounded jurisdiction.',
       };
     }
+    const named = [...candidateAbbrs]
+      .map(abbr => ABBR_STATES[abbr] ?? abbr)
+      .join(', ');
     if (intersects) {
       return {
         decision: 'accepted_neighbor_clip',
-        message: `Neighbor state (${ABBR_STATES[candidateAbbr] ?? candidateAbbr}) admitted because the layer clips the AOI.`,
+        message: `Neighbor state (${named}) admitted because the layer clips the AOI.`,
       };
     }
     return {
       decision: 'rejected',
       reason: 'out_of_state',
-      message: `Outside ${resolution.state}; the layer does not intersect this footprint.`,
+      message: `Outside ${resolution.state}; the source names ${named} and the layer does not intersect this footprint.`,
     };
   }
 

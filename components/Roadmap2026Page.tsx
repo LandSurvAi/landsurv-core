@@ -361,7 +361,7 @@ export function Roadmap2026Page() {
       {/* Footer */}
       <footer className="border-t border-gray-800 py-8">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center text-gray-500 text-sm">
-          <p>© {new Date().getFullYear()} LandSurv.ai — AI-Native Tools for Land Surveyors & Civil Engineers</p>
+          <p>© {new Date().getFullYear()} LandSurv.ai™ — AI-Native Tools for Land Surveyors & Civil Engineers · A product of LSAI, Inc.</p>
         </div>
       </footer>
     </div>

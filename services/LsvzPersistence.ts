@@ -279,11 +279,6 @@ export class LsvzPersistence {
         ...this.keyframeMemoryCache.filter(k => k.event_id !== eventId),
         entry,
       ].slice(-50);
-      try {
-        localStorage.setItem(this.KEYFRAME_STORAGE_KEY, JSON.stringify(this.keyframeMemoryCache));
-      } catch {
-        /* localStorage quota fallback — keep in-memory cache */
-      }
       console.log(`[LsvzPersistence] Cached keyframe for event ${eventId}`);
       console.log(`[LsvzPersistence] Data size: ${dataUrl.length} bytes`);
     } catch (error) {
@@ -303,16 +298,7 @@ export class LsvzPersistence {
   static async getKeyframe(eventId: string): Promise<string | null> {
     try {
       const memHit = this.keyframeMemoryCache.find(k => k.event_id === eventId);
-      if (memHit) return memHit.data_url;
-      const raw = localStorage.getItem(this.KEYFRAME_STORAGE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw) as Array<{ event_id: string; timestamp: string; data_url: string }>;
-        if (Array.isArray(parsed)) {
-          this.keyframeMemoryCache = parsed;
-          return parsed.find(k => k.event_id === eventId)?.data_url ?? null;
-        }
-      }
-      return null;
+      return memHit ? memHit.data_url : null;
     } catch (error) {
       console.error('[LsvzPersistence] Keyframe retrieval error:', error);
       return null;
@@ -325,13 +311,6 @@ export class LsvzPersistence {
    */
   static async listCachedKeyframes(): Promise<Array<{ event_id: string; timestamp: string }>> {
     try {
-      if (this.keyframeMemoryCache.length === 0) {
-        const raw = localStorage.getItem(this.KEYFRAME_STORAGE_KEY);
-        if (raw) {
-          const parsed = JSON.parse(raw);
-          if (Array.isArray(parsed)) this.keyframeMemoryCache = parsed;
-        }
-      }
       return this.keyframeMemoryCache.map(({ event_id, timestamp }) => ({ event_id, timestamp }));
     } catch (error) {
       console.error('[LsvzPersistence] List keyframes error:', error);
@@ -348,10 +327,17 @@ export class LsvzPersistence {
   static importKeyframes(entries: Array<{ event_id: string; timestamp: string; data_url: string }> | undefined): void {
     if (!Array.isArray(entries)) return;
     this.keyframeMemoryCache = entries.slice(-50);
+  }
+
+  /** Clear all cached keyframes for a clean session reset. */
+  static clearKeyframes(): void {
+    this.keyframeMemoryCache = [];
     try {
-      localStorage.setItem(this.KEYFRAME_STORAGE_KEY, JSON.stringify(this.keyframeMemoryCache));
+      if (typeof localStorage !== 'undefined') {
+        localStorage.removeItem(this.KEYFRAME_STORAGE_KEY);
+      }
     } catch {
-      /* ignore quota */
+      /* ignore */
     }
   }
 }

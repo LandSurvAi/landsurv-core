@@ -50,11 +50,23 @@ export interface ContourFetchOptions {
   /** For inclusion mode, keep geometry inside or outside the boundary. */
   inclusionScope?: ContourInclusionScope;
   /**
-   * When true, a zero-feature response may be retried against resolver
-   * alternatives. Defaults to false so a user-selected source is never swapped
-   * without their consent.
+   * Explicit inclusion boundary or AOI to clip to. When set it overrides the
+   * active boundary so a boundary chosen in conversation is used even before
+   * React state has settled.
+   */
+  boundaryId?: string;
+  /**
+   * When false, a zero-feature response is reported as-is. Defaults to true:
+   * PASDA / curated state services / USGS 3DEP / ArcGIS Online alternatives are
+   * retried automatically, so a contour request never dead-ends on one layer.
    */
   autoResolve?: boolean;
+  /**
+   * Whether a clearinghouse source that publishes breaklines (PASDA) should
+   * also import them onto their own layer. Defaults to true; pass false for a
+   * contours-only fetch.
+   */
+  includeBreaklines?: boolean;
 }
 
 export interface NationalContourSource {

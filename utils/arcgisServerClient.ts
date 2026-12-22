@@ -351,11 +351,17 @@ function placeFromBackendBody(body: BackendGeocodeBody): GeocodedPlace | null {
   return { lon, lat, label, ...(source ? { source } : {}) };
 }
 
-async function geocodeViaBackend(address: string, timeoutMs: number): Promise<BackendGeocodeAttempt> {
+async function geocodeViaBackend(
+  address: string,
+  timeoutMs: number,
+  countryCode?: string | null,
+): Promise<BackendGeocodeAttempt> {
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), timeoutMs);
   try {
-    const response = await fetch(`/api/geocode?address=${encodeURIComponent(address)}`, {
+    // Worldwide by default; the server still prefers Census for US addresses.
+    const params = new URLSearchParams({ address, country: countryCode ?? 'global' });
+    const response = await fetch(`/api/geocode?${params.toString()}`, {
       signal: ctl.signal,
       headers: { Accept: 'application/json' },
       cache: 'no-store',
@@ -442,16 +448,20 @@ async function geocodeViaNominatimClient(address: string, timeoutMs: number): Pr
 }
 
 /**
- * Geocode a US place/address through the backend so Census is reachable
- * server-side. The browser still has a direct Nominatim fallback for static
- * builds and local development when the backend is offline.
+ * Geocode a place/address through the backend so Census is reachable
+ * server-side. Worldwide by default (`countryCode: null`); pass an ISO 3166-1
+ * alpha-2 code to narrow the search. The browser still has a direct Nominatim
+ * fallback for static builds and local development when the backend is offline.
  * Returns null only when the backend positively reports no match.
  */
-export async function geocodePlace(address: string, opts: FetchJsonOptions = {}): Promise<GeocodedPlace | null> {
+export async function geocodePlace(
+  address: string,
+  opts: FetchJsonOptions & { countryCode?: string | null } = {},
+): Promise<GeocodedPlace | null> {
   const query = normalizePlaceQuery(address);
   if (!query) return null;
 
-  const backend = await geocodeViaBackend(query, opts.directTimeoutMs ?? 14_000);
+  const backend = await geocodeViaBackend(query, opts.directTimeoutMs ?? 14_000, opts.countryCode);
   if (backend.place) return backend.place;
   if (backend.noMatch) return null;
 
@@ -465,6 +475,61 @@ export async function geocodePlace(address: string, opts: FetchJsonOptions = {})
 
   const reason = backend.error ?? 'Address lookup is unavailable. Please try again.';
   throw new Error(fallbackError ? `${reason} OpenStreetMap fallback: ${fallbackError}` : reason);
+}
+
+export interface GeocodedSuggestion {
+  lon: number;
+  lat: number;
+  label: string;
+  countryCode?: string;
+}
+
+/**
+ * Typeahead address suggestions. Served by our backend (Photon/OSM) so no
+ * Google key or per-keystroke billing is involved. Returns [] on any failure:
+ * suggestions are a convenience, never a blocker for the submit lookup.
+ */
+export async function suggestPlaces(
+  query: string,
+  opts: { countryCode?: string | null; limit?: number; timeoutMs?: number } = {},
+): Promise<GeocodedSuggestion[]> {
+  const normalized = normalizePlaceQuery(query);
+  if (normalized.length < 3) return [];
+
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), opts.timeoutMs ?? 6_000);
+  try {
+    const params = new URLSearchParams({ q: normalized });
+    if (opts.countryCode) params.set('country', opts.countryCode);
+    if (opts.limit) params.set('limit', String(opts.limit));
+    const response = await fetch(`/api/geocode/suggest?${params.toString()}`, {
+      signal: ctl.signal,
+      headers: { Accept: 'application/json' },
+      cache: 'no-store',
+    });
+    if (!response.ok) return [];
+    const body = await response.json() as unknown;
+    if (!Array.isArray(body)) return [];
+    return body.flatMap(item => {
+      if (!item || typeof item !== 'object') return [];
+      const record = item as { lon?: unknown; lat?: unknown; label?: unknown; countryCode?: unknown };
+      const lon = typeof record.lon === 'number' ? record.lon : Number(record.lon);
+      const lat = typeof record.lat === 'number' ? record.lat : Number(record.lat);
+      if (!Number.isFinite(lon) || !Number.isFinite(lat)) return [];
+      return [{
+        lon,
+        lat,
+        label: typeof record.label === 'string' && record.label.trim()
+          ? record.label.trim()
+          : `${lat}, ${lon}`,
+        ...(typeof record.countryCode === 'string' ? { countryCode: record.countryCode } : {}),
+      }];
+    });
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** WGS84 envelope of roughly `radiusMiles` around a lon/lat point. */

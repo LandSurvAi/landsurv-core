@@ -1,7 +1,8 @@
 import React, { useMemo, useState } from 'react';
 import { Check, Eye, EyeOff, Search } from 'lucide-react';
 import type { CadLayerEntry } from './LayerManagerPanel.tsx';
-import { TOOLBAR_DROPDOWN_PANEL_CLASS, useToolbarDropdown } from './toolbarDropdown.ts';
+import { useToolbarDropdown } from './toolbarDropdown.ts';
+import { ToolbarDropdownPanel } from './ToolbarDropdownPanel.tsx';
 
 interface CadLayerPickerProps {
   /** All layers from the CAD Manager standard plus any layers already used by geometry. */
@@ -36,7 +37,7 @@ export const CadLayerPicker: React.FC<CadLayerPickerProps> = ({
   onLayerLinetypeChange,
 }) => {
   const [search, setSearch] = useState('');
-  const { isOpen, open, close, containerRef, triggerRef } = useToolbarDropdown(() => setSearch(''));
+  const { isOpen, open, close, containerRef, panelRef, triggerRef } = useToolbarDropdown(() => setSearch(''));
 
   const filteredLayers = useMemo(() => {
     const needle = search.trim().toUpperCase();
@@ -70,12 +71,14 @@ export const CadLayerPicker: React.FC<CadLayerPickerProps> = ({
         Layers
       </button>
 
-      {isOpen && (
-        <div
-          className={`layer-picker-unroll ${TOOLBAR_DROPDOWN_PANEL_CLASS}`}
-          data-testid="cad-layer-picker-panel"
-          aria-label="Layers"
-        >
+      <ToolbarDropdownPanel
+        isOpen={isOpen}
+        anchorRef={containerRef}
+        panelRef={panelRef}
+        className="layer-picker-unroll"
+        testId="cad-layer-picker-panel"
+        ariaLabel="Layers"
+      >
           {activeEntry || activeLayer ? (
             <div className="flex items-center gap-2 border-b border-white/[0.05] px-2.5 py-2 light-theme:border-gray-200">
               <span
@@ -189,8 +192,7 @@ export const CadLayerPicker: React.FC<CadLayerPickerProps> = ({
               <p className="px-3 py-2 text-[11px] italic text-gray-500">No layers match “{search}”.</p>
             )}
           </div>
-        </div>
-      )}
+      </ToolbarDropdownPanel>
     </div>
   );
 };

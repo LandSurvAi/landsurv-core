@@ -9,6 +9,7 @@ import {
   type StandardsComplianceCheckId,
   type StandardsComplianceCheckSelection,
   type SurveyPoint,
+  AgentType,
 } from '../types.ts';
 import type { LinearUnit } from '../utils/linearUnits.ts';
 import { LINEAR_UNIT_OPTIONS } from '../utils/linearUnits.ts';
@@ -31,6 +32,7 @@ import type { OcrProgress } from '../utils/pdfUtils.ts';
 
 const A2UIPdfPagePicker = React.lazy(() => import('./A2UIPdfPagePicker.tsx'));
 import type { A2UIQuickThoughtBreakdown } from '../services/a2uiQuickThought.ts';
+import { parsePointFile } from '../utils/pointFile.ts';
 import { closeCanvasFlashInput, flashCanvasMessage, openCanvasFlashForInputForm } from '../services/canvasFlashes.ts';
 import { isSurfaceNameField, projectInputChoices } from '../services/projectInputChoices.ts';
 import {
@@ -39,7 +41,6 @@ import {
   findA2UIPointPickTargets,
   type A2UIPointPickResult,
 } from '../utils/a2uiPointPick.ts';
-import { exampleFileContent, exampleFileName } from '../assets/example.raw.ts';
 import { exampleHighwayCl } from '../assets/example.highway.cl.ts';
 import { exampleDeedContent } from '../assets/example.deed.ts';
 import { getBrowserPosition, reverseGeocodeUs } from '../utils/reverseGeocode.ts';
@@ -106,36 +107,6 @@ const DEFAULT_COMPLIANCE_CHECKS: StandardsComplianceCheckSelection = {
   site_location_map: true,
   impervious_coverage_chart: true,
 };
-
-function parsePointFileContent(content: string): SurveyPoint[] {
-  const points: SurveyPoint[] = [];
-  const lines = content.trim().split(/\r?\n/);
-
-  for (const line of lines) {
-    const cleanedLine = line.trim();
-    if (!cleanedLine || /^[a-zA-Z#]/.test(cleanedLine)) continue;
-
-    const parts = cleanedLine.split(/[,\s]+/).filter(Boolean);
-    if (parts.length < 3) continue;
-
-    const pn = parts[0];
-    const n = parseFloat(parts[1]);
-    const e = parseFloat(parts[2]);
-    const z = parts.length > 3 ? parseFloat(parts[3]) : 0;
-    const d = parts.length > 4 ? parts.slice(4).join(' ') : '';
-
-    if (pn && !isNaN(n) && !isNaN(e)) {
-      points.push({
-        pointNumber: pn,
-        northing: n,
-        easting: e,
-        elevation: isNaN(z) ? 0 : z,
-        description: d,
-      });
-    }
-  }
-  return points;
-}
 
 function readFileAsText(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -678,7 +649,7 @@ export const A2UIQuickThoughtSurface: React.FC<A2UIQuickThoughtSurfaceProps> = (
       for (const file of supported) {
         try {
           const text = await readFileAsText(file);
-          const pts = parsePointFileContent(text);
+          const pts = parsePointFile(text);
           if (pts.length > 0) {
             allPoints.push(...pts);
             names.push(file.name);
@@ -1199,23 +1170,10 @@ export const A2UIQuickThoughtSurface: React.FC<A2UIQuickThoughtSurfaceProps> = (
                 type="button"
                 data-no-drag
                 onClick={() => rawFileInputRef.current?.click()}
-                className={primaryBtnClass}
+                className="black-hole-btn black-hole-btn--cyan relative flex min-h-[30px] w-full items-center justify-center gap-1.5 overflow-visible rounded-md px-2.5 py-1.5 text-[10.5px] font-semibold text-cyan-100 transition-colors"
               >
-                Upload raw survey file
-              </button>
-              <button
-                type="button"
-                data-no-drag
-                onClick={() => {
-                  if (host.onRawFileUploaded) {
-                    host.onRawFileUploaded(exampleFileContent, exampleFileName);
-                  } else {
-                    onSendMessage?.('Load an example raw file');
-                  }
-                }}
-                className={btnClass}
-              >
-                Load an example raw file
+                <span className="free-cad-chase" aria-hidden="true" />
+                <span className="relative z-10">Upload raw survey file</span>
               </button>
             </div>
             <OpenChatFooter onOpenConversation={onOpenConversation} />
@@ -1380,7 +1338,7 @@ export const A2UIQuickThoughtSurface: React.FC<A2UIQuickThoughtSurfaceProps> = (
               data-testid="quick-thought-dxf-file-input"
               type="file"
               className="hidden"
-              accept=".dxf,application/dxf,image/vnd.dxf,text/plain"
+              accept=".dxf,application/dxf,image/vnd.dxf"
               onChange={async e => {
                 const file = e.target.files?.[0];
                 e.target.value = '';
@@ -1794,11 +1752,15 @@ export const A2UIQuickThoughtSurface: React.FC<A2UIQuickThoughtSurfaceProps> = (
               data-testid="quick-thought-gis-file-input"
               type="file"
               className="hidden"
-              accept=".geojson,.json,application/json"
+              accept=".geojson,.json,.zip,.shp,.kml,.kmz,.gpx,.tif,.tiff,application/json,application/zip"
               onChange={async e => {
                 const file = e.target.files?.[0];
                 e.target.value = '';
                 if (!file) return;
+                if (host.onUniversalGisFileDropped && !/\.geojson$/i.test(file.name)) {
+                  await host.onUniversalGisFileDropped(file);
+                  return;
+                }
                 const content = await readFileAsText(file);
                 host.onGisUploaded?.(content, file.name, 'file');
               }}
@@ -1809,7 +1771,7 @@ export const A2UIQuickThoughtSurface: React.FC<A2UIQuickThoughtSurfaceProps> = (
               onClick={() => gisFileInputRef.current?.click()}
               className={`${primaryBtnClass} w-full`}
             >
-              Upload .GeoJSON file
+              Upload GIS (.zip / .shp / .GeoJSON / .tif / .kml)
             </button>
             <form
               onSubmit={e => {
@@ -2025,6 +1987,8 @@ export const A2UIQuickThoughtSurface: React.FC<A2UIQuickThoughtSurfaceProps> = (
             files={host.boundaryDeedFiles ?? []}
             computingTractIds={new Set(host.boundaryComputingTractIds ?? [])}
             activeFileId={host.boundaryActiveFileId}
+            processingTuning={host.deedProcessingTuning}
+            onProcessingTuningChange={host.onDeedProcessingTuningChange}
             onProcessSelected={(tractIds) => host.onBoundaryProcessTracts?.(tractIds, summary)}
             onParseFullDeed={() => host.onBoundaryParseFullDeed?.()}
             onOpenEditor={(fileId) => host.onBoundaryOpenEditor?.(fileId)}
@@ -2223,14 +2187,14 @@ export const A2UIQuickThoughtSurface: React.FC<A2UIQuickThoughtSurfaceProps> = (
             <select
               aria-label="Linear units"
               data-no-drag
-              value={settings.linearUnit}
+              value={settings.linearUnits}
               onChange={e =>
-                setSettings(prev => ({ ...prev, linearUnit: e.target.value as LinearUnit }))
+                setSettings(prev => ({ ...prev, linearUnits: e.target.value as LinearUnit }))
               }
               className={compactInputClass}
             >
               {LINEAR_UNIT_OPTIONS.map(u => (
-                <option key={u.id} value={u.id}>
+                <option key={u.value} value={u.value}>
                   {u.label}
                 </option>
               ))}
@@ -2605,7 +2569,7 @@ export const A2UIQuickThoughtSurface: React.FC<A2UIQuickThoughtSurfaceProps> = (
                     <button
                       type="button"
                       data-no-drag
-                      onClick={() => host.onInspectCacpAgent?.(item.to)}
+                      onClick={() => host.onInspectCacpAgent?.(item.to as AgentType)}
                       className="rounded border border-white/15 bg-white/[0.04] px-1.5 py-0.5 text-[9.5px] font-semibold text-white/80 hover:bg-white/[0.08]"
                     >
                       Manifest

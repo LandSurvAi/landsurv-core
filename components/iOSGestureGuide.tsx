@@ -32,7 +32,7 @@ export const iOSGestureGuide: React.FC = () => {
     }
 
     // Check if user already installed via home screen
-    const isStandalone = window.navigator.standalone === true;
+    const isStandalone = (window.navigator as Navigator & { standalone?: boolean }).standalone === true;
     if (isStandalone) {
       return;
     }

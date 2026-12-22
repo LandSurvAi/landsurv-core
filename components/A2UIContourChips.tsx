@@ -30,6 +30,7 @@ import type {
 } from '../types.ts';
 import { CONTOUR_CHIP_META } from '../services/contourChips.ts';
 import { USGS_NATIONAL_CONTOUR_SOURCES } from '../utils/usgsNationalContours.ts';
+import { ESRI_STATE_SERVICES, getDemSourcesForState } from '../utils/esriStateServices.ts';
 import { classifyContourNonGroundPoint } from '../utils/contouring.ts';
 import { A2UIHostContext, type A2UIHostContextValue } from './A2UISurface.tsx';
 import { SectionChip } from './common/SectionChip.tsx';
@@ -530,8 +531,9 @@ const LabelsChip: React.FC<ChipBodyProps> = ({ host, settings }) => {
 };
 
 const tokenize = (value: string | undefined): Set<string> => {
-  if (!value) return new Set();
-  return new Set((value.toLowerCase().match(/[a-z0-9]+/g) ?? []).filter(token => token.length >= 2));
+  if (!value) return new Set<string>();
+  const tokens = value.toLowerCase().match(/[a-z0-9]+/g);
+  return new Set((tokens ?? []).filter((token: string) => token.length >= 2));
 };
 
 const jaccard = (left: Set<string>, right: Set<string>): number => {
@@ -760,17 +762,22 @@ const ActionsChip: React.FC<ChipBodyProps> = ({ host, settings }) => {
           className={`${BUTTON_CLASS} w-full py-2`}
         >
           <FileUp className="h-3.5 w-3.5" />
-          {isImporting ? 'Importing TIN…' : 'Import .TIN / LandXML'}
+          {isImporting ? 'Importing TIN…' : 'Import .AIT / LandXML'}
         </button>
         <button
           type="button"
           onClick={() => host.onCreateTinFromContours?.()}
-          disabled={generationCount === 0}
+          disabled={generationCount === 0 || (host.tinBoundaryCount ?? 0) === 0}
           className={`${BUTTON_CLASS} w-full py-2`}
         >
           <Plus className="h-3.5 w-3.5" />
           Create TIN from Contours
         </button>
+        {generationCount > 0 && (host.tinBoundaryCount ?? 0) === 0 && (
+          <p className="text-[9px] leading-snug text-amber-200/70">
+            Draw or select a closed inclusion boundary or AOI first — every surface is bounded.
+          </p>
+        )}
         <button
           type="button"
           onClick={() => tinSurfaces[0] && host.onExportTinSurface?.(tinSurfaces[0].id, 'landxml')}
@@ -1107,9 +1114,11 @@ const BlendChip: React.FC<ChipBodyProps> = ({ host }) => {
 const EsriChip: React.FC<ChipBodyProps> = ({ host, settings }) => {
   const [url, setUrl] = useState('');
   const [mode, setMode] = useState<'inclusion' | 'project'>('inclusion');
+  const [selectedStateAbbr, setSelectedStateAbbr] = useState('');
   const pinned = settings.esriServiceUrls ?? [];
   const isFetching = host.isFetchingEsriContours ?? false;
   const canFetch = Boolean(host.onContourFetchEsri);
+  const selectedState = ESRI_STATE_SERVICES.find(s => s.abbr === selectedStateAbbr) ?? null;
 
   const addUrl = () => {
     const value = url.trim();
@@ -1137,6 +1146,66 @@ const EsriChip: React.FC<ChipBodyProps> = ({ host, settings }) => {
         <p className="text-[9px] leading-snug text-slate-500">
           Inclusion is clipped to the active boundary; project extent uses the georeferenced point footprint.
         </p>
+      </ChipSection>
+
+      <ChipSection title="State GIS & LiDAR Clearinghouses (50 States + DC)">
+        <select
+          aria-label="Select state contour clearinghouse"
+          value={selectedStateAbbr}
+          onChange={event => setSelectedStateAbbr(event.target.value)}
+          className={INPUT_CLASS}
+        >
+          <option value="">— Select a state clearinghouse —</option>
+          {ESRI_STATE_SERVICES.map(s => (
+            <option key={s.abbr} value={s.abbr}>
+              {s.abbr} — {s.state}{s.portalShortName ? ` (${s.portalShortName})` : ''} ✓
+            </option>
+          ))}
+        </select>
+        {selectedState && (
+          <div className="space-y-1">
+            {selectedState.layers.map(layer => (
+              <div
+                key={layer.url}
+                className="flex items-center gap-2 rounded-md border border-amber-400/20 bg-amber-400/[0.04] px-2 py-1.5"
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="truncate text-[10.5px] font-medium text-amber-200">{layer.name}</div>
+                  <div className="truncate text-[9px] text-slate-500">{layer.attribution}</div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => host.onContourFetchEsri?.(layer.url, mode)}
+                  disabled={!canFetch || isFetching}
+                  className="flex-none rounded border border-amber-400/35 bg-amber-400/10 px-1.5 py-0.5 text-[9.5px] font-semibold text-amber-200 hover:border-amber-300/60 disabled:opacity-40"
+                >
+                  {isFetching ? '…' : 'Fetch'}
+                </button>
+              </div>
+            ))}
+            {getDemSourcesForState(selectedState.abbr).map(dem => (
+              <div
+                key={dem.url}
+                className="flex items-center gap-2 rounded-md border border-cyan-400/20 bg-cyan-400/[0.04] px-2 py-1.5"
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="truncate text-[10.5px] font-medium text-cyan-200">{dem.name}</div>
+                  <div className="truncate text-[9px] text-slate-500">
+                    {dem.resolutionLabel} · {settings.contourInterval}ft contours + TIN
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => host.onContourFetchEsri?.(dem.url, mode)}
+                  disabled={!canFetch || isFetching}
+                  className="flex-none rounded border border-cyan-400/35 bg-cyan-400/10 px-1.5 py-0.5 text-[9.5px] font-semibold text-cyan-200 hover:border-cyan-300/60 disabled:opacity-40"
+                >
+                  {isFetching ? '…' : 'Extract'}
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
       </ChipSection>
 
       <ChipSection title="USGS National Map (no API key)">

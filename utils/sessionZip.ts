@@ -4,6 +4,12 @@
 import JSZip from 'jszip';
 import { AgentType, SessionState, SessionSaveOptions } from '../types';
 import type { CadManagerState, CodeAlias } from '../contexts/types/CadManager.types';
+import {
+  isSceneContextDocument,
+  isSceneContextRef,
+  prepareSceneContextForSave,
+  SCENE_CONTEXT_PATH,
+} from './sceneContext';
 
 /**
  * Build the CAD Manager slice of a .lsvz manifest.
@@ -153,11 +159,44 @@ export const createSessionZip = async (
 ): Promise<Blob> => {
   const zip = new JSZip();
 
+  // Extract embedded 3D context before the manifest is serialized. The full
+  // document becomes the `scene-context.json` sibling entry; only its small
+  // ref stays in manifest.json. The caller's state is never mutated.
+  let manifestState: SessionState = sessionState;
+  let sceneContextJson: string | null = null;
+  let contextWarning: string | null = null;
+
+  if (sessionState.sceneContext) {
+    if (isSceneContextDocument(sessionState.sceneContext)) {
+      const prepared = await prepareSceneContextForSave(sessionState.sceneContext);
+      if (prepared.json && prepared.ref) {
+        sceneContextJson = prepared.json;
+        manifestState = { ...sessionState, sceneContext: prepared.ref };
+        contextWarning = prepared.warning ?? null;
+      } else {
+        manifestState = { ...sessionState, sceneContext: null };
+        contextWarning = prepared.warning ?? 'Embedded context could not be saved.';
+      }
+    } else if (!isSceneContextRef(sessionState.sceneContext)) {
+      manifestState = { ...sessionState, sceneContext: null };
+    }
+  }
+
+  if (contextWarning) {
+    manifestState = {
+      ...manifestState,
+      sessionMetadata: {
+        ...(manifestState.sessionMetadata ?? {}),
+        warnings: [...(manifestState.sessionMetadata?.warnings ?? []), contextWarning],
+      },
+    };
+  }
+
   // Write manifest. Serialize defensively so a non-serializable value (circular
   // reference, BigInt, etc.) produces a clear error instead of a cryptic failure.
   let manifestJson: string;
   try {
-    manifestJson = JSON.stringify(sessionState, null, 2);
+    manifestJson = JSON.stringify(manifestState, null, 2);
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     throw new Error(`Failed to serialize session manifest: ${detail}`);
@@ -166,9 +205,12 @@ export const createSessionZip = async (
     throw new Error('Failed to serialize session manifest: empty result.');
   }
   zip.file('manifest.json', manifestJson);
+  if (sceneContextJson !== null) {
+    zip.file(SCENE_CONTEXT_PATH, sceneContextJson);
+  }
 
   // Add all provided files, skipping anything unusable rather than throwing.
-  const usedNames = new Set<string>(['manifest.json']);
+  const usedNames = new Set<string>(['manifest.json', SCENE_CONTEXT_PATH]);
   for (const file of Array.isArray(files) ? files : []) {
     if (!file || !file.name) continue;
 

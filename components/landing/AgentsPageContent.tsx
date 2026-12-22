@@ -23,6 +23,7 @@ import {
   RoadIcon,
   StormwaterIcon,
   DirtVolumeIcon,
+  LayersIcon,
 } from '../icons';
 
 export const AgentsPageContent: React.FC = () => {
@@ -212,8 +213,8 @@ export const AgentsPageContent: React.FC = () => {
     },
     {
       type: AgentType.DIRT_VOLUME_AGENT,
-      host: 'dirtvolume',
-      name: 'Dirt Volume Agent',
+      host: 'earthworkquantities',
+      name: 'Earth Volume Agent',
       icon: DirtVolumeIcon,
       color: 'amber',
       description: 'Earthwork quantities, scenario comparison, and volume reports.',
@@ -378,6 +379,38 @@ export const AgentsPageContent: React.FC = () => {
             </div>
           );
         })}
+      </div>
+
+      {/* Planimetric capability */}
+      <div className="p-4 rounded-lg bg-cyan-950/30 border border-cyan-900/50">
+        <div className="flex flex-wrap items-start gap-3">
+          <LayersIcon className="w-10 h-10 text-cyan-400 flex-shrink-0 mt-1" />
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="font-bold text-lg text-cyan-400">Planimetric</h2>
+              <span className="rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-xs font-semibold text-amber-300">
+                In development
+              </span>
+            </div>
+            <p className="text-sm text-gray-400">
+              Aerial imagery to CAD-ready planimetric features.
+            </p>
+          </div>
+        </div>
+        <p className="mt-3 text-sm text-gray-300">
+          Extract building footprints, roads, driveways, sidewalks, and tree canopy from aerial
+          imagery, review confidence-scored candidates, regularize geometry, clean topology, and
+          export GeoJSON, GeoParquet, or DXF in the project CRS.
+        </p>
+        <a
+          href="https://planimetric.landsurv.ai"
+          target="_blank"
+          rel="noopener noreferrer"
+          className="mt-3 inline-flex items-center gap-1 text-sm font-semibold text-cyan-300 transition-colors hover:text-cyan-200"
+        >
+          Explore Planimetric
+          <span aria-hidden="true">→</span>
+        </a>
       </div>
 
       {/* Key Features */}

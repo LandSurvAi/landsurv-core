@@ -1,4 +1,5 @@
 import React, { useEffect } from 'react';
+import { LSVZ_SPEC_VERSION } from '../utils/lsvzSchema';
 
 const mainLinks = [
     { url: 'https://landsurv.ai', title: 'Main Application', description: 'The core AI-powered toolkit for surveying and civil engineering tasks.' },
@@ -7,9 +8,11 @@ const mainLinks = [
     { url: 'https://civil3d.landsurv.ai', title: 'Civil 3D Cloud Integration', description: 'Download the LandsurvConnector plugin to connect Autodesk Civil 3D to the LandSurv.ai Cloud Brain.' },
     { url: 'https://release.landsurv.ai', title: 'Release Log', description: 'See what\'s new and improved in the latest versions of the application.' },
     { url: 'https://technologies.landsurv.ai', title: 'Technologies & Licenses', description: 'View the open-source technologies that power this application.' },
-    { url: 'https://lsvz.landsurv.ai', title: '.lsvz File Format Documentation', description: 'Open-source (CC BY 4.0) spec for the AI-native survey project archive, current at v1.3.' },
+    { url: 'https://planimetric.landsurv.ai', title: 'Planimetric Feature Extraction', description: 'AI-assisted extraction of buildings, roads, driveways, sidewalks, and tree canopy from aerial imagery, with confidence review, geometry regularization, topology cleanup, and CAD/GIS export.' },
+    { url: 'https://lsvz.landsurv.ai', title: '.lsvz File Format Documentation', description: `Open-source (CC BY 4.0) spec for the AI-native survey project archive, current at v${LSVZ_SPEC_VERSION}.` },
     { url: 'https://gateway.landsurv.ai', title: 'AI Gateway & REST API', description: 'Model interfaces, MCP relay tools, JWT authorization, and boundary calculation endpoints.' },
     { url: 'https://docs.landsurv.ai', title: 'Documentation Portal', description: 'Platform guides, agent workflows, Civil 3D sync, and open-specification references.' },
+    { url: 'https://projections.landsurv.ai', title: 'Projections & NSRS 2027', description: 'SPCS2022, Pennsylvania Act 52, NATRF2022 epochs, International Feet, grid transformation, and Projection Health.' },
     { url: 'https://standards.landsurv.ai', title: 'Industry Standards & Specifications', description: 'Standards matrix spanning geodesy, data exchange, GIS, CAD, and professional practice.' },
     { url: 'https://connector-download.landsurv.ai', title: 'Civil 3D Connector Download', description: 'Download and install the LandsurvConnector plugin for Autodesk Civil 3D.' },
     { url: 'https://2026.landsurv.ai', title: '2026 Platform Review', description: 'The 2026 year-in-review for the LandSurv.ai platform, agents, and open specifications.' },
@@ -34,6 +37,8 @@ const agentLinks = [
     { url: 'https://deed.landsurv.ai', title: 'Boundary Agent (formerly Deed Reader & Plotter)', description: 'Dedicated landing page for the AI agent that interprets and plots property boundaries from deeds, CSV, and hand entry.' },
     { url: 'https://plan.landsurv.ai', title: 'Civil Plan Expert Agent', description: 'Dedicated landing page for the AI agent that analyzes multi-page PDF plans.' },
     { url: 'https://gis.landsurv.ai', title: 'GIS Agent', description: 'Dedicated landing page for the AI agent that analyzes GeoJSON files.' },
+    { url: 'https://contour.landsurv.ai', title: 'Contouring Agent', description: 'Dedicated landing page for TIN contour generation, blending, and CAD publishing workflows.' },
+    { url: 'https://profile.landsurv.ai', title: 'Profile & Cross Section Agent', description: 'Dedicated landing page for elevation profiles and cross sections along alignments and surfaces.' },
     { url: 'https://station.landsurv.ai', title: 'Stationing & CL Agent', description: 'Dedicated landing page for the AI agent that handles horizontal alignments.' },
     { url: 'https://point.landsurv.ai', title: 'Point Editor Agent', description: 'Dedicated landing page for the central hub for all coordinate data.' },
     { url: 'https://gps.landsurv.ai', title: 'GPS Rover Agent', description: 'Dedicated landing page for the AI agent that assists with field data collection and stakeout workflows.' },
@@ -43,13 +48,22 @@ const agentLinks = [
     { url: 'https://rinex.landsurv.ai', title: 'RINEX Agent', description: 'Professional GNSS data processing and analysis platform for multi-constellation satellite observation files.' },
     { url: 'https://roading.landsurv.ai', title: 'Roading Agent', description: 'One-click road drawing from survey points, plus parametric road models, profiles, cross sections, and cul-de-sac geometry.' },
     { url: 'https://stormwater.landsurv.ai', title: 'Stormwater Agent', description: 'Stormwater and drainage workflows connected to project geometry and agent context.' },
-    { url: 'https://dirtvolume.landsurv.ai', title: 'Dirt Volume Agent', description: 'Cut/fill and earthwork volume analysis from surfaces and project geometry.' },
+    { url: 'https://earthworkquantities.landsurv.ai', title: 'Earth Volume Agent', description: 'Cut/fill and earthwork volume analysis from surfaces and project geometry.' },
     { url: 'https://raw.landsurv.ai', title: 'RAW Crawler Agent', description: 'Interrogate total-station RAW files, field codes, shots, and geometry in plain language.' },
+    { url: 'https://raw-replay.landsurv.ai', title: 'Raw Replay', description: 'Replay RW5, TDS, RAW and Leica GSI field records as a synchronized 2D plan and 3D survey scene with shot-by-shot transport, equipment models, TIN terrain, a deterministic QA summary, and an explicit Add to project step.' },
     { url: 'https://dxf.landsurv.ai', title: 'DXF Analyzer Agent', description: 'Analyze CAD layers, entities, and drawing structure before drafting or export.' },
     { url: 'https://image.landsurv.ai', title: 'Image Analyzer Agent', description: 'Extract site context and visual evidence from uploaded field photographs.' },
     { url: 'https://ar.landsurv.ai', title: 'AR Field Agent', description: 'Augmented-reality field overlay for project geometry and stakeout context.' },
     { url: 'https://cadmanager.landsurv.ai', title: 'CAD Manager', description: 'Dedicated landing page for CAD description-key and standards management workflows.' },
     { url: 'https://civildrafter.landsurv.ai', title: 'Civil Drafter Agent', description: 'AI-powered drafting assistant for creating legal descriptions, plotting boundaries, and automating CAD workflows.' },
+];
+
+const localizedLinks = [
+    { url: 'https://landsurv.ai/ar/', title: 'Arabic Landing Pages', description: 'Arabic-language entry point covering Dubai coordinates, coordinate conversion, survey plans, and the student toolkit.' },
+    { url: 'https://landsurv.ai/ar/dubai-coordinates', title: 'Dubai Coordinates', description: 'Arabic guide to Dubai Local TM (EPSG:3997) and coordinate handling for submissions.' },
+    { url: 'https://landsurv.ai/ar/coordinate-conversion', title: 'Coordinate Conversion', description: 'Arabic guide to converting between WGS84, UTM, and local Dubai grids.' },
+    { url: 'https://landsurv.ai/ar/survey-plan', title: 'Survey Plan', description: 'Arabic guide to preparing survey plans and boundary deliverables.' },
+    { url: 'https://landsurv.ai/ar/student-toolkit', title: 'Student Toolkit', description: 'Arabic learning resources and free CAD tools for surveying students.' },
 ];
 
 
@@ -124,10 +138,17 @@ export const SitemapPageContent: React.FC = () => {
                 </div>
             </section>
 
-            <section>
+            <section className="mb-8">
                 <h3 className="text-xl font-semibold text-gray-100 mb-3 light-theme:text-gray-800">Agent Landing Pages</h3>
                 <div className="space-y-4">
                     {agentLinks.map(link => <LinkCard key={link.url} link={link} />)}
+                </div>
+            </section>
+
+            <section>
+                <h3 className="text-xl font-semibold text-gray-100 mb-3 light-theme:text-gray-800">Localized Pages</h3>
+                <div className="space-y-4">
+                    {localizedLinks.map(link => <LinkCard key={link.url} link={link} />)}
                 </div>
             </section>
         </>

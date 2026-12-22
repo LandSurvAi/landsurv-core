@@ -1,5 +1,5 @@
 import Drawing from 'dxf-writer';
-import { DEFAULT_PARCEL_LABEL_FORMATTER, type SurveyPoint, type SurveyLine, type Centerline, type CenterlinePI, type Settings, type DxfExportOptions, type PointSymbol, type CustomSymbol, type ContourLabel, type ParcelCadTextStyle, type ParcelLabel, type ParcelLabelFormatter, type AnnotationCategoryStyle, type AnnotationDimension, type CanvasHatch } from '../types.ts';
+import { DEFAULT_PARCEL_LABEL_FORMATTER, type SurveyPoint, type SurveyLine, type Centerline, type CenterlinePI, type Settings, type DxfExportOptions, type PointSymbol, type CustomSymbol, type ContourLabel, type ParcelCadTextStyle, type ParcelLabel, type ParcelLabelFormatter, type AnnotationCategoryStyle, type AnnotationDimension, type CanvasHatch, type MapAreaLabel } from '../types.ts';
 import { getHatchByName, type HatchDefinition } from '../services/hatchLibrary.ts';
 import { buildSymbolMatchers, resolveSymbol } from './symbolResolver.ts';
 import { extractSymbolCadPrimitives, drawPrimitivesToDxfWriter } from './symbolCadPrimitives.ts';
@@ -16,6 +16,9 @@ import {
     calculateCurveData,
     calculateAngularDimensionGeometry,
 } from './dimensionGeometry.ts';
+import { resolveArcGeometry, type ArcGeometry } from './offsetGeometry.ts';
+import { isPennDotStandard, resolvePennDotCode } from '../services/pennDotStandard.ts';
+import type { StandardDefinition } from '../contexts/types/CadManager.types.ts';
 
 // A robust check for finite numbers.
 const isFiniteNumber = (val: any): val is number => typeof val === 'number' && isFinite(val);
@@ -119,6 +122,88 @@ const ensureLayer = (
     if (knownLayers.has(layerName)) return;
     d.addLayer(layerName, Drawing.ACI.WHITE, resolveLineType(d, knownLineTypes, fallbackLineType));
     knownLayers.add(layerName);
+};
+
+// ── PennDOT preset mapping (DXF) ────────────────────────────────────────────
+// Legal boundary: only public PennDOT preset data that the user fetched or
+// uploaded is used. Nothing is bundled, and non-PennDOT exports are unchanged.
+
+const XDATA_APP_NAME = 'LANDSURV_AI';
+
+const parseTrueColor = (rgb: string | undefined): number | null => {
+    if (!rgb) return null;
+    const match = /^#?([0-9a-fA-F]{6})$/.exec(rgb.trim());
+    if (!match) return null;
+    return parseInt(match[1], 16);
+};
+
+const cleanXDataValue = (value: string): string =>
+    (value ?? '').replace(/[\r\n]+/g, ' ').trim().slice(0, 255) || '-';
+
+interface DxfPennDotResolution {
+    mapped: boolean;
+    code: string;
+    cell: string;
+    pointLayer: string;
+    lineLayer: string;
+    linetype: string;
+}
+
+const resolveDxfPennDot = (
+    standard: StandardDefinition,
+    aliases: Record<string, string>,
+    codeByEntityId: Record<string, string> | undefined,
+    entityId: string | undefined,
+    rawCode: string | undefined,
+): DxfPennDotResolution => {
+    const override = entityId ? codeByEntityId?.[entityId] : undefined;
+    const raw = (override ?? rawCode ?? '').trim();
+    const resolved = resolvePennDotCode(standard, raw, { aliases });
+    if (resolved.mapped) {
+        return {
+            mapped: true,
+            code: resolved.code,
+            cell: resolved.cell,
+            pointLayer: resolved.pointLayer,
+            lineLayer: resolved.lineLayer,
+            linetype: resolved.linetype,
+        };
+    }
+    return { mapped: false, code: raw, cell: '-', pointLayer: '-', lineLayer: '-', linetype: 'CONTINUOUS' };
+};
+
+const pennDotXDataValues = (
+    resolution: DxfPennDotResolution,
+    sourceId: string,
+    standard: StandardDefinition,
+): string[] => {
+    const meta = standard.pennDotMeta;
+    const marker = `PENNDOT|${standard.version ?? 'unknown'}|${standard.source ?? 'unknown'}${meta?.retrievedAt ? `|${meta.retrievedAt}` : ''}`;
+    return [
+        cleanXDataValue(resolution.code),
+        cleanXDataValue(resolution.cell),
+        cleanXDataValue(sourceId),
+        cleanXDataValue(marker),
+    ];
+};
+
+/**
+ * Append XDATA (group 1001 app name + group 1000 strings) to the last shape
+ * drawn on a layer. dxf-writer has no XDATA API, so the shape's tags() writer
+ * is wrapped; the pairs are written at the end of the entity record.
+ */
+const attachXDataToLastShape = (d: Drawing, layerName: string, values: string[]) => {
+    const layers = (d as unknown as { layers?: Record<string, { shapes?: Array<{ tags?: (manager: unknown) => void }> }> }).layers;
+    const shapes = layers?.[layerName]?.shapes;
+    const shape = shapes && shapes.length > 0 ? shapes[shapes.length - 1] : null;
+    if (!shape || typeof shape.tags !== 'function') return;
+    const originalTags = shape.tags.bind(shape);
+    shape.tags = (manager: unknown) => {
+        originalTags(manager);
+        const tags = manager as { push: (code: number, value: string | number) => void };
+        tags.push(1001, XDATA_APP_NAME);
+        for (const value of values) tags.push(1000, value);
+    };
 };
 
 // ── Handle allocation ───────────────────────────────────────────────────────
@@ -549,6 +634,70 @@ function parcelLabelsToRawMText(
     return out;
 }
 
+const areaLabelLayer = (label: MapAreaLabel): string =>
+    normalizeLayerName(
+        label.layer,
+        label.category === 'flood-zones' ? 'FEMA_FLOOD_LABELS' : 'SOIL_MAP_UNIT_LABELS',
+    );
+
+/**
+ * SSURGO soil-map-unit / FEMA zone centroid annotations as MTEXT, so the
+ * exported drawing carries the same labels the canvas shows (soil symbols like
+ * BaB or Cy). Styling follows the shared annotation-category settings.
+ */
+function areaLabelsToRawMText(
+    areaLabels: MapAreaLabel[],
+    textHeight: number,
+    annotationCategories: AnnotationCategoryStyle[],
+    parcelCadTextStyles: ParcelCadTextStyle[],
+    handles: HandleAllocator,
+): string {
+    let out = '';
+    const escLine = (s: string) => s.replace(/\\/g, '\\\\').replace(/\{/g, '\\{').replace(/\}/g, '\\}').trim();
+    const sanitizeFont = (name: string | undefined): string => (name ?? '').replace(/[{};]/g, '').trim();
+
+    for (const label of areaLabels) {
+        if (label.visible === false) continue;
+        if (!isFiniteNumber(label.x) || !isFiniteNumber(label.y)) continue;
+
+        const category = annotationCategories.find(entry => entry.id === label.category);
+        const textStyle = resolveAnnotationCategoryTextStyle(category, parcelCadTextStyles);
+        if (!textStyle.visible) continue;
+
+        const lines = label.lines
+            .map(line => applyAnnotationTextCase(line, textStyle.textCase))
+            .filter(line => line.trim().length > 0);
+        if (lines.length === 0) continue;
+
+        const handleHex = handles.next();
+        const textCore = lines.map(escLine).join('\\P');
+        const fontName = sanitizeFont(textStyle.fontFamily);
+        const italicFlag = textStyle.fontItalic ? 1 : 0;
+        const boldFlag = textStyle.fontBold ? 1 : 0;
+        const text = fontName ? `{\\f${fontName}|b${boldFlag}|i${italicFlag};${textCore}}` : textCore;
+        const rotation = isFiniteNumber(label.angle) ? label.angle : 0;
+        const height = textHeight * (isFiniteNumber(textStyle.scale) && textStyle.scale > 0 ? textStyle.scale : 1);
+
+        out += `0\nMTEXT\n`;
+        out += `5\n${handleHex}\n`;
+        out += `100\nAcDbEntity\n`;
+        out += `8\n${areaLabelLayer(label)}\n`;
+        out += `100\nAcDbMText\n`;
+        out += `10\n${label.x.toFixed(4)}\n20\n${label.y.toFixed(4)}\n30\n0.0000\n`;
+        out += `40\n${Math.max(0.1, height).toFixed(4)}\n`;
+        out += `41\n0.0000\n`;
+        out += `71\n5\n`; // middle center attachment
+        out += `72\n1\n`; // left-to-right text flow
+        out += `50\n${rotation.toFixed(4)}\n`;
+        out += `73\n2\n`; // line spacing style: exact
+        out += `44\n${textStyle.lineSpacing.toFixed(3)}\n`;
+        out += `7\nSTANDARD\n`;
+        out += mtextValueTags(text);
+    }
+
+    return out;
+}
+
 type DxfTextStyleOverride = {
     fontFamily?: string;
     fontBold?: boolean;
@@ -604,6 +753,9 @@ function convertTextEntitiesToMText(
             ? `{\\f${fontName}|b${boldFlag}|i${italicFlag};${textCore}}`
             : textCore;
         const lineSpacing = clampLineSpacing(layerStyle?.lineSpacing);
+        // Preserve trailing XDATA (feature-code attributes) across TEXT → MTEXT.
+        const xdataStart = block.findIndex((code, index) => index % 2 === 0 && code === '1001');
+        const xdata = xdataStart >= 0 ? block.slice(xdataStart) : [];
 
         return [
             '0', 'MTEXT',
@@ -623,6 +775,7 @@ function convertTextEntitiesToMText(
             '44', lineSpacing.toFixed(3),
             '7', style,
             ...mtextValueTagArray(textWithFormatting),
+            ...xdata,
         ];
     };
 
@@ -647,6 +800,95 @@ function convertTextEntitiesToMText(
     return output.join('\n');
 }
 
+
+// ── Line curves (arcs) ──────────────────────────────────────────────────────
+// A curve SurveyLine stores a radius, arc length and direction; a tangent
+// bearing is optional and its text format varies between deeds. Resolving the
+// geometry must therefore go through resolveArcGeometry() — the same resolver
+// the canvas renderer, hit-testing, offset and hatch tracing use — instead of
+// requiring a tangent bearing and re-parsing it here.
+
+type DxfPoint2D = { x: number; y: number };
+
+const isCurveLine = (line: SurveyLine): boolean => Boolean(line.isCurve) && !line.isCircle;
+
+const resolveLineArc = (line: SurveyLine, p1: DxfPoint2D, p2: DxfPoint2D): ArcGeometry | null => {
+    const radius = Number(line.curveRadius);
+    const arcLength = Number(line.arcLength);
+    if (!Number.isFinite(radius) || radius <= 0) return null;
+    if (!Number.isFinite(arcLength) || arcLength <= 0) return null;
+    return resolveArcGeometry(p1, p2, {
+        radius,
+        arcLength,
+        center: line.circleCenter ? { x: line.circleCenter.x, y: line.circleCenter.y } : undefined,
+        curveDirection: line.curveDirection,
+        tangentBearing: line.tangentBearing,
+        chordBearing: line.chordBearing,
+        bearing: line.bearing,
+    });
+};
+
+export type DxfCurveIssueReason = 'curve-parameters-missing' | 'arc-geometry-unresolved';
+
+export interface DxfCurveIssue {
+    from: string;
+    to: string;
+    layer: string;
+    reason: DxfCurveIssueReason;
+    detail: string;
+}
+
+/**
+ * Lists curve segments that will NOT reach CAD as arcs. generateDxf() falls
+ * back to a straight chord for these, so callers can warn the user instead of
+ * silently shipping a drawing whose curves changed shape.
+ */
+export function collectDxfCurveIssues(lines: SurveyLine[], points: SurveyPoint[] = []): DxfCurveIssue[] {
+    const pointMap = new Map<string, DxfPoint2D>();
+    for (const p of points) {
+        if (isFiniteNumber(p.easting) && isFiniteNumber(p.northing)) {
+            pointMap.set(p.pointNumber, { x: p.easting, y: p.northing });
+        }
+    }
+
+    const issues: DxfCurveIssue[] = [];
+    for (const line of lines) {
+        if (!isCurveLine(line)) continue;
+        if (line.type?.startsWith('contour')) continue;
+        if (line.type === 'steep-slope' || line.type === 'steep-slope-preview') continue;
+
+        const fromPt = pointMap.get(line.from)
+            ?? (line.fromPt ? { x: line.fromPt.x, y: line.fromPt.y } : null);
+        const toPt = pointMap.get(line.to)
+            ?? (line.toPt ? { x: line.toPt.x, y: line.toPt.y } : null);
+        if (!fromPt || !toPt) continue;
+
+        const layer = normalizeLayerName(line.layer, 'LINES');
+        const radius = Number(line.curveRadius);
+        const arcLength = Number(line.arcLength);
+        if (!Number.isFinite(radius) || radius <= 0 || !Number.isFinite(arcLength) || arcLength <= 0) {
+            issues.push({
+                from: line.from,
+                to: line.to,
+                layer,
+                reason: 'curve-parameters-missing',
+                detail: `radius=${line.curveRadius ?? 'missing'} arcLength=${line.arcLength ?? 'missing'}`,
+            });
+            continue;
+        }
+        if (!resolveLineArc(line, fromPt, toPt)) {
+            issues.push({
+                from: line.from,
+                to: line.to,
+                layer,
+                reason: 'arc-geometry-unresolved',
+                detail: `radius=${radius} arcLength=${arcLength}`,
+            });
+        }
+    }
+    return issues;
+}
+
 export function generateDxf(
     points: SurveyPoint[],
     lines: SurveyLine[],
@@ -663,9 +905,14 @@ export function generateDxf(
     hatches: CanvasHatch[] = [],
     customHatches: HatchDefinition[] = [],
     annotationMode: BearingDistanceMode = 'both',
+    areaLabels: MapAreaLabel[] = [],
 ): string {
     const { coordinatePrecision } = settings;
     const { includePoints, includeLines, includeCenterlines, pointScale, steepSlopeFillStyle = 'solid' } = options;
+    const pennDotConfig = options.pennDot;
+    const pennDotStandard = pennDotConfig && isPennDotStandard(pennDotConfig.standard) ? pennDotConfig.standard : null;
+    const pennDotAliases = pennDotConfig?.aliases ?? {};
+    const pennDotCodeOverrides = pennDotConfig?.codeByEntityId;
 
     const d = new Drawing();
 
@@ -704,13 +951,49 @@ export function generateDxf(
         'DIMENSIONS',
         'DISCLAIMER',
     ]);
-    
+
+    if (pennDotStandard) {
+        // Define template linetypes before any layer references them.
+        for (const lt of pennDotStandard.linetypes ?? []) {
+            const name = sanitizeSymbolName(lt.name, '').toUpperCase();
+            if (!name || knownLineTypes.has(name)) continue;
+            const pattern = Array.isArray(lt.pattern) ? lt.pattern.filter(isFiniteNumber) : [];
+            d.addLineType(name, (lt.description || name).replace(/[\r\n]+/g, ' '), pattern);
+            knownLineTypes.add(name);
+        }
+        // Register template layers with their colour, RGB and linetype.
+        for (const layerDef of pennDotStandard.layers ?? []) {
+            const name = sanitizeSymbolName(layerDef.name, '');
+            if (!name || knownLayers.has(name)) continue;
+            const aci = typeof layerDef.color === 'number' && Number.isFinite(layerDef.color) && layerDef.color >= 1 && layerDef.color <= 255
+                ? Math.round(layerDef.color)
+                : Drawing.ACI.WHITE;
+            const lt = resolveLineType(d, knownLineTypes, layerDef.lineType);
+            d.addLayer(name, aci, lt);
+            const trueColor = parseTrueColor(layerDef.colorRgb);
+            if (trueColor !== null) {
+                const layer = (d as unknown as { layers?: Record<string, { setTrueColor?: (color: number) => void }> }).layers?.[name];
+                layer?.setTrueColor?.(trueColor);
+            }
+            knownLayers.add(name);
+        }
+        // Register PennDOT cell names as DXF block definitions.
+        const blocks = (d as unknown as { blocks?: Record<string, unknown> }).blocks;
+        for (const codeDef of pennDotStandard.codes ?? []) {
+            const cellRaw = typeof codeDef.symbol === 'string' ? codeDef.symbol.trim() : '';
+            if (!cellRaw || cellRaw === '-') continue;
+            const cellName = sanitizeSymbolName(cellRaw, '');
+            if (!cellName || (blocks && blocks[cellName])) continue;
+            (d as unknown as { addBlock?: (name: string) => void }).addBlock?.(cellName);
+        }
+    }
+
     const baseTextHeight = 2.5 * pointScale;
 
-    const pointMap = new Map<string, { x: number; y: number; z: number; desc?: string; labelOffset?: { x: number; y: number }; symbol?: PointSymbol; layer?: string }>();
+    const pointMap = new Map<string, { x: number; y: number; z: number; desc?: string; featureCode?: string; labelOffset?: { x: number; y: number }; symbol?: PointSymbol; layer?: string }>();
     points.forEach(p => {
         if (isFiniteNumber(p.easting) && isFiniteNumber(p.northing)) {
-            pointMap.set(p.pointNumber, { x: p.easting, y: p.northing, z: isFiniteNumber(p.elevation) ? p.elevation! : 0, desc: p.description, labelOffset: p.labelOffset, symbol: p.symbol, layer: p.layer });
+            pointMap.set(p.pointNumber, { x: p.easting, y: p.northing, z: isFiniteNumber(p.elevation) ? p.elevation! : 0, desc: p.description, featureCode: p.featureCode, labelOffset: p.labelOffset, symbol: p.symbol, layer: p.layer });
         }
     });
 
@@ -728,9 +1011,17 @@ export function generateDxf(
         const symbolMatchers = activeCustomSymbols.length > 0 ? buildSymbolMatchers(activeCustomSymbols) : [];
 
         pointMap.forEach((p, pn) => {
-            const pointLayer = normalizeLayerName(p.layer, 'POINTS');
-            ensureLayer(d, knownLayers, knownLineTypes, pointLayer);
+            const pointResolution = pennDotStandard
+                ? resolveDxfPennDot(pennDotStandard, pennDotAliases, pennDotCodeOverrides, pn, p.featureCode || p.desc || '')
+                : null;
+            const pointLayer = pointResolution?.mapped && pointResolution.pointLayer !== '-'
+                ? normalizeLayerName(pointResolution.pointLayer, normalizeLayerName(p.layer, 'POINTS'))
+                : normalizeLayerName(p.layer, 'POINTS');
+            ensureLayer(d, knownLayers, knownLineTypes, pointLayer, pointResolution?.mapped ? pointResolution.linetype : 'CONTINUOUS');
             d.setActiveLayer(pointLayer);
+            const pointXData = pennDotStandard && pointResolution
+                ? pennDotXDataValues(pointResolution, pn, pennDotStandard)
+                : null;
             
             let symbolDrawn = false;
             if (activeCustomSymbols.length > 0 && p.desc && settings.showPointSymbols !== false) {
@@ -789,6 +1080,7 @@ export function generateDxf(
             if (!symbolDrawn) {
                  d.drawPoint(p.x, p.y);
             }
+            if (pointXData) attachXDataToLastShape(d, pointLayer, pointXData);
 
             const labelOffsetX = p.labelOffset ? p.labelOffset.x * pointScale : baseTextHeight / 2;
             const labelOffsetY = p.labelOffset ? p.labelOffset.y * pointScale : baseTextHeight / 2;
@@ -796,17 +1088,20 @@ export function generateDxf(
             // Point Number
             d.setActiveLayer('POINT_NUMBERS');
             d.drawText(p.x + labelOffsetX, p.y + labelOffsetY + baseTextHeight, baseTextHeight, 0, pn);
+            if (pointXData) attachXDataToLastShape(d, 'POINT_NUMBERS', pointXData);
 
             // Elevation
             if (isFiniteNumber(p.z)) {
                 d.setActiveLayer('POINT_ELEVATIONS');
                 d.drawText(p.x + labelOffsetX, p.y + labelOffsetY, baseTextHeight, 0, p.z.toFixed(coordinatePrecision));
+                if (pointXData) attachXDataToLastShape(d, 'POINT_ELEVATIONS', pointXData);
             }
 
             // Description
             if (p.desc) {
                 d.setActiveLayer('POINT_DESCRIPTIONS');
                 d.drawText(p.x + labelOffsetX, p.y + labelOffsetY - baseTextHeight, baseTextHeight, 0, p.desc);
+                if (pointXData) attachXDataToLastShape(d, 'POINT_DESCRIPTIONS', pointXData);
             }
         });
     }
@@ -838,11 +1133,13 @@ export function generateDxf(
             });
         }
 
-        lines.forEach(line => {
+        lines.forEach((line, lineIndex) => {
             // Contour lines are handled separately as joined 3D polylines below
             if (line.type?.startsWith('contour')) return;
             // Steep-slope filled triangles are emitted as raw DXF entities below.
-            if (line.type === 'steep-slope' && line.fillPath && line.fillPath.length >= 3) return;
+            // The pre-cull overlay is a screen-only comparison aid and never exports.
+            if ((line.type === 'steep-slope' || line.type === 'steep-slope-preview') && line.fillPath && line.fillPath.length >= 3) return;
+            if (line.type === 'steep-slope-preview') return;
 
             const p1 = pointMap.get(line.from);
             const p2 = pointMap.get(line.to);
@@ -851,9 +1148,19 @@ export function generateDxf(
             const toPt = p2 ? { x: p2.x, y: p2.y } : (line.toPt ? { x: line.toPt.x, y: line.toPt.y } : null);
 
             if (fromPt && toPt) {
-                const lineLayer = normalizeLayerName(line.layer, 'LINES');
-                ensureLayer(d, knownLayers, knownLineTypes, lineLayer, line.lineType || 'CONTINUOUS');
+                const lineEntityId = line.id || `line:${lineIndex}`;
+                const lineResolution = pennDotStandard
+                    ? resolveDxfPennDot(pennDotStandard, pennDotAliases, pennDotCodeOverrides, line.id, line.featureCode ?? line.layer ?? '')
+                    : null;
+                const lineLayer = lineResolution?.mapped && lineResolution.lineLayer !== '-'
+                    ? normalizeLayerName(lineResolution.lineLayer, normalizeLayerName(line.layer, 'LINES'))
+                    : normalizeLayerName(line.layer, 'LINES');
+                const lineFallbackType = lineResolution?.mapped && lineResolution.linetype ? lineResolution.linetype : (line.lineType || 'CONTINUOUS');
+                ensureLayer(d, knownLayers, knownLineTypes, lineLayer, lineFallbackType);
                 d.setActiveLayer(lineLayer);
+                const lineXData = pennDotStandard && lineResolution
+                    ? pennDotXDataValues(lineResolution, lineEntityId, pennDotStandard)
+                    : null;
 
                 // Check if this is a full circle entity
                 if (line.isCircle && line.curveRadius) {
@@ -861,80 +1168,50 @@ export function generateDxf(
                     if (center) {
                         d.drawCircle(center.x, center.y, line.curveRadius);
                     }
-                } else if (line.isCurve && line.curveRadius && line.arcLength && line.tangentBearing) {
-                    // Check if this is a curve line (from the Boundary Agent)
-                    // Parse the tangent bearing to get the direction
-                    const parseBearing = (bearing: string): number => {
-                        const match = bearing.match(/([NS])\s*(\d+)°(\d+)'(\d+)"?\s*([EW])/);
-                        if (!match) return 0;
-                        const [, ns, deg, min, sec, ew] = match;
-                        let angle = parseInt(deg) + parseInt(min) / 60 + parseInt(sec) / 3600;
-                        
-                        // Convert to azimuth (0° = North, clockwise)
-                        if (ns === 'N' && ew === 'E') {
-                            // NE quadrant: azimuth = angle
-                        } else if (ns === 'S' && ew === 'E') {
-                            // SE quadrant: azimuth = 180 - angle
-                            angle = 180 - angle;
-                        } else if (ns === 'S' && ew === 'W') {
-                            // SW quadrant: azimuth = 180 + angle
-                            angle = 180 + angle;
-                        } else if (ns === 'N' && ew === 'W') {
-                            // NW quadrant: azimuth = 360 - angle
-                            angle = 360 - angle;
-                        }
-                        return angle;
-                    };
+                } else if (isCurveLine(line)) {
+                    // Curves carry a radius, arc length and direction; a tangent
+                    // bearing is optional. Resolving the arc here — rather than
+                    // requiring a parseable tangent bearing — keeps curves from
+                    // silently degrading into straight chords on export.
+                    const arc = resolveLineArc(line, fromPt, toPt);
+                    if (arc) {
+                        // DXF ARC entities always sweep counter-clockwise from
+                        // group 50 to group 51. A right-hand (clockwise) curve is
+                        // the same arc read from its end point, so swap the angles.
+                        let startAngleDeg = arc.startAngle * 180 / Math.PI;
+                        let endAngleDeg = arc.endAngle * 180 / Math.PI;
+                        if (!arc.isLeftCurve) [startAngleDeg, endAngleDeg] = [endAngleDeg, startAngleDeg];
 
-                    const tangentAzimuth = parseBearing(line.tangentBearing);
-                    const tangentAngle = (90 - tangentAzimuth) * Math.PI / 180; // Convert to math angle (CCW from East)
-                    
-                    const radius = line.curveRadius;
-                    const arcLength = line.arcLength;
-                    const centralAngle = arcLength / radius; // in radians
-                    
-                    // Calculate center offset angle (perpendicular to tangent, to the right for right curves)
-                    const centerOffsetAngle = tangentAngle - Math.PI / 2; // 90° clockwise from tangent
-                    
-                    // Calculate center point
-                    const centerX = fromPt.x + radius * Math.cos(centerOffsetAngle);
-                    const centerY = fromPt.y + radius * Math.sin(centerOffsetAngle);
-                    
-                    // Calculate start and end angles for the arc
-                    const startAngle = Math.atan2(fromPt.y - centerY, fromPt.x - centerX);
-                    const endAngle = startAngle - centralAngle; // Clockwise sweep (negative for right curves)
-                    
-                    // Convert to degrees for DXF
-                    let startAngleDeg = startAngle * 180 / Math.PI;
-                    let endAngleDeg = endAngle * 180 / Math.PI;
-                    
-                    // DXF arcs are always CCW, so swap for clockwise curves
-                    [startAngleDeg, endAngleDeg] = [endAngleDeg, startAngleDeg];
-                    
-                    d.drawArc(centerX, centerY, radius, startAngleDeg, endAngleDeg);
-                    
-                    // Add curve annotations — boundary linework only.
-                    if (isBoundaryAnnotationLine(line)) {
-                        d.setActiveLayer('LINE_ANNOTATIONS');
-                        const midAngle = (startAngle + endAngle) / 2;
-                        const annotDistance = radius * 1.3;
-                        const annotX = centerX + annotDistance * Math.cos(midAngle);
-                        const annotY = centerY + annotDistance * Math.sin(midAngle);
-                        const curveLabel = annotationMode === 'bearing'
-                            ? line.tangentBearing
-                            : `R=${line.curveRadius}' L=${line.arcLength}'`;
-                        d.drawText(
-                            annotX,
-                            annotY,
-                            lineAnnotationTextHeight,
-                            0,
-                            applyAnnotationTextCase(curveLabel, boundaryTextStyle.textCase),
-                        );
+                        d.drawArc(arc.center.x, arc.center.y, arc.radius, startAngleDeg, endAngleDeg);
+
+                        // Add curve annotations — boundary linework only.
+                        if (isBoundaryAnnotationLine(line)) {
+                            d.setActiveLayer('LINE_ANNOTATIONS');
+                            const midAngle = (arc.startAngle + arc.endAngle) / 2;
+                            const annotDistance = arc.radius * 1.3;
+                            const annotX = arc.center.x + annotDistance * Math.cos(midAngle);
+                            const annotY = arc.center.y + annotDistance * Math.sin(midAngle);
+                            const curveLabel = annotationMode === 'bearing' && line.tangentBearing
+                                ? line.tangentBearing
+                                : `R=${line.curveRadius}' L=${line.arcLength}'`;
+                            d.drawText(
+                                annotX,
+                                annotY,
+                                lineAnnotationTextHeight,
+                                0,
+                                applyAnnotationTextCase(curveLabel, boundaryTextStyle.textCase),
+                            );
+                        }
+                    } else {
+                        // Present the segment, but let collectDxfCurveIssues()
+                        // report that its curve could not be resolved.
+                        d.drawLine(fromPt.x, fromPt.y, toPt.x, toPt.y);
                     }
                 } else {
                     // Regular straight line
                     d.drawLine(fromPt.x, fromPt.y, toPt.x, toPt.y);
                 }
+                if (lineXData) attachXDataToLastShape(d, lineLayer, lineXData);
 
                 if (isBoundaryAnnotationLine(line) && line.bearing && line.distance && fromPt && toPt && !line.isCurve) {
                     d.setActiveLayer('LINE_ANNOTATIONS');
@@ -1092,6 +1369,33 @@ export function generateDxf(
     }
     d.drawText(disclaimerX, disclaimerY, baseTextHeight * 1.5, 0, "Generated by LandSurv.ai - Professional Review Required");
 
+    // Extended provenance text on the DISCLAIMER layer (only when the new
+    // review/PennDOT metadata is present, so legacy output stays identical).
+    const disclaimerMetadataLines: string[] = [];
+    const ack = options.ack;
+    if (ack?.acknowledged) {
+        disclaimerMetadataLines.push(
+            `Human review acknowledged: ${ack.acknowledgedAt ?? 'time not recorded'} (tool ${ack.toolVersion ?? 'unknown'}, file ${ack.fileName ?? options.fileName})`,
+        );
+        disclaimerMetadataLines.push(
+            'A licensed professional will review this exported output. This file is not a sealed or stamped deliverable.',
+        );
+    }
+    if (pennDotStandard) {
+        const meta = pennDotStandard.pennDotMeta;
+        disclaimerMetadataLines.push(
+            `PennDOT standard: ${pennDotStandard.name} v${pennDotStandard.version ?? 'unknown'} (${pennDotStandard.source ?? 'unknown'}${meta?.sourceUrl ? `; ${meta.sourceUrl}` : ''})`,
+        );
+        if (meta?.retrievedAt) disclaimerMetadataLines.push(`PennDOT retrieved: ${meta.retrievedAt}`);
+        if (meta?.draft) disclaimerMetadataLines.push('PennDOT source is a draft publication.');
+    }
+    if (options.projectName) disclaimerMetadataLines.push(`Project: ${options.projectName}`);
+    if (options.projectionLabel) disclaimerMetadataLines.push(`CRS: ${options.projectionLabel}`);
+    disclaimerMetadataLines.forEach((text, index) => {
+        d.setActiveLayer('DISCLAIMER');
+        d.drawText(disclaimerX, disclaimerY - baseTextHeight * 1.2 * (index + 1), baseTextHeight * 0.8, 0, text);
+    });
+
     // ── Inject joined 3D contour polylines into the ENTITIES section ─────────
     // dxf-writer only writes 2D entities; contours need Z (elevation group 38)
     // and should be continuous polylines rather than individual 2-point lines.
@@ -1114,6 +1418,13 @@ export function generateDxf(
         hatches.forEach(h => {
             if (!h.hidden) {
                 ensureLayer(d, knownLayers, knownLineTypes, normalizeLayerName(h.layer, 'HATCH'));
+            }
+        });
+    }
+    if (areaLabels.length > 0) {
+        areaLabels.forEach(label => {
+            if (label.visible !== false) {
+                ensureLayer(d, knownLayers, knownLineTypes, areaLabelLayer(label));
             }
         });
     }
@@ -1153,6 +1464,9 @@ export function generateDxf(
     }
     if (parcelLabels.length > 0) {
         rawEntities += parcelLabelsToRawMText(parcelLabels, baseTextHeight * 0.8, parcelLabelFormatter, parcelCadTextStyles, propertyOwnerCategory, handles);
+    }
+    if (areaLabels.length > 0) {
+        rawEntities += areaLabelsToRawMText(areaLabels, baseTextHeight, annotationCategories, parcelCadTextStyles, handles);
     }
 
     let result = baseDxf;

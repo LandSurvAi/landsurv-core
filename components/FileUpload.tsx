@@ -2,8 +2,7 @@
 
 import React, { useState, useCallback } from 'react';
 import { BrainCircuitIcon } from './icons.tsx';
-import { UploadShell, UploadPanel, UploadDropzone, UploadGhostButton } from './UploadShell.tsx';
-import { exampleFileContent, exampleFileName } from '../assets/example.raw.ts';
+import { UploadShell, UploadPanel, UploadDropzone } from './UploadShell.tsx';
 import { useErrorReporter } from '../contexts/AppStateContext';
 
 interface FileUploadProps {
@@ -67,10 +66,6 @@ const FileUpload: React.FC<FileUploadProps> = ({ onFileUploaded, onGoBack, backB
     document.getElementById('file-input')?.click();
   };
 
-  const handleLoadExample = useCallback(() => {
-    onFileUploaded(exampleFileContent, exampleFileName);
-  }, [onFileUploaded]);
-
   return (
     <UploadShell
       icon={BrainCircuitIcon}
@@ -96,10 +91,6 @@ const FileUpload: React.FC<FileUploadProps> = ({ onFileUploaded, onGoBack, backB
           hint="RW5 · TDS / Survey Pro · legacy RAW · GSI · TXT"
         />
       </UploadPanel>
-
-      <div className="flex justify-center">
-        <UploadGhostButton onClick={handleLoadExample}>Load an example raw file</UploadGhostButton>
-      </div>
     </UploadShell>
   );
 };

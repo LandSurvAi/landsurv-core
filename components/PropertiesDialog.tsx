@@ -45,6 +45,8 @@ export interface PropertiesDialogProps {
   onSelectAll: () => void;
   onClearSelection: () => void;
   onConvertToBoundary?: (lines: SurveyLine[]) => void;
+  /** Convert the selected linework into one managed inclusion boundary. */
+  onConvertToInclusion?: (lines: SurveyLine[]) => void;
   /** Live GIS features whose generated linework is selected. */
   gisFeatures?: GisFeature[];
   /** Parcel summaries matched to selected parcel linework by parcel id. */
@@ -121,6 +123,7 @@ export const PropertiesDialog: React.FC<PropertiesDialogProps> = ({
   onSelectAll,
   onClearSelection,
   onConvertToBoundary,
+  onConvertToInclusion,
   gisFeatures = [],
   parcelSummaries = [],
 }) => {
@@ -513,6 +516,16 @@ export const PropertiesDialog: React.FC<PropertiesDialogProps> = ({
                 className="w-full rounded-md bg-amber-700 px-2 py-1.5 text-[11px] font-medium text-white hover:bg-amber-600"
               >
                 Convert to Boundary ({count})
+              </button>
+            )}
+
+            {onConvertToInclusion && (
+              <button
+                type="button"
+                onClick={() => onConvertToInclusion(selected)}
+                className="w-full rounded-md bg-emerald-700 px-2 py-1.5 text-[11px] font-medium text-white hover:bg-emerald-600"
+              >
+                Convert to Inclusion ({count})
               </button>
             )}
 

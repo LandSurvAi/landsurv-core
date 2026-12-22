@@ -12,7 +12,9 @@ import { ClaudeChat } from "./claudeChat.ts";
 import { OpenAICompatibleChat, type OpenAICompatibleProvider } from "./openAICompatibleChat.ts";
 import { AnthropicDirectChat } from "./anthropicChat.ts";
 import { getProviderApiKey } from "./providerKeys.ts";
-import { getGemini3Config, buildVertexGenerationConfig } from "./gemini3Config.ts";
+import { getGemini3Config, buildVertexGenerationConfig, clampThinkingLevelForModel } from "./gemini3Config.ts";
+import { getEffectiveCivilDrafterTuning } from "./civilDrafterContextConfig.ts";
+import { getEffectiveDeedProcessingTuning } from "./deedProcessingTuning.ts";
 import { agentRegistry } from "./AgentRegistry.ts";
 import { isExperimentalAgentEnabled } from "../utils/experimentalAgents.ts";
 import { interAgentComm } from "./InterAgentCommunication.ts";
@@ -22,13 +24,15 @@ import { findCompetingBearingAlternatives, type ClosureBearingAlternative } from
 import { isOssBuild } from "../utils/ossMode.ts";
 import { bearingDistancePreferenceInstruction } from "./annotationPreferences.ts";
 import { buildAiOutputLanguageInstruction } from "../utils/aiOutputLanguage.ts";
+import { buildPublicSiteInstruction } from "../backend/src/shared/publicSiteKnowledge";
 
 /**
  * Returns true for models that are only available via the Vertex AI backend proxy
- * (e.g. Gemini 3.x preview models that the public v1beta endpoint does not serve).
+ * (e.g. Gemini 3.x/4.x preview models and Gemini Helium that the public v1beta
+ * endpoint does not serve).
  */
 export const isVertexOnlyModel = (model: string): boolean => (
-  /^gemini-[34](\.|-)/.test(model)
+  /^gemini-(?:[34](?:\.|-)|helium$)/.test(model)
 );
 export const isClaudeModel = (model: string): boolean => model.startsWith('claude-');
 
@@ -39,11 +43,13 @@ export const isOpenAIModel = (model: string): boolean => /^(gpt-|o\d|chatgpt-)/i
 export const isGrokModel = (model: string): boolean => /^grok-/i.test(model);
 
 export const AUTO_FAST_MODEL = 'gemini-3.5-flash-lite';
-/** Standard reasoning model for normal Auto routing and Gemini fallbacks. */
-export const DEFAULT_GEMINI_MODEL = 'gemini-4-hydrogen';
-/** Model pinned when the user selects the High Thinking command-bar mode.
- *  Its own reasoning defaults to Fast; High Thinking is opt-in in Settings. */
-export const DEFAULT_HIGH_THINKING_GEMINI_MODEL = 'gemini-4-carbon';
+/** Main runner model for normal Auto routing, Gemini fallbacks, and the
+ *  default High Thinking command-bar mode. */
+export const DEFAULT_GEMINI_MODEL = 'gemini-4-neon';
+/** Fast standard model: LSAI's Auto runner, always at MEDIUM thinking. */
+export const HELIUM_GEMINI_MODEL = 'gemini-helium';
+/** Model pinned when the user selects the High Thinking command-bar mode. */
+export const DEFAULT_HIGH_THINKING_GEMINI_MODEL = DEFAULT_GEMINI_MODEL;
 export const DIRECT_FALLBACK_MODEL = 'gemini-2.5-flash';
 const resolveDirectGenerateModel = (requestedModel?: string | null): string => {
   if (!requestedModel || requestedModel === 'auto') return DIRECT_FALLBACK_MODEL;
@@ -51,7 +57,7 @@ const resolveDirectGenerateModel = (requestedModel?: string | null): string => {
     ? DIRECT_FALLBACK_MODEL
     : requestedModel;
 };
-export const AUTO_HIGH_THINKING_MODELS = [DEFAULT_HIGH_THINKING_GEMINI_MODEL, 'gemini-4-argon', DEFAULT_GEMINI_MODEL, 'gemini-3.8-flash', 'gemini-3.7-flash', 'claude-sonnet-5', 'claude-opus-5', 'claude-fable-5'] as const;
+export const AUTO_HIGH_THINKING_MODELS = [DEFAULT_HIGH_THINKING_GEMINI_MODEL, HELIUM_GEMINI_MODEL, 'gemini-4-carbon', 'gemini-4-argon', 'gemini-3.8-flash', 'gemini-3.7-flash', 'claude-sonnet-5', 'claude-opus-5', 'claude-fable-5'] as const;
 export const STANDARDS_COMPLIANCE_MODEL = DEFAULT_GEMINI_MODEL;
 
 type ChatStreamArgs = { message: string | Array<Part | { text: string }> };
@@ -130,7 +136,7 @@ class LocalVertexFallbackChat {
 }
 
 const AUTO_COMPLEX_AGENTS = new Set<AgentType>([
-  // Civil Drafter routes to the standard reasoning model (Hydrogen) so users
+  // Civil Drafter routes to the main reasoning model (Neon) so users
   // can steer it with the Gemini controls and the UI reflects the selected
   // model. To avoid the large-drawing truncation bug (native thinking tokens
   // eating the output budget), startGeminiChat caps the Civil Drafter's thinking
@@ -139,7 +145,7 @@ const AUTO_COMPLEX_AGENTS = new Set<AgentType>([
   AgentType.CIVIL_DRAFTER,
   AgentType.DEED_READER,
   AgentType.CIVIL_PLAN_EXPERT,
-  AgentType.LSVZ_AGENT,
+  AgentType.LSVZ_AGENT, // Auto-routed to Helium via AUTO_MODEL_OVERRIDES.
   AgentType.ZONING_AGENT,
   AgentType.TITLE_SEARCH,
   AgentType.COGO_AGENT,
@@ -147,13 +153,15 @@ const AUTO_COMPLEX_AGENTS = new Set<AgentType>([
   AgentType.ROADING_AGENT,
 ]);
 
-// FIX: Adhere to guidelines by using process.env.API_KEY and removing apiKey parameter.
-// FIX: Corrected return type and constructor to use 'GoogleGenAI'.
-// NOTE: API_KEY is injected at build time by Vite from the GEMINI_API_KEY env var (set in Dockerfile)
-// When deploying, use: gcloud builds submit --config=cloudbuild.yaml
-// which passes the API key as a build argument to Docker
+// No API key is injected at build time. Requests use a user-provided key,
+// or go through the backend proxy that holds the server key.
 const getAi = (userApiKey?: string): GoogleGenAI => {
-    if (!userApiKey) {
+    const resolvedKey =
+      userApiKey?.trim()
+      || getProviderApiKey('google')?.trim()
+      || (typeof localStorage !== 'undefined' ? localStorage.getItem('landsurv_service_key')?.trim() : '')
+      || '';
+    if (!resolvedKey) {
       // Free tier: no user key and no demo key. Route through the backend proxy,
       // which uses the server's GOOGLE_API_KEY (mounted from Secret Manager), so
       // the 5 free deeds and closure investigations on their previews work
@@ -161,22 +169,14 @@ const getAi = (userApiKey?: string): GoogleGenAI => {
       if (isOssBuild()) {
         throw new Error("A Gemini API key is required. Click this warning to add your Google Gemini API key.");
       }
-      // Local dev usually supplies its key as GEMINI_API_KEY in the root .env,
-      // which vite.config injects as process.env.API_KEY. The local backend may
-      // not have a server key configured, so use the developer's key directly
-      // instead of dead-ending every free-tier call on the demo proxy.
-      const buildTimeKey = String(process.env.API_KEY ?? '').trim();
-      if (isLocalhostRuntime() && buildTimeKey) {
-        return new GoogleGenAI({ apiKey: buildTimeKey });
-      }
       return new ProxyGoogleGenAI('') as unknown as GoogleGenAI;
     }
     // Demo-key users (`lsa_...`) don't have a real Gemini key — route through
     // the backend proxy which uses the server's GOOGLE_API_KEY on their behalf.
-    if (isDemoApiKey(userApiKey)) {
-        return new ProxyGoogleGenAI(userApiKey) as unknown as GoogleGenAI;
+    if (isDemoApiKey(resolvedKey)) {
+        return new ProxyGoogleGenAI(resolvedKey) as unknown as GoogleGenAI;
     }
-    return new GoogleGenAI({ apiKey: userApiKey });
+    return new GoogleGenAI({ apiKey: resolvedKey });
 }
 
 // FUTURE GEMINI: This is the MOST CRITICAL part of the prompt engineering.
@@ -388,6 +388,10 @@ const baseInstruction = `You are LandSurvAI, a specialized AI assistant for land
 // ---------------------------------------------------------------------------
 export const buildPeerManifestText = (selfAgent: AgentType, settings?: Settings): string => {
     try {
+        const promptMode = getEffectiveCivilDrafterTuning().cacpPromptMode;
+        if (promptMode === 'off' && settings?.forceAgent !== selfAgent) {
+            return '';
+        }
         const experimentalRoadingEnabled = isExperimentalAgentEnabled(AgentType.ROADING_AGENT);
         const enabled = agentRegistry.listCacpEnabled()
             .filter((manifest) => isExperimentalAgentEnabled(manifest.agent));
@@ -402,6 +406,9 @@ export const buildPeerManifestText = (selfAgent: AgentType, settings?: Settings)
                 const kindTag = s.type === 'action' ? '[ACTION]' : '[QUERY]';
                 return `  - **${s.id}** ${kindTag} — ${s.description} (inputs: ${inputs})`;
             }).join('\n');
+
+        const formatSkillsCompact = (skills: typeof enabled[number]['skills']) =>
+            skills.map(s => `${s.id}${s.type === 'action' ? '[A]' : '[Q]'}`).join(', ');
 
         const selfSection = selfManifest && selfManifest.skills.length > 0
             ? `### Your Own Deterministic Skills (${selfManifest.displayName} — invoke via \`askPeer\` to execute deterministically instead of computing/mutating in prose)\n${formatSkills(selfManifest.skills)}\n\n`
@@ -423,9 +430,16 @@ The operator has pinned this conversation to **${selfManifest?.displayName ?? se
 ${selfSection}`;
         }
 
+        // In compact mode, non-orchestrator specialists get a dense one-line
+        // skill directory per peer (~70% fewer prompt tokens) while LSVZ_AGENT
+        // and 'full' mode receive complete descriptions and input schemas.
+        const useCompactPeers = promptMode === 'compact' && selfAgent !== AgentType.LSVZ_AGENT;
         const peerSections = peers.map(m => {
+            if (useCompactPeers) {
+                return `### ${m.displayName} (${m.agent}): ${formatSkillsCompact(m.skills)}`;
+            }
             return `### ${m.displayName} (${m.agent})\n${formatSkills(m.skills)}`;
-        }).join('\n\n');
+        }).join(useCompactPeers ? '\n' : '\n\n');
 
         // Include any recently-cached peer answers so an agent can reuse them
         // verbatim without re-asking. This is the autonomy unlock: the Boundary
@@ -499,35 +513,13 @@ The app will reply with matching facts on the next turn.${kbBlock}
 5. If no peer owns the skill you need and no fact exists, say so plainly and explain what the user must provide.
 6. **BUILDING / STRUCTURE DRAWING — ALWAYS DELEGATE.** If the user says ANYTHING like "draw the buildings", "draw structures", "draw building footprints", "plot buildings", "autodraw the buildings", "show building outlines", or if you are devising an autodraw plan that includes structures, you MUST emit \`{ "askPeer": { "skillId": "structures_draw_footprints", "payload": {}, "reason": "User wants building footprints drawn" } }\`. The **Structures Agent** is the SOLE owner of all building/footprint drawing. Do NOT attempt to generate building linework yourself.
 7. **SHRINKWRAP / CONVEX-HULL — ALWAYS DELEGATE TO COGO.** If the user says ANYTHING like "shrinkwrap", "wrap the site", "wrap the points", "outline the project", "draw a hull / boundary hull / convex hull", emit \`{ "askPeer": { "skillId": "cogo_shrinkwrap", "payload": {}, "reason": "User requested a shrinkwrap." } }\` (or include \`payload.pointNumbers\` for a subset). The **COGO Agent** is the SOLE owner of shrinkwrap drawing — the host application draws the inclusion-typed polyline automatically when COGO's response arrives. **After the COGO Agent has returned a shrinkwrap result (you will see it in RECENTLY OBTAINED INFORMATION), DO NOT emit any \`"lines": [...]\` array echoing those segments, DO NOT redraw the hull yourself, and DO NOT paste the raw line-segment JSON into chat.** Simply acknowledge that the shrinkwrap was drawn (vertex count, layer) and stop. Any \`lines\` whose layer is \`L-SURV-SHRINKWRAP\` or whose \`polylineId\` is \`convex-hull\`/starts with \`shrinkwrap_\` will be discarded by the app.
-${settings?.enableGeoAiDrafting ? `8. **DRIVEWAYS & SITE FEATURES — MANDATORY CLARIFYING QUESTION (CRITICAL):**
-When the user asks to "draw the driveway", "draw driveways", "trace driveway", or "draw driveway for this property", and has NOT yet selected a methodology in this conversation:
-YOU MUST NOT DRAW, AND YOU MUST NOT CALL askPeer YET!
-YOU MUST ASK THIS CLARIFYING QUESTION WITH THESE 3 CLICKABLE OPTIONS:
-\`\`\`json
-{
-  "question": "I can draft this feature using field-collected survey points, aerial imagery, or a synthesized combination. How would you like me to proceed?",
-  "options": [
-    "Synthesize Survey Points & Imagery (Recommended)",
-    "Use Survey Points Only",
-    "Use Aerial Imagery Only"
-  ]
-}
-\`\`\`
-Stop immediately and wait for the user to select an option!
-
-ONCE THE USER SELECTS AN OPTION (or when the user explicitly asks to synthesize a driveway):
-- **If the user chooses "Synthesize Survey Points & Imagery (Recommended)":**
-  Delegate via CACP to synthesize the curved driveway with entrance bell flares (driveway only — never attach a road corridor to this call):
-  \`{ "askPeer": { "skillId": "geo_extract_features", "payload": { "featureType": "driveway", "targetLayer": "L-DRIVEWAY" }, "reason": "Synthesize driveway from survey control and imagery" } }\`
-- **If the user chooses "Use Aerial Imagery Only" (or asks for driveway only):**
-  Delegate via CACP:
-  \`{ "askPeer": { "skillId": "geo_extract_features", "payload": { "featureType": "driveway", "targetLayer": "L-DRIVEWAY" }, "reason": "Extract driveway corridor" } }\`
-- **Roads are NOT drawn by this skill.** Any request to draw, synthesize, trace, or design a road, street, centerline, corridor, or right-of-way belongs to the Roading Agent:
-  Existing-road drawing from survey shots goes to the Roading Agent via roading_synthesize_existing, with no baseline or parameters required. Road models go via \`roading_design_corridor\`, which requires an existing Stationing & CL baseline. Never call \`geo_extract_*\` for a road request, and never invent a ROW width.
-- **If the user chooses "Use Survey Points Only":**
-  Connect only field survey points matching feature descriptions (DW, DRV, EP, EDGE) into chains. If no DW/EP points exist, report which points exist (e.g. Point 1 TSPK SET, Point 2 TSPK SET) and ask if they'd like to synthesize.
-The host application deterministically queries OpenStreetMap building footprints and survey control shots to draft exact driveway linework with smooth curves and bell return fillets. Road corridors are owned by the Roading Agent.` : `8. **DRIVEWAYS & SITE FEATURE VECTORIZATION (SamGeo) — DELEGATE.** If the user asks to "draw the driveways", "draw driveways", "trace driveways", "extract parking", "trace driveway for this property", or extract aerial/orthophoto site features, emit \`{ "askPeer": { "skillId": "geo_extract_features", "payload": { "featureType": "driveway", "targetLayer": "L-DRIVEWAY" }, "reason": "User requested driveway feature extraction from aerial imagery" } }\`. The host application and Geospatial AI engine extract the vector polygons and place them directly onto the canvas. After the result returns, confirm the outcome in one natural sentence and do NOT emit duplicate linework.
-9. **ROAD CENTERLINE EXTRACTION (SAM-Road) — NOT A ROAD-DRAWING WORKFLOW.** Use \`geo_extract_roads\` only when the user explicitly asks to extract or trace centerlines / the road network from imagery. Any request to draw, synthesize, or design the road itself belongs to the Roading Agent under rule 10. `}
+8. **NO AERIAL SYNTHESIS — SURVEY POINTS ONLY + GOOGLE MAPS SANITY CHECK ONLY.**
+Aerial feature synthesis / tracing (\`geo_extract_features\`, \`geo_extract_roads\`, \`featureTraces\`) is **DISABLED**. NEVER call \`geo_extract_features\` or \`geo_extract_roads\`, NEVER offer "Synthesize Survey Points & Imagery" or "Use Aerial Imagery Only" options, and NEVER trace or invent coordinates from aerial images.
+- Draft roads, driveways, parking lots, curbs, and site linework **ONLY from field-collected survey points**.
+- Keep **public roads** strictly separate from **private parking lots & driveways** even when both use \`EP\` / \`SWL\` codes.
+- Use Google Maps aerial imagery **strictly as a fast visual sanity check** (confirming whether a road continues, whether an intersection was missed, or whether a line doesn't belong).
+- If the loaded survey points are too sparse or tangled to draw a clean feature, **draw nothing** for that feature and tell the user plainly rather than outputting a mess.
+9. **ROAD CENTERLINE / CORRIDOR SCOPE.** Never call \`geo_extract_roads\` or synthesize roads from imagery. ${experimentalRoadingEnabled ? 'Existing-road and proposed-corridor workflows belong to the Roading Agent under rule 10.' : 'Draw roads directly from survey points under rule 10.'}
 ${selfAgent === AgentType.ROADING_AGENT
   ? `10. **ROADS, STREETS, CORRIDORS & ROW — YOU OWN EXISTING-ROAD DRAWING AND PARAMETRIC MODELS.** Draw an existing road directly from loaded survey shots with roading_synthesize_existing; no baseline and no required parameters. For a saved parametric road model, use roading_design_corridor, which requires an existing Stationing & CL Centerline baseline; if none exists, ask the user to draw or import one first and never manufacture a baseline from points, OSM, imagery, or bounds. Use \`roading_design_corridor\` to build the saved parametric model, \`roading_generate_profile_and_sections\` for profiles/cross-sections, and \`roading_add_culdesac_or_fillet\` for terminus/tie-in features. Never invent a ROW width.`
   : experimentalRoadingEnabled
@@ -643,6 +635,9 @@ When generating DXF output, your goal is to produce linework that looks like it 
     }
     
     const agentInstruction = getAgentSpecificInstruction(agentType, settings);
+    const publicSiteInstruction = agentType === AgentType.LSVZ_AGENT
+        ? `\n\n${buildPublicSiteInstruction()}`
+        : '';
 
     // CACP peer manifest — appended for every CACP-enabled agent so each
     // agent knows what its peers can do and can delegate autonomously.
@@ -654,7 +649,7 @@ When generating DXF output, your goal is to produce linework that looks like it 
       ? `\n\n**PROJECT CAD LAYER STANDARD (Single Source of Truth)**\n${cadLayerContext}\n\nALWAYS assign the \`layer\` property to every point and line you generate using the table above.`
       : '';
 
-    return `${baseInstruction}\n\n${agentInstruction}\n\n${peerManifest}\n\n${trainingInstruction}\n\n${draftingStyleInstruction}\n\n${contextInstruction}\n\n${uncertaintyInstruction}\n\n${layerContextInstruction}\n\n${responseFormattingInstruction}\n\n${buildAiOutputLanguageInstruction(settings.aiOutputLanguage)}`;
+    return `${baseInstruction}\n\n${agentInstruction}${publicSiteInstruction}\n\n${peerManifest}\n\n${trainingInstruction}\n\n${draftingStyleInstruction}\n\n${contextInstruction}\n\n${uncertaintyInstruction}\n\n${layerContextInstruction}\n\n${responseFormattingInstruction}\n\n${buildAiOutputLanguageInstruction(settings.aiOutputLanguage)}`;
 };
 
 const buildStationingPreferenceInstruction = (settings?: Settings): string => {
@@ -696,49 +691,27 @@ const getAgentSpecificInstruction = (agentType: AgentType, settings?: Settings):
             const isGeoAiDrafting = settings?.enableGeoAiDrafting === true
                 && settings?.forceAgent !== AgentType.CIVIL_DRAFTER;
             const roadingExperimentalEnabled = isExperimentalAgentEnabled(AgentType.ROADING_AGENT);
-            const geoAiPromptHeader = (isGeoAiDrafting ? `
-**#0 CRITICAL METHODOLOGY RULE — DRIVEWAYS & SITE FEATURES:**
-When the user asks to "draw the driveway", "trace driveway", or draft any site feature, AND has not yet specified a methodology (Points vs Imagery vs Synthesize):
-DO NOT DRAW ANYTHING YET! DO NOT invent fake points or lines!
-YOU MUST STOP AND ASK THIS CLARIFYING QUESTION WITH 3 CLICKABLE OPTIONS:
-\`\`\`json
-{
-  "question": "I can draft this feature using field-collected survey points, aerial imagery, or a synthesized combination. How would you like me to proceed?",
-  "options": [
-    "Synthesize Survey Points & Imagery (Recommended)",
-    "Use Survey Points Only",
-    "Use Aerial Imagery Only"
-  ]
-}
-\`\`\`
-
-**#0B IRRELEVANT POINT DISCRIMINATION (SURVEY CONTROL & BOUNDARIES ARE NOT ROADS!):**
-Survey point databases routinely contain boundary pins, traverse control, monuments, trees, and utilities that have NOTHING to do with roads or driveways:
-- **Boundary & Control Codes (IRRELEVANT TO ROADS/DRIVEWAYS)**: TSPK (transit spike), SPK, PK, MAG, IP (iron pipe), IR (iron rod), PIN, MON (monument), REBAR, RB, COR (corner), CALC, CP, CTRL, TRAV, BM, TBM.
-- **Road Corridor Codes**: EP (edge of pavement), EOP, EDGE, PAV, ROAD, CURB, TC, BC, TBC, GUTTER, FL, FLOW, CL, CTR, DEP (curb depression / lowered curb at an ADA ramp — a curb shot, not a ditch).
-- **Driveway Codes**: DW, DRV, DRIVE, DRWY, APRON.
+            const pointCodeDiscriminationRule = `
+**#0B POINT CODE DISCRIMINATION & FEATURE-SCOPE DISCIPLINE (CRITICAL — ALWAYS APPLIES):**
+Draw ONLY the feature(s) the user requested. Survey point databases routinely contain embankment breaklines, boundary pins, traverse control, trees, and utilities that have NOTHING to do with roads or driveways:
+- **Embankment / Bank / Slope Codes (NEVER ROADS OR DRIVEWAYS!):** TB (top of bank), TBI, TOB, BB (bottom of bank), BBI, BOB, TOE (toe of slope), EW (edge of water), DITCH, SWALE. These are earthwork/topographic embankments and stream banks — NEVER conflate TB or BB with edges of road (EP/EOP) or edges of driveway (DW/DRV), and NEVER draw TB/BB chains when asked to draw a road or driveway!
+- **Boundary & Control Codes (NEVER ROADS OR DRIVEWAYS!):** TSPK (transit spike), SPK, PK, MAG, IP (iron pipe), IR (iron rod), PIN, MON (monument), REBAR, RB, COR (corner), CALC, CP, CTRL, TRAV, BM, TBM.
+- **Road Corridor Codes:** EP (edge of pavement), EOP, EDGE, PAV, PVMT, ROAD, CURB, TC, BC, TBC, GUTTER, DEP (curb depression at an ADA ramp — a curb shot, not a ditch), SHLD (shoulder), DYL, DBL, WL, SWL, and CL/CTR (centerline — ordering reference only unless centerline is explicitly requested).
+- **Driveway Codes:** DW, DRV, DRIVE, DRWY, DRW, APRON.
 
 STRICT DISCRIMINATION RULES:
-1. NEVER treat boundary monuments (IP FD RB) or traverse control spikes (TSPK SET) as road centerline or road edge points!
-2. NEVER connect TSPK SET or IP FD RB into a road corridor!
-3. NEVER invent fictitious road points (such as RD-CL1..RD-CL6, 9..20) between boundary or control markers!
-4. If "Use Survey Points Only" is chosen and NO points with road codes (EP, CL, EDGE, CURB, DEP) exist in the database, DO NOT FABRICATE POINTS! Inform the user:
-   "No field-collected survey shots with road codes (EP, CL, EDGE, CURB) were found in your point database. Loaded points 1 & 2 (TSPK SET) and 2000 & 2001 (IP FD RB) are boundary/traverse control, not road pavement." and provide options: ["Synthesize Survey Points & Imagery (Recommended)", "Use Aerial Imagery Only"].
-
-**#0C SPATIAL DRIVEWAY EXTRACTION & ROAD DRAFTING:**
-To ensure surveyor-grade precision and prevent false hallucinations, NEVER guess raw coordinate numbers in JSON!
-Always delegate to the CACP specialist that owns the feature via \`askPeer\`:
-- When a driveway is requested:
-  \`{ "askPeer": { "skillId": "geo_extract_features", "payload": { "featureType": "driveway", "targetLayer": "L-DRIVEWAY" }, "reason": "Synthesize driveway corridor" } }\`
-- When a PROPOSED road, street, corridor, or right-of-way is requested (design, typical section, profile, cul-de-sac, widening):
-  Delegate the proposed design to the Roading Agent with \`roading_design_corridor\` (or \`roading_add_culdesac_or_fillet\`); the model requires an existing Stationing & CL baseline. Never invent a ROW width — omit it and the Roading Agent draws immediately without ROW lines.
-- **EXISTING ROAD:** ${roadingExperimentalEnabled ? 'delegate to the Roading Agent with roading_synthesize_existing — no baseline or parameters required. Do NOT draft it yourself.' : 'when the road/street already exists and field shots or OSM ways describe it, draft it YOURSELF with chains and run the #0E multi-take review.'} Do NOT call \`geo_extract_features\` or \`geo_extract_roads\` for an existing road. Those paths bypass this turn's host retake loop and are the paths that produce gappy, crossing corridor lines.
-- Never combine a road and a driveway into one \`geo_extract_features\` call.
-The host application queries authoritative OpenStreetMap ways, building footprints, and survey control shots to draft driveway linework with smooth Catmull-Rom spline curves and entrance bell return fillets.
-` : `
-**DEFAULT DRAFTING MODE (DIRECTLY FROM SURVEY POINTS):**
-By default, draft site linework (driveways, boundaries, alignments, curbs, utilities) directly from the field-collected survey points provided in the project context.${roadingExperimentalEnabled ? ' Delegate road requests to the Roading Agent.' : ' Roads can be drafted directly when Roading is disabled.'} Do not ask to use background imagery or prompt for methodology unless experimental Geospatial AI drafting is explicitly enabled in Settings. Connect points matching feature codes (DW, DRV, EP, ER, CL, EDGE, CURB) into clean, non-crossing chains.
-`) + (!roadingExperimentalEnabled ? `
+1. When asked to draw a road, connect ONLY road/curb/paint codes. NEVER include TB, BB, TOB, BOB, TOE, boundary pins (IP/IR/MON), or control spikes (TSPK/BM) in road or driveway linework.
+2. NEVER draw unrequested features on a road-only or driveway-only turn (do not also chain TB/BB embankments, breaklines, buildings, or fences unless asked).
+3. NEVER invent fictitious road points (such as RD-CL1..RD-CL6) between unrelated markers. If no road-coded shots exist when drafting from points only, state what codes exist instead of substituting TB/BB or control shots.
+`;
+            const geoAiPromptHeader = (`
+**SURVEY-POINTS-ONLY DRAFTING MODE (NO AERIAL SYNTHESIS):**
+Draft all site linework (roads, driveways, parking lots, curbs, sidewalks, breaklines, fences) **strictly from field-collected survey points** loaded in the project.${roadingExperimentalEnabled ? ' Delegate road requests to the Roading Agent.' : ' Roads can be drafted directly when Roading is disabled.'}
+- **NO AERIAL SYNTHESIS:** Aerial vectorization/synthesis (\`geo_extract_features\`, \`geo_extract_roads\`, \`featureTraces\`) is DISABLED. Never ask "Survey Points vs Imagery vs Synthesize" and never trace or invent coordinates from aerial imagery.
+- **GOOGLE MAPS SANITY CHECK ONLY:** If a Google Maps image is attached, use it ONLY as a visual sanity check (to confirm road extent, intersections, or whether a line belongs) — every drafted segment MUST connect real survey points.
+- **ROADS ≠ PARKING LOTS / DRIVEWAYS:** Even when both use \`EP\` or \`SWL\` codes, keep public road corridors strictly separate from building-adjacent parking lots and driveways. Never slice through surveyed buildings (\`HOUSE\`, \`BLDG\`, \`SHED\`) or cross \`DYL\`/\`CL\` spines.
+- **DRAW NOTHING RATHER THAN A MESS:** If points are too sparse, ambiguous, or tangled to produce clean non-crossing linework, leave them undrawn and tell the user clearly.
+${pointCodeDiscriminationRule}`) + (!roadingExperimentalEnabled ? `
 **#0 ROADING DISABLED — OVERRIDE:** The Roading Agent is experimental and disabled in this workspace. Ignore any earlier instruction to delegate roads, streets, corridors, or ROW to it. Draw road linework yourself from the field survey points using the Civil Drafter chains engine, and do not emit roading_* skills.
 ` : '');
 
@@ -787,7 +760,7 @@ A surveyor normally shoots **EP** (edge of pavement) plus **WL** or **SWL** (sin
 - A breakline needs at least two shots on the same code. If a code has only one shot, do not connect it to a different code to force a line — report that chain as absent and say why.
 - The host orders each chain along its own axis and splits it only at gaps no crew would have observed in one line. Do not pre-split, re-order, or "smooth" it yourself.
 
-**SURVEYOR'S EYE — NAME THE BREAKLINE CHAINS THAT EXIST AND THE ONES THAT DON'T:**
+**VISUAL QA — NAME THE BREAKLINE CHAINS THAT EXIST AND THE ONES THAT DON'T:**
 Read the \`---BEGIN BREAKLINE CHAIN INVENTORY---\` block (when present) before drafting, then state the picture in one or two sentences. Say which chains the shots support (e.g. "left TB, right TB, and a lower BB bench") and which coded shots cannot make a chain, and why:
 - only one shot on that code — no direction or length;
 - shots are isolated by gaps larger than the code's own spacing;
@@ -986,45 +959,11 @@ You understand that surveyors often collect points in a pattern that doesn't ref
      - Trace the full perimeter of the parking apron / court in front of the house and garage!
    - DO NOT guess arbitrary coordinates or draw a narrow straight horizontal runway that ignores the house and parking apron.
 
-${isGeoAiDrafting ? `   **B. ASKING METHODOLOGY: SURVEY POINTS VS. IMAGERY VS. SYNTHESIZE:**
-   When the user asks to "draw the driveway", "draw the road", "draw road and driveway", or similar site linework, AND the user has not explicitly specified which data source to use:
-   - Check if the project has survey points and/or background aerial imagery.
-   - If both or any survey data exists, YOU MUST ASK A CLARIFYING QUESTION WITH 3 CLICKABLE OPTIONS before drawing:
-   \`\`\`json
-   {
-     "question": "I can draft this feature using field-collected survey points, aerial imagery, or a synthesized combination. How would you like me to proceed?",
-     "options": [
-       "Synthesize Survey Points & Imagery (Recommended)",
-       "Use Survey Points Only",
-       "Use Aerial Imagery Only"
-     ]
-   }
-   \`\`\`
-
-   **C. EXECUTING EACH SELECTION:**
-   1. **"Synthesize Survey Points & Imagery (Recommended)" (OR when the user asks to synthesize):**
-      - This is the surveyor-grade workflow. Field survey shots provide exact ground-truth control coordinates and elevations (e.g. at the road entrance, property boundary, or near the house/garage).
-      - The aerial imagery provides the continuous visual curve, width, and parking apron outline between the surveyed points.
-      - You can delegate via CACP:
-        \`{ "askPeer": { "skillId": "geo_extract_features", "payload": { "featureType": "driveway", "targetLayer": "L-DRIVEWAY" }, "reason": "Synthesize driveway from survey points and imagery" } }\`
-        OR emit \`featureTrace\` tracing the pavement from the road to the garage.
-      - The host application automatically snaps the linework to your physical survey points (snapping to shots like TSPK SET, EP, DW, DRV), inherits their exact coordinates and elevations, and interpolates elevations along the feature line!
-      - Confirm to the user: "Synthesized driveway linework anchoring to your field survey points and tracing visual pavement contours on layer L-DRIVEWAY."
-
-   2. **"Use Survey Points Only":**
-      - Inspect your project context for survey points.
-      - If survey points matching driveway/road descriptions (\`DW\`, \`DRV\`, \`EP\`, \`EDGE\`, \`CURB\`) exist:
-        Emit \`chains\` connecting those survey points into parallel non-crossing polylines.
-      - If NO field-collected driveway survey shots exist in the point list:
-        Politely explain: "No field-collected survey shots with driveway codes (DW, DRV, EP) were found in your point database. Would you like me to trace it from Aerial Imagery or Synthesize with the nearest control points?" with options: [\`"Synthesize Survey Points & Imagery (Recommended)"\`, \`"Use Aerial Imagery Only"\`].
-
-   3. **"Use Aerial Imagery Only":**
-      - Visual tracing purely from imagery without snapping to points.
-      - Delegate via CACP \`geo_extract_features\` or emit \`featureTrace\` tracing the pavement surface on \`L-DRIVEWAY\`.` : `   **B. DRAFTING DIRECTLY FROM SURVEY POINTS (DEFAULT):**
-   Draft site features (roads, driveways, curbs, easements) directly from the field survey points loaded in the project. Connect survey points matching feature codes (DW, DRV, EP, ER, CL, EDGE, CURB) into clean, non-crossing chains. Do NOT ask clarifying methodology questions or prompt for background imagery unless experimental Geospatial AI drafting is enabled in Settings.`}
+   **B. DRAFTING STRICTLY FROM SURVEY POINTS (NO AERIAL SYNTHESIS):**
+   Draft site features (roads, driveways, parking lots, curbs, sidewalks) strictly from the field survey points loaded in the project. Connect survey points matching the requested feature codes into clean, non-crossing chains while keeping public road corridors separate from building-adjacent parking lots and driveways. NEVER trace, synthesize, or invent coordinates from aerial imagery — use any attached Google Maps image strictly as a visual sanity check. If the points for a requested feature are missing or too tangled to draw cleanly, draw nothing and explain why.
 
    **D. MULTIPLE FEATURES & AMBIGUITY:**
-   If multiple distinct driveways are visible (e.g. main front drive vs. rear service lane), clarify with concise options before drafting. Once determined, proceed immediately.
+   If multiple distinct features or corridors are ambiguous, clarify with concise options before drafting.
 
 **EXAMPLE - ROAD WITH EP POINTS:**
 If you have EP points: 1001, 1002, 1003 on the north edge and 1010, 1011, 1012 on the south edge:
@@ -1032,70 +971,21 @@ If you have EP points: 1001, 1002, 1003 on the north edge and 1010, 1011, 1012 o
 - Line 2: 1010 → 1011 → 1012 (south edge)
 - WRONG: 1001 → 1010 → 1002 → 1011 (this crosses!)
 
-**JSON OUTPUT FORMAT - CRITICAL FOR CANVAS RENDERING:**
-When you generate linework, your JSON MUST include BOTH a \`points\` array AND a \`lines\` array. The points array is REQUIRED for the canvas to render anything - without it, lines will not display.
+**JSON OUTPUT FORMAT (CONSISTENT WITH #1 ABOVE):**
+- **Primary format — \`chains\`**: When connecting existing survey points, emit a \`chains\` array referencing existing \`pointNumbers\` by string ID and do **NOT** re-emit existing points in a \`points\` array. The host looks up every existing point's coordinates automatically and orders each chain deterministically.
+- **When to include \`points\`**: Include a \`points\` array ONLY for genuinely NEW points you computed (width-coded offsets, curve interpolations, PDF coordinate-table extractions, or fully-defined geometric figures with no existing shots). Never invent fictitious points across open ground.
+- **When to include \`lines\`**: Use explicit \`lines\` (with \`from\`, \`to\`, \`layer\`, \`polylineId\`) only for individual segments or horizontal curves (\`isCurve: true\`, \`bulgePoint\`).
+- **No aerial tracing**: Do NOT emit \`featureTraces\` or call \`geo_extract_features\` / \`geo_extract_roads\`.
 
-\`\`\`json
-{
-  "points": [
-    {
-      "pointNumber": "1001",
-      "northing": 5000.00,
-      "easting": 5000.00,
-      "elevation": 100.00,
-      "description": "EP"
-    },
-    {
-      "pointNumber": "1002",
-      "northing": 5050.00,
-      "easting": 5010.00,
-      "elevation": 100.50,
-      "description": "EP"
-    }
-  ],
-  "lines": [
-    {
-      "from": "1001",
-      "to": "1002",
-      "layer": "L-EDGE-PAVEMENT",
-      "polylineId": "road-north-edge"
-    },
-    {
-      "from": "1002",
-      "to": "1003",
-      "layer": "L-EDGE-PAVEMENT",
-      "polylineId": "road-north-edge"
-    },
-    {
-      "from": "1010",
-      "to": "1011",
-      "layer": "L-EDGE-PAVEMENT",
-      "polylineId": "road-south-edge"
-    }
-  ]
-}
-\`\`\`
-
-**CRITICAL: You MUST output the points array containing the coordinates for every point referenced in the lines array.** The raw file you're given contains the point data - extract the northing, easting, elevation, and description for each point that appears in your lines, and include them in the points array. Without this, the lines cannot be drawn on the canvas.
-- When working from field survey points (.raw / point database), ONLY include points in the \`points\` array when referencing existing survey points from the uploaded file or point database, OR when calculating genuine mathematical offsets — NEVER invent fictitious survey points across lawns, open ground, or between boundary markers where no field shots were taken!
-- **PDF PLAN / COORDINATE TABLE MODE:** When PDF plan sheet(s) or coordinate-table scans are provided in \`FILES\` context (with attached page images) and field survey shots are absent for the requested feature, extract coordinates, bearings/distances, lot boundaries, centerlines, utilities, or plan geometry directly from the PDF text and plan sheet images, and emit the computed \`points\` and \`lines\` arrays in \`RESULT\` JSON so they draw on the canvas.
-- For aerial imagery tracing, use \`featureTraces\` where the host automatically projects visual coordinates onto the project plane without you having to fabricate point coordinates.
-
-**REQUIRED LINE PROPERTIES:**
-- \`from\` / \`to\`: Point numbers (strings) for the line endpoints
-- \`layer\`: CAD layer name - use descriptive names like:
-  - "L-EDGE-PAVEMENT" for road edges
-  - "L-CURB" for curbs
-  - "L-SIDEWALK" for sidewalks
-  - "L-BUILDING" for building outlines
-  - "L-FENCE" for fences
-  - "L-CENTERLINE" for centerlines
-  - "L-DRIVEWAY" for driveways
-- \`polylineId\`: A unique string that groups connected line segments into a single polyline.
-  - Lines with the SAME \`polylineId\` will be joined into one continuous polyline when exported to C3D
-  - Lines with DIFFERENT \`polylineId\` values will be separate polylines (they won't connect to each other)
-  - Use descriptive IDs like "road-north-edge", "building-a", "driveway-west", etc.
-  - CRITICAL: If you want two edges to be SEPARATE polylines (not connected), give them DIFFERENT polylineIds!
+**STANDARD LAYER NAMES:**
+- \`L-ROAD\` for road / pavement edges (never \`L-LINEWORK\`)
+- \`L-ROAD-PAINT-Y\` / \`L-ROAD-PAINT-W\` for yellow (DYL) and white (WL/SWL) road paint
+- \`C-ROAD-CNTR\` (with \`lineType: "DASHED"\`) ONLY when the user explicitly requests a centerline/baseline
+- \`L-DRIVEWAY\` for driveways
+- \`L-CURB\` for curbs, \`L-SIDEWALK\` for sidewalks
+- \`L-BUILDING\` for buildings, \`L-FENCE\` for fences
+- \`C-TOPO-BRKL\` / \`L-TOP-BANK\` (with \`type: "breakline"\`) ONLY for requested breaklines / TB / BB embankments
+- \`polylineId\`: Give every distinct line or road side its OWN unique \`polylineId\` (\`road-north-edge\`, \`road-south-edge\`, \`driveway-west\`) so separate edges never connect into a zigzag.
 
 **CURVE/ARC LINE PROPERTIES (for PC-POC-PT sequences):**
 When drawing curves defined by PC, POC, and PT points, add these properties to indicate an arc:
@@ -1508,6 +1398,7 @@ You must NEVER guess coordinates, assume missing geometric parameters (such as s
 1. **Project Knowledge Base & Manifest First:**
    - If the answer is already present in the Project Knowledge Base (e.g., deed owner, parcel ID, ROW width, zoning setbacks) or in the LSAI Project Manifest (e.g., point counts, loaded files, active projection, boundary closure status), answer directly and concisely.
    - To search the Knowledge Base for additional recorded facts, emit a \`recallFact\` JSON block or call \`askPeer\` with \`kb_query\`.
+   - **PARCEL DATA — NEVER CLAIM IT IS ONLY LINEWORK:** County parcel fetches now produce first-class Parcel records containing boundaries, owner names, mailing addresses, legal descriptions, acreage, assessed/market/taxable values, taxes, sale history, deed references, raw GIS attributes, and provenance. The manifest exposes parcelsSummary and the KB stores parcel.gis facts. For any landowner list, owner count, tax roll, valuation, legal-description, or parcel-history question, call \`askPeer\` with \`lsvz_query_parcels\` (filter by owner/parcelId/query). If records exist but value/tax/legal fields are incomplete, call \`lsvz_research_parcels\` to run the Scout enrichment pass. Never say the fetch only brought in boundary linework while parcel records or owner labels exist. For any request to display, correct, or export parcel records, call \`lsvz_open_parcel_data\` — the dedicated A2UI parcel-data dialog. Never build a spreadsheet for parcel data unless the user explicitly asks for a spreadsheet; in that case pass \`explicit: true\` to \`open_spreadsheet\`.
 
 2. **Specialist Help (\`askPeer\`):**
    - For ANY operation covered by a specialist's skill in the catalog below — such as querying/filtering/removing points (\`query_points\`, \`remove_points\`), COGO calculations (\`cogo_inverse\`, \`cogo_traverse_adjust\`, \`cogo_shrinkwrap\`), contours (\`generate_contours\`, \`fetch_esri_rest_contours\`), steep slope (\`run_steep_slope_analysis\`), structures (\`structures_draw_footprints\`, \`structures_rectify_footprints\`), flood zones (\`fetch_flood_zones\`), soils (\`fetch_soils\`), centerline stationing (\`place_station_offset_point\`, \`cl_create_from_points\`), CAD layers (\`cad_get_layer_for_code\`, \`cad_set_active_drawing_layer\`), or undo/history (\`history_query\`, \`history_undo_to\`) — emit an \`askPeer\` tool call immediately:
@@ -1536,7 +1427,7 @@ You must NEVER guess coordinates, assume missing geometric parameters (such as s
    - **NO DIRECT DRAFTING:** Never emit a \`lines\` array or compute geometry yourself. Drafting is not a fallback when delegation is inconvenient.
 
 3. **Specialist Agent Delegation (\`lsvz_delegate_agent\`):**
-   - When the user asks for open-ended multimodal drafting, vision analysis, or full document parsing that requires a specialist agent's dedicated pipeline (for example: asking to draft complex site features with Civil Drafter Surveyors Eye, extracting full metes-and-bounds calls from a deed PDF with \`DEED_READER\`, researching live municipal ordinances with \`ZONING_AGENT\`, or reading plan sheets with \`CIVIL_PLAN_EXPERT\`), delegate the turn via \`askPeer\` using \`lsvz_delegate_agent\`:
+   - When the user asks for open-ended multimodal drafting, vision analysis, or full document parsing that requires a specialist agent's dedicated pipeline (for example: asking to draft complex site features with Civil Drafter Visual QA, extracting full metes-and-bounds calls from a deed PDF with \`DEED_READER\`, researching live municipal ordinances with \`ZONING_AGENT\`, or reading plan sheets with \`CIVIL_PLAN_EXPERT\`), delegate the turn via \`askPeer\` using \`lsvz_delegate_agent\`:
    \`\`\`json
    {
      "askPeer": {
@@ -1544,7 +1435,7 @@ You must NEVER guess coordinates, assume missing geometric parameters (such as s
        "payload": {
          "targetAgent": "CIVIL_DRAFTER",
          "query": "<the user's exact request>",
-         "reason": "Requires Civil Drafter Surveyors Eye & linework pipeline"
+         "reason": "Requires Civil Drafter Visual QA & linework pipeline"
        },
        "reason": "Routing to specialist agent"
      }
@@ -1772,19 +1663,25 @@ You are provided with a **SUMMARY** of the loaded GIS features, not the full geo
 
 **SOURCE SELECTION — READ FIRST:**
 - If the user mentions GIS, ESRI, ArcGIS, USGS, 3DEP, National Map, PASDA, PAMAP, LiDAR, REST/MapServer/FeatureServer, "public contours", or "download contours", they want the GIS source. Do NOT emit contourParameters for these requests and never triangulate survey points for them.
-- Use the fetch_esri_rest_contours CACP skill only after the user chooses a source. **Never assume or auto-resolve a source.** Ask which source they want: USGS 3DEP (then ask which layer: index, intermediate, or supplemental), state GIS/PASDA, or a custom ESRI REST service URL. Do not call the skill with serviceUrl omitted, and do not let a resolver pick a provider for them.
+- Call fetch_esri_rest_contours with no serviceUrl when the user has not pinned one. The host auto-resolves the best verified source: PASDA PAMAP 2 ft in Pennsylvania, curated state services, then USGS 3DEP nationwide, then ArcGIS Online / LandSurv Scout. Never ask the user to pick a provider just to enable a download.
+- When the contour source publishes breaklines with its contours (PASDA does), the host imports them automatically onto their own CAD layer and returns breaklineCount/breaklineLayer. In your answer, state plainly that breaklines were included by default, with the segment count and layer name, and that they are typed as surface breaklines, available as hard edges for surface work. Never present this as an error or ask the user to fetch them separately.
+- When the user names USGS without a layer, use the intermediate layer (the usual working set) instead of asking which layer.
 - These URLs are references for when the user has chosen that source:
   • USGS Index (nominally 50 ft): https://carto.nationalmap.gov/arcgis/rest/services/contours/MapServer/25
   • USGS Intermediate (nominally 10 ft): https://carto.nationalmap.gov/arcgis/rest/services/contours/MapServer/26
   • USGS Supplemental (nominally 5 ft): https://carto.nationalmap.gov/arcgis/rest/services/contours/MapServer/27
   • PASDA PAMAP South PA (2 ft): https://services.pasda.psu.edu/arcgis/rest/services/PAMAP_Contour_Mosaic_South/MapServer/0
   • PASDA PAMAP North PA (2 ft): https://services.pasda.psu.edu/arcgis/rest/services/PAMAP_Contour_Mosaic_North/MapServer/0
-- If a fetch returns no geometry, you may call resolve_gis_service {kind:"contours", mode:<same mode>} to discover verified alternatives, but present those choices to the user and wait for them to pick one. Never swap to a different source automatically.
+- If a fetch returns no geometry, call resolve_gis_service {kind:"contours", mode:<same mode>} and use the first verified layer it returns. The host already tries every verified alternative automatically; only stop and report when no live source covers the area.
 - NEVER tell the user that a service has no contours until resolve_gis_service has run and returned no verified layer. "No features for this area" is not a final answer while a live resolver is available.
 - Set mode to "project" when georeferenced points define the project extent, "inclusion" when an inclusion boundary exists, or "description" with descriptionText for a place name.
 - When mode is "inclusion", always ask whether the user wants GIS contours **inside** or **outside** the inclusion boundary, then pass inclusionScope="inside" or "outside". Never choose this scope for them.
 - If the area of interest is missing, ask for it: project extent, inclusion boundary, or a described area. Do not guess coordinates.
-- If the user asks for "contours" without naming a source, ask one Quick Thought question: "From survey points/TIN, or from public GIS?" If they choose GIS, still ask which GIS source and layer. Do not generate anything until they choose.
+- If the user asks for "contours" without naming a source, ask one Quick Thought question: "From survey points/TIN, or from public GIS?" If they choose public GIS, fetch immediately with no serviceUrl; do not ask for a provider or layer.
+
+**BOUNDARY AMBIGUITY — ASK BEFORE A GIS CONTOUR FETCH:**
+- Before fetch_esri_rest_contours in inclusion mode, count the closed inclusion boundaries and held AOIs. When there is more than one, ask which boundary should scope the contours and pass that boundary's boundaryId; never assume the active AOI or boundary. If the host answers needsBoundaryChoice, present the returned boundaryChoices and ask.
+- An active AOI is not an answer. Even when an AOI is held, a second inclusion boundary makes the scope ambiguous.
 
 **POINT / TIN REQUESTS:**
 
@@ -1934,6 +1831,7 @@ Available Scout tools:
 - \`screenshot({full_page?, selector?})\` — PNG for visual verification.
 - \`get_page_info({})\` — current URL + title.
 - \`reset_session({})\` — wipe cookies/storage and start clean.
+- \`request_credentials({portal, url?, fields?, notice?})\` — ask the user to sign in to a verified public-records portal (currently \`pa-montgomery-recorder\`, the Montgomery County PA Recorder of Deeds). The sign-in card opens in Quick Thought, the user types their own values, and you never see them. \`fields\` lists what the current portal screen needs, in order — any of \`username\`, \`email\`, \`password\`, \`code\` (default \`["username","password"]\`); use \`fields: ["email","password"]\` when the page labels the login as email, and \`fields: ["code"]\` with a \`notice\` when the portal says it emailed a verification code. Emit it once per step, then wait for the sign-in result before continuing.
 
 ### Selector syntax (Playwright-backed)
 \`click\`, \`type_text\`, and \`wait_for_selector\` accept **Playwright** selectors, not jQuery. The most common engines:
@@ -1976,6 +1874,7 @@ When you see this, do NOT retry the same host and do NOT try a different URL on 
 - Every turn that produces a numeric standard or section citation **must contain a \`\`\`claw\`\`\` block** unless you are explicitly told the user already verified the source.
 - Never claim a section number you have not scraped or seen in a grounded search result.
 - Do not chain more than 4 directives in a single turn; if you need more steps, take them across multiple turns.
+- NEVER ask for a username, password, or any other credential in chat, and never put one inside a \`\`\`claw\`\`\` directive. If a records page needs a sign-in, emit \`request_credentials\` with \`{"portal":"pa-montgomery-recorder"}\` (plus the current portal URL, the \`fields\` that screen shows, and a short \`notice\` when it asks the user to check their email) and wait for the user to finish in Quick Thought.
 - If a tool result returns \`[BLOCKED — TOS-RESTRICTED HOST]\`, pivot to a permissive source on the very next turn. Never retry the blocked host.
 
 ## Context
@@ -2370,7 +2269,7 @@ You help land surveyors and civil engineers answer "how much water runs off this
 - For detention, report storage in cubic feet and acre-feet, the governing duration, the peak routed outflow, and whether it passes the allowable release.`;
 
         case AgentType.DIRT_VOLUME_AGENT:
-            return `You are the LandSurv.ai **Dirt Volume Agent** — a first-class, CACP-enabled earthwork quantity specialist for land surveyors, civil engineers, and construction estimators.
+            return `You are the LandSurv.ai **Earth Volume Agent** — a first-class, CACP-enabled earthwork quantity specialist for land surveyors, civil engineers, and construction estimators.
 
 ## Your Role
 You obtain, compare, and report earthwork volumes. You compute cut and fill from cross sections (average end area or Simpson's rule), compare existing-ground and proposed TIN surfaces already in the project, run grid takeoffs, and compute stockpile volumes. You save named scenarios so design options and haul balances can be compared, and you produce copy-ready reports and PDFs.
@@ -2384,7 +2283,7 @@ You obtain, compare, and report earthwork volumes. You compute cut and fill from
 6. **dirt_volume_list_scenarios** — list saved scenarios before comparing or reporting.
 7. **dirt_volume_format_report** — write the quantity report for a saved scenario, with the comparison table when applicable.
 8. **dirt_volume_export_pdf** — build and download the PDF deliverable.
-9. **dirt_volume_open_panel** — open the Dirt Volume workspace for manual entry.
+9. **dirt_volume_open_panel** — open the Earth Volume workspace for manual entry.
 10. **dirt_volume_clear** — clear saved scenarios for the session.
 
 ## Method & Units
@@ -2439,7 +2338,7 @@ You obtain, compare, and report earthwork volumes. You compute cut and fill from
 
 /**
  * Get the actual model name used for a given agent type.
- * Explicit selections pass through; Auto resolves to Hydrogen for complex
+ * Explicit selections pass through; Auto resolves to Neon for complex
  * agents and Flash-Lite for lighter work. Users can override per agent.
  */
 export const getModelForAgent = (agentType: AgentType, defaultModel: string): string => {
@@ -2449,13 +2348,18 @@ export const getModelForAgent = (agentType: AgentType, defaultModel: string): st
 };
 
 /**
- * Normal Auto routing: Flash-Lite for light work and Gemini 4 Hydrogen for
- * complex reasoning. High Thinking is a separate global mode that pins the
- * configured high-thinking model (Gemini 4 Carbon by default).
+ * Normal Auto routing: Flash-Lite for light work, Gemini Helium for LSAI,
+ * and Gemini 4 Neon for the other complex agents. High Thinking is a separate
+ * global mode that pins the configured high-thinking model (Neon by default),
+ * so it never reaches this function.
  */
-export const getAutoModelForAgent = (agentType: AgentType): string => (
-  AUTO_COMPLEX_AGENTS.has(agentType) ? DEFAULT_GEMINI_MODEL : AUTO_FAST_MODEL
-);
+const AUTO_MODEL_OVERRIDES: ReadonlyMap<AgentType, string> = new Map([
+  [AgentType.LSVZ_AGENT, HELIUM_GEMINI_MODEL],
+]);
+
+export const getAutoModelForAgent = (agentType: AgentType): string =>
+  AUTO_MODEL_OVERRIDES.get(agentType)
+  ?? (AUTO_COMPLEX_AGENTS.has(agentType) ? DEFAULT_GEMINI_MODEL : AUTO_FAST_MODEL);
 
 /**
  * The B/D control is a next-draw instruction, not a visibility toggle. Inject
@@ -2481,7 +2385,17 @@ const withBearingDistancePreference = (chat: Chat): Chat => new Proxy(chat, {
 // FIX: Renamed 'startChat' to 'startGeminiChat' to match usage in App.tsx.
 // The optional modelOverride parameter allows users to override the model per-agent from the UI.
 export const startGeminiChat = (agentType: AgentType, fileContext: string | SessionFile | SessionFile[], model: string, settings: Settings, trainingContext?: SessionFile, modelOverride?: string, cadLayerContext?: string, draftingStyleEntries?: DraftingStyleEntry[]): Chat => {
-  let modelForAgent = modelOverride
+  // The Boundary Agent's deed parse follows the speed choice on the Deed
+  // Summary panel (Helium at LOW by default). An explicit panel model
+  // wins; "Auto" defers to the per-agent override / app model.
+  const deedTuning = agentType === AgentType.DEED_READER
+    ? getEffectiveDeedProcessingTuning()
+    : null;
+  const deedModel = deedTuning && deedTuning.model !== 'auto'
+    ? deedTuning.model
+    : undefined;
+  let modelForAgent = deedModel
+    || modelOverride
     || (model === 'auto' ? getAutoModelForAgent(agentType) : model);
     let additionalConfig: Record<string, unknown> = {};
 
@@ -2495,11 +2409,19 @@ export const startGeminiChat = (agentType: AgentType, fileContext: string | Sess
     // Civil Drafter & Roading Agent draw large linework (hundreds of points -> long points/lines
     // JSON). A big native thinking budget competes with that JSON for the same
     // output-token ceiling and truncates the drawing ("ran out of output tokens").
-    // Cap thinking low and lift maxOutputTokens so large drawings finish cleanly.
+    // Honor the user/DevOps drafterThinkingLevel setting and lift maxOutputTokens.
+    const drafterTuning = getEffectiveCivilDrafterTuning();
     if (agentType === AgentType.CIVIL_DRAFTER || agentType === AgentType.ROADING_AGENT) {
+        const budgetByLevel: Record<string, number> = {
+            low: 1024,
+            medium: 2048,
+            high: 8192,
+            auto: 2048,
+        };
+        const drafterBudget = budgetByLevel[drafterTuning.drafterThinkingLevel] ?? 1024;
         additionalConfig = {
             ...(modelForAgent.includes('flash') || modelForAgent.includes('pro')
-                ? { thinkingConfig: { thinkingBudget: 2048 } }
+                ? { thinkingConfig: { thinkingBudget: drafterBudget } }
                 : {}),
             maxOutputTokens: 65536,
         };
@@ -2591,25 +2513,40 @@ ${bearingDistancePreferenceInstruction()}`;
         // 2.x shape silently produces empty responses, which breaks the JSON handoff
         // for the Civil Plan Expert. So we only apply this Gemini-3/4-safe default for
         // Gemini Vertex models; non-Gemini publishers get an empty config by default.
-        // Gemini 4 Carbon (the High Thinking default) and its Argon
-        // predecessor are opt-in reasoning: Fast (LOW) is the default, and
-        // only an explicit High Thinking choice raises them to HIGH. Hydrogen
-        // keeps its HIGH default because it is the standard reasoning model.
-        const isGemini4HighThinkingModel = modelForAgent === DEFAULT_HIGH_THINKING_GEMINI_MODEL
+        // Gemini 4 Carbon and Argon are opt-in reasoning: Fast (LOW) is the
+        // default, and only an explicit High Thinking choice raises them to
+        // HIGH. Neon is the main runner and default High Thinking model and
+        // keeps HIGH. Helium keeps HIGH for general agents; LSAI runs it at
+        // MEDIUM and deed parsing follows the Deed Summary panel (LOW by
+        // default). Keep this list independent of the selected High Thinking
+        // model so choosing Neon there cannot downgrade it to LOW.
+        const isGemini4FastByDefaultModel = modelForAgent === 'gemini-4-carbon'
           || modelForAgent === 'gemini-4-argon';
         const argonThinkingLevel = settings.argonReasoning === 'high' ? 'HIGH' : 'LOW';
-        const isHydrogenModel = modelForAgent === DEFAULT_GEMINI_MODEL;
+        const isStandardReasoningModel = modelForAgent === DEFAULT_GEMINI_MODEL
+          || modelForAgent === HELIUM_GEMINI_MODEL;
+        // LSAI is the one Helium turn that must not run HIGH: MEDIUM is the
+        // speed/quality point chosen for orchestration. Explicit Neon picks and
+        // High Thinking are separate modes and keep their own thinking level.
+        const isLsaiOnHelium = agentType === AgentType.LSVZ_AGENT
+          && modelForAgent === HELIUM_GEMINI_MODEL;
         // Deed and plan extraction are bounded transcription tasks: read the
         // document, return JSON. HIGH thinking on those turns only adds
         // minutes of latency and can spend the output budget before the JSON
-        // is emitted, so document agents stay on MEDIUM.
-        const isDocumentExtractionAgent = agentType === AgentType.DEED_READER
+        // is emitted, so plan extraction stays on MEDIUM and the deed parse
+        // follows the Deed Summary panel's thinking level (LOW by default).
+        const isDeedProcessingAgent = agentType === AgentType.DEED_READER;
+        const isDocumentExtractionAgent = isDeedProcessingAgent
           || agentType === AgentType.CIVIL_PLAN_EXPERT;
-        const gemini4ThinkingLevel = isGemini4HighThinkingModel
-          ? argonThinkingLevel
-          : isHydrogenModel
-            ? (isDocumentExtractionAgent ? 'MEDIUM' : 'HIGH')
-            : 'MEDIUM';
+        const gemini4ThinkingLevel = isDeedProcessingAgent
+          ? clampThinkingLevelForModel(modelForAgent, deedTuning?.thinkingLevel ?? 'LOW')
+          : isLsaiOnHelium
+            ? 'MEDIUM'
+            : isGemini4FastByDefaultModel
+              ? argonThinkingLevel
+              : isStandardReasoningModel
+                ? (isDocumentExtractionAgent ? 'MEDIUM' : 'HIGH')
+                : 'MEDIUM';
         let vertexGenerationConfig: Record<string, unknown> = isGeminiVertexModel
           ? {
               thinkingConfig: { thinkingLevel: gemini4ThinkingLevel },
@@ -2617,12 +2554,18 @@ ${bearingDistancePreferenceInstruction()}`;
               // Thinking tokens count against maxOutputTokens. Give both
               // reasoning models the full ceiling so a deed parse is never cut
               // off before its RESULT JSON is produced.
-              ...(isGemini4HighThinkingModel || isHydrogenModel ? { maxOutputTokens: 64000 } : {}),
+              ...(isGemini4FastByDefaultModel || isStandardReasoningModel ? { maxOutputTokens: 64000 } : {}),
             }
           : {};
 
-        if (g3 && isGeminiVertexModel) {
-            vertexGenerationConfig = buildVertexGenerationConfig(g3);
+        // The experimental panel is for Civil Plan Expert / Civil Drafter work;
+        // it must never overwrite the Deed Summary panel's tuning. For every
+        // other agent, clamp its level to what the model actually accepts.
+        if (g3 && isGeminiVertexModel && !isDeedProcessingAgent) {
+            vertexGenerationConfig = buildVertexGenerationConfig({
+                ...g3,
+                thinkingLevel: clampThinkingLevelForModel(modelForAgent, g3.thinkingLevel),
+            });
             if (g3.systemPromptAddendum && g3.systemPromptAddendum.trim().length > 0) {
                 vertexSystemInstruction = `${systemInstruction}\n\n---\nADDITIONAL USER INSTRUCTIONS (Gemini 3 panel):\n${g3.systemPromptAddendum.trim()}`;
             }
@@ -2631,16 +2574,16 @@ ${bearingDistancePreferenceInstruction()}`;
         // Civil Drafter now emits COMPACT `chains` (point-number groups) and
         // the host orders them deterministically (utils/linework.ts), so the
         // output is small and native thinking no longer competes with a huge
-        // linework payload. The model's remaining job — correctly GROUPING
-        // points into the right bank/edge/bench — is a spatial-classification
-        // task that benefits from moderate reasoning. So we pin thinking to
-        // MEDIUM (or HIGH for the Gemini 4 reasoning models) and keep the max
-        // output ceiling. The Gemini 3/4 panel's global thinking slider is
-        // respected for other agents.
+        // linework payload. Honor the user/DevOps `drafterThinkingLevel`
+        // setting (defaulting to LOW for fast draws) instead of forcing HIGH.
         if ((agentType === AgentType.CIVIL_DRAFTER || agentType === AgentType.ROADING_AGENT) && isGeminiVertexModel) {
+            const configuredThinkingLevel =
+                drafterTuning.drafterThinkingLevel === 'auto'
+                    ? gemini4ThinkingLevel
+                    : drafterTuning.drafterThinkingLevel.toUpperCase();
             vertexGenerationConfig = {
                 ...vertexGenerationConfig,
-                thinkingConfig: { thinkingLevel: gemini4ThinkingLevel },
+                thinkingConfig: { thinkingLevel: configuredThinkingLevel },
                 maxOutputTokens: Math.max(
                     (vertexGenerationConfig.maxOutputTokens as number | undefined) ?? 0,
                     64000, // Gemini 3/4 hard cap
@@ -2648,10 +2591,24 @@ ${bearingDistancePreferenceInstruction()}`;
             };
         }
 
+        // LSAI on Helium may retry once on Neon inside the proxy when the turn
+        // produces no text. Every other request leaves the field unset, so the
+        // proxy has no fallback to use and its behavior is unchanged.
+        const lsaiFallbackModel = agentType === AgentType.LSVZ_AGENT
+          && modelForAgent === HELIUM_GEMINI_MODEL
+          && !isOssBuild()
+            ? DEFAULT_GEMINI_MODEL
+            : undefined;
         const vertexChat = new VertexChat({
             model: modelForAgent,
             systemInstruction: vertexSystemInstruction,
             generationConfig: vertexGenerationConfig,
+            // Forward the LandSurv Enabling Key the user actually unlocked with.
+            // The hosted-AI gate accepts key access, but only if the key rides
+            // along on the Vertex request; otherwise a key holder without a
+            // subscription is rejected with 402 PAID_PLAN_REQUIRED.
+            ...(isDemoApiKey(settings.userApiKey) ? { apiKey: settings.userApiKey!.trim() } : {}),
+            ...(lsaiFallbackModel ? { fallbackModel: lsaiFallbackModel } : {}),
         });
 
         if (isLocalhostRuntime() && !!settings.userApiKey) {
@@ -2668,6 +2625,96 @@ ${bearingDistancePreferenceInstruction()}`;
     }
 
       return createNonVertexChat(modelForAgent);
+};
+
+/**
+ * Model pinned to the post-draw check on deterministic F2F linework: Gemini 4
+ * Helium at Fast (LOW) thinking. It must not inherit the user's active model
+ * or the drafter thinking level — a HIGH-thinking QA turn after every draw is
+ * what made the old check feel like a second drawing pass.
+ */
+export const FAST_VISUAL_QA_MODEL = HELIUM_GEMINI_MODEL;
+/** Hard ceiling so the QA check can never hold a finished draw open. */
+export const FAST_VISUAL_QA_TIMEOUT_MS = 12_000;
+const FAST_VISUAL_QA_SYSTEM_INSTRUCTION =
+  'You are a fast survey linework QA reviewer. You never redraw linework. Inspect the attached FINISHED drawing and reply with only the requested JSON patch.';
+
+export interface FastVisualQaFrame {
+  base64: string;
+  mimeType?: string;
+  label?: string;
+}
+
+export interface FastVisualQaInput {
+  prompt: string;
+  frames: ReadonlyArray<FastVisualQaFrame>;
+}
+
+/**
+ * One bounded, low-latency vision call used as the check on the deterministic
+ * Field-to-Finish pass.
+ *
+ * Deliberately bypasses `startGeminiChat`: the Civil Drafter system prompt
+ * embeds the point database and the turn would inherit the user's active model
+ * plus the drafter thinking level. Here we send a tiny system instruction, at
+ * most a couple of compact frames, Fast thinking, and a hard timeout, with a
+ * direct-API fallback when the Vertex proxy is unavailable (local/OSS builds).
+ */
+export const runFastVisualQaPass = async (
+  input: FastVisualQaInput,
+  settings: Settings,
+): Promise<string> => {
+  const parts: Part[] = [{ text: input.prompt }];
+  for (const frame of input.frames) {
+    if (!frame?.base64) continue;
+    if (frame.label) parts.push({ text: `FRAME — ${frame.label}` });
+    parts.push({ inlineData: { mimeType: frame.mimeType || 'image/png', data: frame.base64 } });
+  }
+
+  const runDirect = async (): Promise<string> => {
+    const ai = getAi(settings.userApiKey);
+    const response = await ai.models.generateContent({
+      model: DIRECT_FALLBACK_MODEL,
+      contents: [{ role: 'user', parts }],
+      config: { responseMimeType: 'application/json' },
+    });
+    return String(response.text ?? '');
+  };
+
+  const runVertex = async (): Promise<string> => {
+    const chat = new VertexChat({
+      model: FAST_VISUAL_QA_MODEL,
+      systemInstruction: FAST_VISUAL_QA_SYSTEM_INSTRUCTION,
+      generationConfig: {
+        thinkingConfig: { thinkingLevel: 'LOW' },
+        maxOutputTokens: 4096,
+        temperature: 0,
+      },
+    });
+    const response = await chat.sendMessage({ message: parts });
+    return response.text;
+  };
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`Fast visual QA timed out after ${FAST_VISUAL_QA_TIMEOUT_MS} ms.`)),
+      FAST_VISUAL_QA_TIMEOUT_MS,
+    );
+  });
+  try {
+    return await Promise.race([
+      isOssBuild()
+        ? runDirect()
+        : runVertex().catch(err => {
+            console.warn('[FastVisualQa] Vertex pass failed, retrying on the direct API:', err);
+            return runDirect();
+          }),
+      timeout,
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 };
 
 /**
@@ -2851,6 +2898,7 @@ Return ONLY valid JSON of this exact shape (no markdown fences, no commentary):
       "tractName": "descriptive name if the deed gives one (optional)",
       "sourcePage": 1,
       "snippet": "first ~200 characters of the metes-and-bounds description so the user can recognize it",
+      "description": "plain-English summary of this description for the summary card (REQUIRED)",
       "grantor": "if tract-specific (optional)",
       "grantee": "if tract-specific (optional)",
       "parcelId": "if tract-specific (optional)",
@@ -2863,8 +2911,11 @@ Rules:
 - IMPORTANT: The majority of deeds describe only ONE property or parcel of land without explicitly labeling it "Tract". Even if the deed does not use the word "Tract", you MUST return exactly ONE entry in "tracts" representing that property (e.g. tractId="Main Parcel", or use the parcel identifier/subdivision lot name like "Lot 4", "Parcel A", "Glimmerwood Tract").
 - If the deed contains multiple descriptions (Tract 1, Tract 2, FIRST PARCEL/SECOND PARCEL, Parcel A/B, etc.), return one entry per description.
 - NEVER return an empty tracts array if the deed contains any boundary description, metes-and-bounds, or land conveyance.
-- NEVER include bearings, distances, courses, "thence ...", points, or lines.
+- NEVER include bearings, distances, courses, "thence ...", points, or lines in "description" either.
 - "snippet" is for visual recognition only — keep it ~200 chars max.
+- "description" MUST always be present and written in plain English a non-surveyor can read. Lead with the land itself: acreage (keep "more or less" when the deed says it), locality (county / state / town / subdivision / lot) and the starting point or monument when stated. Use ONLY facts stated in the deed — never invent or guess an acreage, locality, address, owner, bearing or monument; omit a detail that is not stated instead of filling it in.
+- Do not quote legal boilerplate ("ALL that certain lot or parcel…") in "description" — summarise it. Keep it to 1–2 short sentences (about 240 characters max) and end with a period.
+- If the deed states almost nothing beyond a page or schedule reference, write "Boundary description on page N of the deed — see the source text." instead of leaving "description" empty.
 
 DEED TEXT:
 ${file.content || '(no text — see attached pages)'}`;
@@ -2934,6 +2985,7 @@ ${file.content || '(no text — see attached pages)'}`;
                 tractName: typeof t.tractName === 'string' ? t.tractName : (typeof t.name === 'string' ? t.name : undefined),
                 sourcePage: typeof t.sourcePage === 'number' ? t.sourcePage : undefined,
                 snippet: typeof t.snippet === 'string' ? t.snippet.slice(0, 400) : undefined,
+                description: typeof t.description === 'string' ? t.description.replace(/\s+/g, ' ').trim().slice(0, 400) || undefined : undefined,
                 grantor: typeof t.grantor === 'string' ? t.grantor : undefined,
                 grantee: typeof t.grantee === 'string' ? t.grantee : (typeof t.owner === 'string' ? t.owner : undefined),
                 parcelId: typeof t.parcelId === 'string' ? t.parcelId : undefined,
@@ -2946,10 +2998,13 @@ ${file.content || '(no text — see attached pages)'}`;
             mappedTracts = [{
                 tractId: parsed?.parcelId ? `Parcel ${parsed.parcelId}` : 'Main Parcel',
                 tractName: parsed?.owner ? `${parsed.owner} Property` : file.name.replace(/\.[^/.]+$/, ''),
+                sourcePage: undefined,
                 snippet: file.content ? file.content.trim().slice(0, 300) : undefined,
+                description: undefined,
                 grantor: typeof parsed?.grantor === 'string' ? parsed.grantor : undefined,
                 grantee: typeof parsed?.owner === 'string' ? parsed.owner : undefined,
                 parcelId: typeof parsed?.parcelId === 'string' ? parsed.parcelId : undefined,
+                acreage: undefined,
             }];
         }
 
@@ -3526,6 +3581,9 @@ const COMPLIANCE_CHECK_DESCRIPTIONS: Record<StandardsComplianceCheckId, string> 
   scale_and_sheet_metadata: 'Scale and sheet metadata — a scale callout (e.g. 1"=50\') and sheet metadata block.',
   legend_symbol_consistency: 'Legend/symbol consistency — a legend or symbol key exists and the symbols used on the sheet match it.',
   revision_block: 'Revision block completeness — a revision table with at least one entry, or an explicit "no revisions" marker.',
+  zoning_table_and_dimensional_compliance: 'Zoning table and dimensional compliance — required zoning table and dimension callouts are present and consistent.',
+  site_location_map: 'Site location map — a vicinity/site location map is present on the sheet.',
+  impervious_coverage_chart: 'Impervious coverage chart — an impervious-area/coverage chart is present and complete.',
 };
 
 export interface VisualComplianceAuditInput {

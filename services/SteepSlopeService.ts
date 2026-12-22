@@ -347,45 +347,384 @@ export function runSteepSlopeAnalysis(
   };
 }
 
-export function steepSlopeRunToSurveyLines(tin: TinSurface, run: SteepSlopeRunResult): SurveyLine[] {
+interface SlopeFieldPoint {
+  x: number;
+  y: number;
+  z: number;
+  /** Smooth slope (%) carried by this point, used to cut band edges. */
+  slope: number;
+}
+
+/**
+ * Build a smooth slope (%) value at every TIN vertex from area-weighted
+ * adjacent face normals.
+ *
+ * A TIN face has one constant slope, so classifying whole faces makes every
+ * slope-band edge follow a triangle chord. On steep terrain those chords cut
+ * between contours and the band shapes read as shifted away from the terrain.
+ * Interpolating this vertex field lets each face be cut at the exact band
+ * threshold, so band edges run with the contours instead of the triangulation.
+ */
+export function computeVertexSlopePercents(tin: TinSurface): number[] {
+  const nx = new Float64Array(tin.vertices.length);
+  const ny = new Float64Array(tin.vertices.length);
+  const nz = new Float64Array(tin.vertices.length);
+
+  for (const [ia, ib, ic] of tin.triangles) {
+    const a = tin.vertices[ia];
+    const b = tin.vertices[ib];
+    const c = tin.vertices[ic];
+    if (!a || !b || !c) continue;
+
+    const ux = b.easting - a.easting;
+    const uy = b.northing - a.northing;
+    const uz = b.elevation - a.elevation;
+    const vx = c.easting - a.easting;
+    const vy = c.northing - a.northing;
+    const vz = c.elevation - a.elevation;
+
+    let fx = uy * vz - uz * vy;
+    let fy = uz * vx - ux * vz;
+    let fz = ux * vy - uy * vx;
+    if (!Number.isFinite(fx) || !Number.isFinite(fy) || !Number.isFinite(fz)) continue;
+    // Face normals inherit the triangle winding; flip so every contribution
+    // points upward before averaging.
+    if (fz < 0) {
+      fx = -fx;
+      fy = -fy;
+      fz = -fz;
+    }
+    // Cross-product magnitude is proportional to face area, so plain sums are
+    // area weighted and a single large flat face dominates a small steep face.
+    for (const idx of [ia, ib, ic]) {
+      nx[idx] += fx;
+      ny[idx] += fy;
+      nz[idx] += fz;
+    }
+  }
+
+  return tin.vertices.map((_, i) => {
+    if (Math.abs(nz[i]) < EPSILON) return 0;
+    const gradient = Math.hypot(nx[i], ny[i]) / Math.abs(nz[i]);
+    return Number.isFinite(gradient) ? gradient * 100 : 0;
+  });
+}
+
+/**
+ * Clip a polygon against a slope threshold. The interpolation is exact for
+ * the linear slope field carried by a single TIN triangle, and both sides of
+ * a shared TIN edge receive identical boundary points so fills meet cleanly.
+ */
+function clipSlopePolygon(
+  polygon: SlopeFieldPoint[],
+  threshold: number,
+  keep: 'above' | 'below',
+): SlopeFieldPoint[] {
+  if (polygon.length === 0) return [];
+  const isInside = (p: SlopeFieldPoint) =>
+    keep === 'above' ? p.slope >= threshold : p.slope < threshold;
+
+  const out: SlopeFieldPoint[] = [];
+  for (let i = 0; i < polygon.length; i++) {
+    const p = polygon[i];
+    const q = polygon[(i + 1) % polygon.length];
+    const pIn = isInside(p);
+    const qIn = isInside(q);
+    if (pIn) out.push(p);
+    if (pIn !== qIn) {
+      const ds = q.slope - p.slope;
+      if (Math.abs(ds) > 1e-12) {
+        const t = (threshold - p.slope) / ds;
+        out.push({
+          x: p.x + (q.x - p.x) * t,
+          y: p.y + (q.y - p.y) * t,
+          z: p.z + (q.z - p.z) * t,
+          slope: threshold,
+        });
+      }
+    }
+  }
+  return out;
+}
+
+/** Drop coincident vertices that a clip through an existing vertex can create. */
+function cleanSlopePolygon(polygon: SlopeFieldPoint[]): SlopeFieldPoint[] {
+  const out: SlopeFieldPoint[] = [];
+  for (const p of polygon) {
+    const last = out[out.length - 1];
+    if (!last || Math.hypot(p.x - last.x, p.y - last.y) > 1e-9) out.push(p);
+  }
+  if (out.length > 2) {
+    const first = out[0];
+    const last = out[out.length - 1];
+    if (Math.hypot(first.x - last.x, first.y - last.y) <= 1e-9) out.pop();
+  }
+  return out;
+}
+
+/** Portion of one triangle whose interpolated slope falls inside `band`. */
+function triangleBandPiece(
+  triangle: [SlopeFieldPoint, SlopeFieldPoint, SlopeFieldPoint],
+  band: SteepSlopeBand,
+): SlopeFieldPoint[] {
+  let polygon: SlopeFieldPoint[] = [...triangle];
+  if (Number.isFinite(band.minPercent) && band.minPercent > 0) {
+    polygon = clipSlopePolygon(polygon, band.minPercent, 'above');
+  }
+  if (polygon.length >= 3 && Number.isFinite(band.maxPercent)) {
+    polygon = clipSlopePolygon(polygon, band.maxPercent, 'below');
+  }
+  polygon = cleanSlopePolygon(polygon);
+  return polygon.length >= 3 ? polygon : [];
+}
+
+/** Render-time options for turning a run into canvas fill geometry. */
+export interface SteepSlopeRenderOptions {
+  /**
+   * Repaint filtered components with the band of their overwhelming kept
+   * neighbors so minimum-span culling cannot punch holes in the band fills.
+   * Default true.
+   */
+  healCulledComponents?: boolean;
+  /**
+   * Also emit the raw classification of filtered components as hidden
+   * `steep-slope-preview` fill geometry for the UI's pre-cull overlay option.
+   * Default false.
+   */
+  includePreCullOverlay?: boolean;
+}
+
+/**
+ * Decide which band each filtered component should be healed into.
+ *
+ * Every kept triangle seeds a multi-source BFS across the mesh. Each filtered
+ * triangle therefore receives the band of its nearest kept neighbor, and each
+ * filtered component is repainted with the band that wins a majority of its
+ * triangles. That is the "overwhelming neighbor" rule: an isolated steep shard
+ * is absorbed by the surrounding terrain instead of leaving a hole.
+ */
+function resolveHealedComponentBands(
+  tin: TinSurface,
+  run: SteepSlopeRunResult,
+): Map<string, string> {
+  const componentKept = new Map<string, boolean>();
+  for (const component of run.components) componentKept.set(component.id, component.kept);
+
+  const bandByTriangle = new Map<number, string>();
+  for (const tri of run.triangles) bandByTriangle.set(tri.triangleIndex, tri.bandId);
+
+  const adjacency = buildTriangleAdjacency(tin);
+  const nearestKeptBand = new Map<number, string>();
+  const queue: number[] = [];
+
+  for (const tri of run.triangles) {
+    if (!componentKept.get(tri.componentId)) continue;
+    nearestKeptBand.set(tri.triangleIndex, tri.bandId);
+    queue.push(tri.triangleIndex);
+  }
+
+  for (let head = 0; head < queue.length; head++) {
+    const current = queue[head];
+    const bandId = nearestKeptBand.get(current);
+    if (!bandId) continue;
+    const neighbors = adjacency.get(current);
+    if (!neighbors) continue;
+    for (const neighbor of neighbors) {
+      if (nearestKeptBand.has(neighbor)) continue;
+      if (!bandByTriangle.has(neighbor)) continue;
+      nearestKeptBand.set(neighbor, bandId);
+      queue.push(neighbor);
+    }
+  }
+
+  // Majority vote per filtered component, deterministic by band order.
+  const tallyByComponent = new Map<string, Map<string, number>>();
+  const bandsPerComponent = new Map<string, Map<string, number>>();
+  for (const tri of run.triangles) {
+    const bandId = bandByTriangle.get(tri.triangleIndex);
+    if (!bandId) continue;
+
+    let rawTally = bandsPerComponent.get(tri.componentId);
+    if (!rawTally) {
+      rawTally = new Map<string, number>();
+      bandsPerComponent.set(tri.componentId, rawTally);
+    }
+    rawTally.set(bandId, (rawTally.get(bandId) ?? 0) + 1);
+
+    if (componentKept.get(tri.componentId)) continue;
+    const nearestBandId = nearestKeptBand.get(tri.triangleIndex);
+    if (!nearestBandId) continue;
+
+    let tally = tallyByComponent.get(tri.componentId);
+    if (!tally) {
+      tally = new Map<string, number>();
+      tallyByComponent.set(tri.componentId, tally);
+    }
+    tally.set(nearestBandId, (tally.get(nearestBandId) ?? 0) + 1);
+  }
+
+  const bandOrder = new Map<string, number>();
+  run.settings.bands.forEach((band, index) => bandOrder.set(band.id, index));
+
+  const pickDominant = (tally: Map<string, number> | undefined): string | null => {
+    if (!tally) return null;
+    let bestBandId: string | null = null;
+    let bestCount = -1;
+    let bestOrder = Number.POSITIVE_INFINITY;
+    for (const [bandId, count] of tally) {
+      const order = bandOrder.get(bandId) ?? Number.POSITIVE_INFINITY;
+      if (count > bestCount || (count === bestCount && order < bestOrder)) {
+        bestBandId = bandId;
+        bestCount = count;
+        bestOrder = order;
+      }
+    }
+    return bestBandId;
+  };
+
+  const healed = new Map<string, string>();
+  for (const component of run.components) {
+    if (component.kept) continue;
+    const bandId = pickDominant(tallyByComponent.get(component.id))
+      // Every component was filtered (no kept seed reachable). Fall back to the
+      // component's own dominant raw band so the surface is still fully filled.
+      ?? pickDominant(bandsPerComponent.get(component.id));
+    if (bandId) healed.set(component.id, bandId);
+  }
+
+  return healed;
+}
+
+function pushFillTriangle(
+  out: SurveyLine[],
+  id: string,
+  band: SteepSlopeBand,
+  type: SurveyLine['type'],
+  points: [SlopeFieldPoint, SlopeFieldPoint, SlopeFieldPoint],
+  hidden?: boolean,
+): void {
+  const [p0, p1, p2] = points;
+  const area2 = (p1.x - p0.x) * (p2.y - p0.y) - (p2.x - p0.x) * (p1.y - p0.y);
+  if (Math.abs(area2) < 1e-9) return;
+
+  out.push({
+    id: `ss-fill-${id}`,
+    from: `ss-${id}-a`,
+    to: `ss-${id}-b`,
+    type,
+    layer: band.layerName,
+    color: band.color,
+    lineType: 'CONTINUOUS',
+    fromPt: { x: p0.x, y: p0.y, z: p0.z },
+    toPt: { x: p1.x, y: p1.y, z: p1.z },
+    fillPath: [
+      { x: p0.x, y: p0.y, z: p0.z },
+      { x: p1.x, y: p1.y, z: p1.z },
+      { x: p2.x, y: p2.y, z: p2.z },
+    ],
+    ...(hidden ? { hidden: true } : {}),
+  });
+}
+
+export function steepSlopeRunToSurveyLines(
+  tin: TinSurface,
+  run: SteepSlopeRunResult,
+  options: SteepSlopeRenderOptions = {},
+): SurveyLine[] {
   const componentKept = new Map<string, boolean>();
   for (const component of run.components) componentKept.set(component.id, component.kept);
 
   const bandById = new Map<string, SteepSlopeBand>();
   for (const band of run.settings.bands) bandById.set(band.id, band);
 
+  const healedBandByComponent = options.healCulledComponents === false
+    ? new Map<string, string>()
+    : resolveHealedComponentBands(tin, run);
+
+  const vertexSlopes = computeVertexSlopePercents(tin);
   const fillTriangles: SurveyLine[] = [];
+  let pieceSequence = 0;
 
-  for (const tri of run.triangles) {
-    if (!componentKept.get(tri.componentId)) continue;
-
-    const t = tin.triangles[tri.triangleIndex];
-    if (!t) continue;
-
-    const band = bandById.get(tri.bandId);
-    const layerName = band?.layerName ?? 'SS_UNMAPPED';
-    const color = band?.color ?? '#ef4444';
+  const triangleCorners = (triangleIndex: number, withSlopes: boolean): [SlopeFieldPoint, SlopeFieldPoint, SlopeFieldPoint] | null => {
+    const t = tin.triangles[triangleIndex];
+    if (!t) return null;
     const aV = tin.vertices[t[0]];
     const bV = tin.vertices[t[1]];
     const cV = tin.vertices[t[2]];
-    if (!aV || !bV || !cV) continue;
+    if (!aV || !bV || !cV) return null;
+    return [
+      { x: aV.easting, y: aV.northing, z: aV.elevation, slope: withSlopes ? (vertexSlopes[t[0]] ?? 0) : 0 },
+      { x: bV.easting, y: bV.northing, z: bV.elevation, slope: withSlopes ? (vertexSlopes[t[1]] ?? 0) : 0 },
+      { x: cV.easting, y: cV.northing, z: cV.elevation, slope: withSlopes ? (vertexSlopes[t[2]] ?? 0) : 0 },
+    ];
+  };
 
-    fillTriangles.push({
-      id: `ss-fill-${run.id}-${tri.triangleIndex}`,
-      from: `ss-${t[0]}`,
-      to: `ss-${t[1]}`,
-      type: 'steep-slope',
-      layer: layerName,
-      color,
-      lineType: 'CONTINUOUS',
-      fromPt: { x: aV.easting, y: aV.northing, z: aV.elevation },
-      toPt: { x: bV.easting, y: bV.northing, z: bV.elevation },
-      fillPath: [
-        { x: aV.easting, y: aV.northing, z: aV.elevation },
-        { x: bV.easting, y: bV.northing, z: bV.elevation },
-        { x: cV.easting, y: cV.northing, z: cV.elevation },
-      ],
-    });
+  for (const tri of run.triangles) {
+    const t = tin.triangles[tri.triangleIndex];
+    if (!t) continue;
+
+    if (!componentKept.get(tri.componentId)) {
+      // Heal a filtered component by repainting the entire face in the band of
+      // its overwhelmed neighbors. No slope clipping here: the point is to
+      // close the hole, not to re-classify the removed noise.
+      const healedBandId = healedBandByComponent.get(tri.componentId);
+      const healedBand = healedBandId ? bandById.get(healedBandId) : undefined;
+      const corners = healedBand ? triangleCorners(tri.triangleIndex, false) : null;
+      if (healedBand && corners) {
+        pushFillTriangle(
+          fillTriangles,
+          `${run.id}-heal-${tri.triangleIndex}`,
+          healedBand,
+          'steep-slope',
+          corners,
+        );
+      }
+      continue;
+    }
+
+    const corners = triangleCorners(tri.triangleIndex, true);
+    if (!corners) continue;
+
+    // Partition the whole face by the smooth slope field. Emitting every band
+    // piece (not just the face's own band) keeps adjacent bands watertight at
+    // shared edges and removes the old triangle-sized band steps.
+    for (const band of run.settings.bands) {
+      const piece = triangleBandPiece(corners, band);
+      if (piece.length < 3) continue;
+
+      for (let i = 1; i < piece.length - 1; i++) {
+        const pieceId = `${run.id}-${tri.triangleIndex}-${band.id}-${pieceSequence++}`;
+        pushFillTriangle(
+          fillTriangles,
+          pieceId,
+          band,
+          'steep-slope',
+          [piece[0], piece[i], piece[i + 1]],
+        );
+      }
+    }
+  }
+
+  if (options.includePreCullOverlay) {
+    // Raw classification of the components culling removed, emitted as hidden
+    // translucent geometry. Kept faces already render identically, so these
+    // fills restore the complete pre-cull picture when overlaid on the healed
+    // result. The panel's overlay option toggles these lines.
+    for (const tri of run.triangles) {
+      if (componentKept.get(tri.componentId)) continue;
+      const band = bandById.get(tri.bandId);
+      if (!band) continue;
+      const corners = triangleCorners(tri.triangleIndex, false);
+      if (!corners) continue;
+      pushFillTriangle(
+        fillTriangles,
+        `${run.id}-pre-${tri.triangleIndex}`,
+        band,
+        'steep-slope-preview',
+        corners,
+        true,
+      );
+    }
   }
 
   return fillTriangles;

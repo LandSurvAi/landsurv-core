@@ -6,7 +6,7 @@ import React, {
   useState,
   useSyncExternalStore,
 } from 'react';
-import { ChevronUp, Maximize2, Minimize2, Minus, Sparkles, X } from 'lucide-react';
+import { ChevronUp, HelpCircle, Maximize2, Minimize2, Minus, Sparkles, X } from 'lucide-react';
 import {
   a2uiSurfaceBus,
   closeA2UISurface,
@@ -18,6 +18,8 @@ import {
 } from '../services/a2uiSurfaces.ts';
 import type { A2UISurfaceSize } from '../types.ts';
 import { A2UISurfaceConsole } from './A2UISurfaceConsole.tsx';
+import { findHelpTopicForSurface, listHelpTopics } from '../data/help/helpContent.ts';
+import { openHelpFallback, openHelpTopic } from '../services/helpSurfaces.ts';
 
 const ACCENT_STYLES: Record<
   A2UISurfaceAccent,
@@ -106,6 +108,15 @@ export function openSurfaceConsole({
     content: (
       <A2UISurfaceConsole
         audience={audience}
+        helpTopics={audience === 'workspace' ? listHelpTopics('workspace') : undefined}
+        onLaunchHelpTopic={
+          audience === 'workspace'
+            ? topicId => {
+                closeA2UISurface('surface-console');
+                openHelpTopic(topicId, 'surface_console');
+              }
+            : undefined
+        }
         onLaunch={definition => {
           closeA2UISurface('surface-console');
           onLaunch?.(definition);
@@ -249,12 +260,30 @@ export const A2UISurfaceHost: React.FC<A2UISurfaceHostProps> = ({
   const styles = ACCENT_STYLES[activeSurface?.accent ?? 'cyan'];
   const isMinimized = activeSurface ? minimized.has(activeSurface.key) : false;
   const isFullscreen = activeSurface?.size === 'fullscreen';
-  const isSurveyorsEye = activeSurface?.definitionId === 'workspace-gimbal-vision';
+  const isVisualQa = activeSurface?.definitionId === 'workspace-gimbal-vision';
+  // Help on help is noise: the help surfaces and the console already explain
+  // themselves. Public pages keep their own page-guide surface.
+  const showSurfaceHelp =
+    audience === 'workspace' &&
+    activeSurface?.definitionId !== 'help-topic' &&
+    activeSurface?.definitionId !== 'help-index' &&
+    activeSurface?.definitionId !== 'help-fallback' &&
+    activeSurface?.definitionId !== 'surface-console';
   const surfaceOffset = activeSurface ? surfaceOffsets[activeSurface.key] ?? { x: 0, y: 0 } : { x: 0, y: 0 };
+  const isCentered = !isFullscreen && activeSurface?.placement === 'center';
   const surfaceStyle: React.CSSProperties = {
-    ...(isFullscreen ? {} : { transform: `translate(${surfaceOffset.x}px, ${surfaceOffset.y}px)` }),
+    ...(isFullscreen
+      ? {}
+      : isCentered
+        ? {
+            position: 'fixed' as const,
+            left: '50%',
+            top: '50%',
+            transform: `translate(calc(-50% + ${surfaceOffset.x}px), calc(-50% + ${surfaceOffset.y}px))`,
+          }
+        : { transform: `translate(${surfaceOffset.x}px, ${surfaceOffset.y}px)` }),
     maxHeight: isFullscreen ? undefined : 'min(76dvh, calc(100dvh - 1.5rem))',
-    ...(isSurveyorsEye
+    ...(isVisualQa
       ? {
           boxShadow:
             '0 0 0 1px rgba(56,189,248,0.30), 0 0 34px rgba(56,189,248,0.30), 0 24px 80px -28px rgba(56,189,248,0.70)',
@@ -295,7 +324,7 @@ export const A2UISurfaceHost: React.FC<A2UISurfaceHostProps> = ({
       ...previous,
       [drag.key]: {
         x: drag.originX + event.clientX - drag.startX,
-        // Surveyors Eye is bottom-anchored and must never push its header above
+        // Visual QA is bottom-anchored and must never push its header above
         // the viewport or its footer below it. Other surfaces keep free drag.
         y: lockedToViewport ? Math.min(0, Math.max(-maxUp, rawY)) : rawY,
       },
@@ -313,12 +342,15 @@ export const A2UISurfaceHost: React.FC<A2UISurfaceHostProps> = ({
     }
   };
 
+  // Help and every other hosted surface must stay on top of the tool shelf
+  // (z-9986), the quick-thought dock (z-9985), and the Decision 1 inspector
+  // (z-9988), while modals keep the z-9990 layer above them.
   return (
     <>
       <div
         data-testid="a2ui-surface-host"
         aria-live="polite"
-        className="pointer-events-none fixed inset-x-0 bottom-0 z-[9950] flex flex-col items-end gap-2 p-3 sm:p-4"
+        className="pointer-events-none fixed inset-x-0 bottom-0 z-[9989] flex flex-col items-end gap-2 p-3 sm:p-4"
       >
         {surfaces.length > 1 && (
           <div className="pointer-events-auto flex max-w-[97vw] items-center gap-1 overflow-x-auto rounded-lg border border-white/[0.09] bg-[#070e18]/95 p-1 backdrop-blur">
@@ -379,6 +411,24 @@ export const A2UISurfaceHost: React.FC<A2UISurfaceHostProps> = ({
                 </div>
               </div>
               <div className="flex shrink-0 items-center gap-1">
+                {showSurfaceHelp && (
+                  <button
+                    type="button"
+                    data-testid="a2ui-surface-help"
+                    aria-label={`Open help for ${activeSurface.title}`}
+                    title={`Open help for ${activeSurface.title}`}
+                    onClick={() => {
+                      const topic = activeSurface.definitionId
+                        ? findHelpTopicForSurface(activeSurface.definitionId)
+                        : undefined;
+                      if (topic) openHelpTopic(topic.id, 'surface_chrome');
+                      else openHelpFallback({ surfaceTitle: activeSurface.title });
+                    }}
+                    className="rounded border border-white/[0.07] p-1 text-slate-400 transition-colors hover:border-cyan-400/35 hover:bg-cyan-400/10 hover:text-cyan-200"
+                  >
+                    <HelpCircle className="h-3 w-3" />
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => a2uiSurfaceBus.setSize(activeSurface.key, isFullscreen ? 'wide' : 'fullscreen')}
@@ -468,15 +518,20 @@ function getDefinitionGlyph(definitionId: string): string | undefined {
     'page-guide': 'i',
     settings: '⚙',
     help: '?',
+    'help-topic': '?',
+    'help-index': '?',
+    'help-fallback': '?',
     'workspace-cad-manager': '⚙',
     'workspace-raster-underlay': '🖼',
     'workspace-text-editor': 'T',
     'workspace-stormwater': '☔',
     'workspace-dirt-volume': '⛰',
     'workspace-spreadsheet': '▦',
+    'workspace-parcel-data': 'P',
     'point-entry': 'P',
     'explore-cad-standards': '≡',
     'explore-zoning': 'Z',
+    'raw-replay-surface-overview': '◬',
   };
   return glyphs[definitionId];
 }

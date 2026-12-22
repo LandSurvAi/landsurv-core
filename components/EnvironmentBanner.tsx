@@ -39,15 +39,18 @@ export const EnvironmentBanner: React.FC<EnvironmentBannerProps> = ({ environmen
   return (
     <>
       {isMinimized ? (
-        <div className="fixed top-1 right-3 z-[9999] pointer-events-auto">
+        // Keep the pill below the global announcement banner (z-[9999]) so its
+        // dismiss ✕ in the top-right corner stays clickable while the pill is
+        // docked in the same spot.
+        <div className="fixed top-1 right-3 z-[9998] pointer-events-auto">
           <button
             type="button"
             onClick={() => setIsMinimized(false)}
             title={`Click to expand ${isStaging ? 'Staging' : 'Local Dev'} indicator`}
-            className={`flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-mono font-semibold shadow-lg backdrop-blur border transition-all ${
+            className={`flex items-center gap-1.5 pl-2 pr-2.5 py-1 rounded-md text-[11px] font-mono font-semibold shadow-lg backdrop-blur border border-white/10 border-l-4 bg-black transition-all ${
               isStaging
-                ? 'bg-amber-950/90 text-amber-300 border-amber-500/50 hover:bg-amber-900/90'
-                : 'bg-emerald-950/90 text-emerald-300 border-emerald-500/50 hover:bg-emerald-900/90'
+                ? 'border-l-amber-400 text-amber-300 hover:bg-white/[0.06]'
+                : 'border-l-emerald-400 text-emerald-300 hover:bg-white/[0.06]'
             }`}
           >
             <span className={`inline-block w-2 h-2 rounded-full animate-pulse ${isStaging ? 'bg-amber-400' : 'bg-emerald-400'}`} />
@@ -58,10 +61,10 @@ export const EnvironmentBanner: React.FC<EnvironmentBannerProps> = ({ environmen
         <aside
           aria-label="Environment indicator"
           onClick={() => setIsDialogOpen(true)}
-          className={`w-full shrink-0 flex items-center justify-between px-3 py-1 text-xs font-mono border-b shadow-sm z-[9999] cursor-pointer transition-colors select-none ${
+          className={`w-full shrink-0 flex items-center justify-between px-3 py-1 text-xs font-mono bg-black border-b border-white/10 border-l-4 shadow-sm z-[9999] cursor-pointer transition-colors select-none ${
             isStaging
-              ? 'bg-amber-950/95 text-amber-200 border-amber-500/40 hover:bg-amber-900/90'
-              : 'bg-emerald-950/95 text-emerald-200 border-emerald-500/40 hover:bg-emerald-900/90'
+              ? 'border-l-amber-400 text-amber-200 hover:bg-white/[0.06]'
+              : 'border-l-emerald-400 text-emerald-200 hover:bg-white/[0.06]'
           }`}
           title="Click for environment details and production link"
         >
@@ -113,11 +116,7 @@ export const EnvironmentBanner: React.FC<EnvironmentBannerProps> = ({ environmen
             <button
               type="button"
               onClick={() => setIsMinimized(true)}
-              className={`text-[10px] px-2 py-0.5 rounded transition-colors ${
-                isStaging
-                  ? 'text-amber-300/80 hover:text-amber-100 hover:bg-amber-800/40'
-                  : 'text-emerald-300/80 hover:text-emerald-100 hover:bg-emerald-800/40'
-              }`}
+              className="text-[10px] px-2 py-0.5 rounded text-neutral-400 hover:text-white hover:bg-white/10 transition-colors"
               title="Minimize banner to compact pill"
             >
               Minimize

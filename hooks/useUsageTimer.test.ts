@@ -5,10 +5,24 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 describe('useUsageTimer Hook', () => {
   const CREDITS_STORAGE = 'landsurv_compute_credits';
   const API_KEY_STORAGE = 'landsurv_user_api_key';
-  const SECRET_PASSWORD = 's3cur3s3cur3';
+  const SUPERUSER_PASSWORD = 'test-superuser-password';
+
+  const mockSuperUserServer = (accepted = true) => {
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: accepted,
+      json: async () => (accepted
+        ? {
+          superUser: true,
+          token: 'signed-superuser-token',
+          expiresAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+        }
+        : { error: 'Invalid credentials' }),
+    })) as unknown as typeof fetch);
+  };
 
   beforeEach(() => {
     localStorage.clear();
+    mockSuperUserServer();
     vi.clearAllTimers();
     vi.useFakeTimers();
   });
@@ -17,6 +31,7 @@ describe('useUsageTimer Hook', () => {
     localStorage.clear();
     vi.runOnlyPendingTimers();
     vi.useRealTimers();
+    vi.unstubAllGlobals();
   });
 
   describe('Credit Management', () => {
@@ -69,12 +84,12 @@ describe('useUsageTimer Hook', () => {
       expect((result.current as any).deductCredits).toBeUndefined();
     });
 
-    it('should preserve credits when entering superuser mode', () => {
+    it('should preserve credits when entering superuser mode', async () => {
       localStorage.setItem(CREDITS_STORAGE, '5000');
       const { result } = renderHook(() => useUsageTimer());
 
-      act(() => {
-        result.current.unlockWithApiKey(SECRET_PASSWORD);
+      await act(async () => {
+        await result.current.unlockWithSuperUserPassword(SUPERUSER_PASSWORD);
       });
 
       expect(result.current.computeCredits).toBe(5000);
@@ -84,31 +99,49 @@ describe('useUsageTimer Hook', () => {
   });
 
   describe('Superuser Mode', () => {
-    it('should set superuser flag when correct password is entered', () => {
+    it('should not enable superuser when the server rejects the password', async () => {
+      mockSuperUserServer(false);
+      const { result } = renderHook(() => useUsageTimer());
+
+      let success = true;
+      await act(async () => {
+        success = await result.current.unlockWithSuperUserPassword('wrong-password');
+      });
+
+      expect(success).toBe(false);
+      expect(result.current.isSuperUser).toBe(false);
+      expect(localStorage.getItem('landsurv_superuser')).toBeNull();
+      expect(localStorage.getItem('landsurv_superuser_token')).toBeNull();
+    });
+
+    it('should set superuser flag when correct password is entered', async () => {
       const { result } = renderHook(() => useUsageTimer());
       
-      act(() => {
-        const success = result.current.unlockWithApiKey(SECRET_PASSWORD);
-        expect(success).toBe(true);
+      let success = false;
+      await act(async () => {
+        success = await result.current.unlockWithSuperUserPassword(SUPERUSER_PASSWORD);
       });
+      expect(success).toBe(true);
 
       expect(result.current.isSuperUser).toBe(true);
       expect(result.current.hasApiKey).toBe(true);
       expect(result.current.isLocked).toBe(false);
     });
 
-    it('should save superuser flag to localStorage', () => {
+    it('should save the server session to localStorage', async () => {
       const { result } = renderHook(() => useUsageTimer());
       
-      act(() => {
-        result.current.unlockWithApiKey(SECRET_PASSWORD);
+      await act(async () => {
+        await result.current.unlockWithSuperUserPassword(SUPERUSER_PASSWORD);
       });
 
       expect(localStorage.getItem('landsurv_superuser')).toBe('true');
+      expect(localStorage.getItem('landsurv_superuser_token')).toBe('signed-superuser-token');
     });
 
     it('should persist superuser status across re-renders', () => {
       localStorage.setItem('landsurv_superuser', 'true');
+      localStorage.setItem('landsurv_superuser_token', 'signed-superuser-token');
       const { result } = renderHook(() => useUsageTimer());
       
       expect(result.current.isSuperUser).toBe(true);
@@ -121,7 +154,7 @@ describe('useUsageTimer Hook', () => {
       const { result } = renderHook(() => useUsageTimer());
       
       act(() => {
-        const success = result.current.unlockWithApiKey('AIzaSyB4yXTAj_CewqA4m5HfNZ9wREJjbeXp_Rw');
+        const success = result.current.unlockWithApiKey('AIzaSyTESTKEY000000000000000000000000');
         expect(success).toBe(true);
       });
 
@@ -143,7 +176,7 @@ describe('useUsageTimer Hook', () => {
 
     it('should store API key in localStorage', () => {
       const { result } = renderHook(() => useUsageTimer());
-      const testKey = 'AIzaSyB4yXTAj_CewqA4m5HfNZ9wREJjbeXp_Rw';
+      const testKey = 'AIzaSyTESTKEY000000000000000000000000';
       
       act(() => {
         result.current.unlockWithApiKey(testKey);
@@ -153,7 +186,7 @@ describe('useUsageTimer Hook', () => {
     });
 
     it('should load API key from localStorage on mount', () => {
-      const testKey = 'AIzaSyB4yXTAj_CewqA4m5HfNZ9wREJjbeXp_Rw';
+      const testKey = 'AIzaSyTESTKEY000000000000000000000000';
       localStorage.setItem(API_KEY_STORAGE, testKey);
       const { result } = renderHook(() => useUsageTimer());
 
@@ -164,7 +197,7 @@ describe('useUsageTimer Hook', () => {
 
   describe('Multi-Provider Key Routing', () => {
     it('routes OpenAI keys to the OpenAI slot, leaving the Google slot untouched', () => {
-      localStorage.setItem(API_KEY_STORAGE, 'AIzaSyB4yXTAj_CewqA4m5HfNZ9wREJjbeXp_Rw');
+      localStorage.setItem(API_KEY_STORAGE, 'AIzaSyTESTKEY000000000000000000000000');
       const { result } = renderHook(() => useUsageTimer());
       const openaiKey = 'sk-proj-aaaaaaaaaaaaaaaaaaaaaaaa';
 
@@ -173,7 +206,7 @@ describe('useUsageTimer Hook', () => {
       });
 
       expect(localStorage.getItem('landsurv_openai_api_key')).toBe(openaiKey);
-      expect(localStorage.getItem(API_KEY_STORAGE)).toBe('AIzaSyB4yXTAj_CewqA4m5HfNZ9wREJjbeXp_Rw');
+      expect(localStorage.getItem(API_KEY_STORAGE)).toBe('AIzaSyTESTKEY000000000000000000000000');
       expect(result.current.hasApiKey).toBe(true);
     });
 
@@ -232,7 +265,7 @@ describe('useUsageTimer Hook', () => {
     });
 
     it('resetTimer clears third-party provider keys too', () => {
-      localStorage.setItem(API_KEY_STORAGE, 'AIzaSyB4yXTAj_CewqA4m5HfNZ9wREJjbeXp_Rw');
+      localStorage.setItem(API_KEY_STORAGE, 'AIzaSyTESTKEY000000000000000000000000');
       localStorage.setItem('landsurv_openai_api_key', 'sk-proj-aaaaaaaaaaaaaaaaaaaaaaaa');
       localStorage.setItem('landsurv_xai_api_key', 'xai-aaaaaaaaaaaaaaaaaaaaaaaaaaaa');
       localStorage.setItem('landsurv_anthropic_api_key', 'sk-ant-api03-aaaaaaaaaaaaaaaaaaaa');
@@ -252,7 +285,7 @@ describe('useUsageTimer Hook', () => {
 
   describe('Initial State Persistence', () => {
     it('should restore full state from localStorage on mount', () => {
-      const testKey = 'AIzaSyB4yXTAj_CewqA4m5HfNZ9wREJjbeXp_Rw';
+      const testKey = 'AIzaSyTESTKEY000000000000000000000000';
       localStorage.setItem(API_KEY_STORAGE, testKey);
       localStorage.setItem(CREDITS_STORAGE, '7500');
       
@@ -292,6 +325,19 @@ describe('useUsageTimer Hook', () => {
       expect(localStorage.getItem('landsurv_superuser')).toBeNull();
       // Credits should be preserved
       expect(localStorage.getItem(CREDITS_STORAGE)).toBe('5000');
+    });
+
+    it('never locks after 4 hours when the user holds their own API key or an LSAI key', () => {
+      const fiveHoursAgo = Date.now() - 5 * 60 * 60 * 1000;
+      localStorage.setItem('landsurv_usage_start', String(fiveHoursAgo));
+      localStorage.setItem(API_KEY_STORAGE, 'AIzaSyTESTKEY000000000000000000000000');
+
+      const { result } = renderHook(() => useUsageTimer());
+      expect(result.current.isLocked).toBe(false);
+
+      localStorage.setItem(API_KEY_STORAGE, 'lsa_live_example_key_1234567890');
+      const { result: lsaiResult } = renderHook(() => useUsageTimer());
+      expect(lsaiResult.current.isLocked).toBe(false);
     });
   });
 });

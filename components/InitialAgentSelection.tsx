@@ -26,10 +26,11 @@ import { BrainCircuitIcon, CourthouseIcon, RoadIcon, PlumbBobIcon, DocumentDupli
 import { getRetiredAgents, type HomepageAgentType } from '../utils/retiredAgents.ts';
 import { useExperimentalAgentEnabled } from '../hooks/useExperimentalAgentEnabled.ts';
 import { getGlobalSettings, subscribeGlobalSettings } from '../utils/globalSettings.ts';
+import { getEffectiveHolidayTheme, HOLIDAY_OVERRIDE_STORAGE_KEY } from '../utils/holidaySchedule.ts';
 import { CacpBadge } from './CacpBadge.tsx';
 import CacpManifestModal from './CacpManifestModal.tsx';
 import { agentRegistry } from '../services/AgentRegistry';
-import { projectionStates, projectionZones } from '../utils/projections.ts';
+import { proj4DefinitionForProjection, projectionDisplayCode, projectionStates, projectionZones } from '../utils/projections.ts';
 import { detectProjectionForCoordinates, detectProjectionFromBrowser } from '../utils/autoProjection.ts';
 import { ensureCrsRegistered, searchCrs } from '../utils/crs/registry.ts';
 import { getBundledCrs } from '../utils/crs/globalCatalog.ts';
@@ -66,7 +67,7 @@ const CONTACT_EMAIL_LINKS = [
   },
   {
     label: 'Billing',
-    email: 'billing@landsurv.ai',
+    email: 'support@landsurv.ai',
     subject: 'LandSurv.ai Billing Question',
     description: 'Subscriptions, refunds, invoices, and payment questions',
   },
@@ -99,55 +100,16 @@ const CONTACT_EMAIL_LINKS = [
 // Holiday theme type
 export type HolidayTheme = 'halloween' | 'thanksgiving' | 'christmas' | 'nye' | null;
 
-// Get holiday theme override from localStorage
-const getHolidayThemeOverride = (): HolidayTheme | 'auto' => {
-  if (typeof window === 'undefined') return 'auto';
-  const override = localStorage.getItem('landsurv-holiday-theme');
-  if (override === 'halloween' || override === 'thanksgiving' || override === 'christmas' || override === 'nye' || override === 'none') {
-    return override === 'none' ? null : override;
-  }
-  return 'auto';
-};
-
 // Set holiday theme override in localStorage
 export const setHolidayThemeOverride = (theme: 'auto' | 'halloween' | 'thanksgiving' | 'christmas' | 'nye' | 'none') => {
   if (typeof window === 'undefined') return;
-  localStorage.setItem('landsurv-holiday-theme', theme);
+  localStorage.setItem(HOLIDAY_OVERRIDE_STORAGE_KEY, theme);
   // Trigger re-render by dispatching a storage event
   window.dispatchEvent(new Event('storage'));
 };
 
-// Get the current holiday theme based on date or override
-export const getHolidayTheme = (): HolidayTheme => {
-  const override = getHolidayThemeOverride();
-  if (override !== 'auto') return override;
-  
-  const now = new Date();
-  const month = now.getMonth(); // 0-11
-  const day = now.getDate();
-  
-  // Halloween: October 25 - November 1 (last week of October through the 1st)
-  if ((month === 9 && day >= 25) || (month === 10 && day === 1)) {
-    return 'halloween';
-  }
-
-  // Thanksgiving: November 2 - November 30 (after Halloween, before Christmas)
-  if (month === 10 && day >= 2) {
-    return 'thanksgiving';
-  }
-
-  // NYE: December 26 - January 1
-  if ((month === 11 && day >= 26) || (month === 0 && day === 1)) {
-    return 'nye';
-  }
-  
-  // Christmas: December 1 - December 25
-  if (month === 11 && day >= 1 && day <= 25) {
-    return 'christmas';
-  }
-  
-  return null;
-};
+// Get the current holiday theme from the operator calendar, or the override
+export const getHolidayTheme = (): HolidayTheme => getEffectiveHolidayTheme();
 
 // Christmas and NYE share the music and star decorations; Halloween has its own bats
 const isChristmasSeason = () => {
@@ -180,7 +142,7 @@ export const releaseStageLabels: Record<ReleaseStage, { short: string; full: str
 
 // Mapping from AgentType to SEO landing page URLs
 const agentSeoUrls: Partial<Record<AgentType, string>> = {
-  [AgentType.RAW_REPLAY]: 'https://raw.landsurv.ai',
+  [AgentType.RAW_REPLAY]: 'https://raw-replay.landsurv.ai',
   [AgentType.DEED_READER]: 'https://deed.landsurv.ai',
   [AgentType.CIVIL_PLAN_EXPERT]: 'https://plan.landsurv.ai',
   [AgentType.DXF_ANALYZER]: 'https://dxf.landsurv.ai',
@@ -248,8 +210,6 @@ interface InitialAgentSelectionProps {
   onExperimentalAgentPrompt?: (agent: AgentType) => void;
   onShowApiKeySettings: () => void;
   onShowUpgrade: () => void;
-  /** Opens the bundled UAE student sample with metric units and EPSG:3997. */
-  onOpenUaeSample?: () => void;
   // Info & Help props
   onShowDoc: () => void;
   onShowReleaseLog: () => void;
@@ -343,15 +303,6 @@ export const homepageAgentCards = [
         releaseStage: 'alpha' as ReleaseStage
       },
     { 
-        type: AgentType.RAW_REPLAY, 
-        title: 'Raw Replay', 
-        description: 'Open an RW5, TDS, GSI or legacy raw field file and replay the observation sequence in true 3D with a deterministic summary.',
-        icon: BrainCircuitIcon,
-        color: 'cyan',
-        actionType: 'agent' as const,
-        releaseStage: 'alpha' as ReleaseStage
-    },
-    { 
         type: AgentType.CIVIL_DRAFTER, 
         title: 'Civil Drafter', 
         description: 'An advanced AI-powered drafting assistant specializing in intelligent linework recognition, automated plat generation, and seamless CAD workflow integration.',
@@ -360,6 +311,16 @@ export const homepageAgentCards = [
         actionType: 'agent' as const,
         c3dEnabled: true,
         releaseStage: 'alpha' as ReleaseStage
+    },
+    // === RELEASE CANDIDATE ===
+    { 
+        type: AgentType.RAW_REPLAY, 
+        title: 'Raw Replay', 
+        description: 'Open an RW5, TDS, GSI or legacy raw field file and replay the observation sequence in true 3D with a deterministic summary.',
+        icon: BrainCircuitIcon,
+        color: 'cyan',
+        actionType: 'agent' as const,
+        releaseStage: 'rc' as ReleaseStage
     },
     { 
         type: AgentType.ROADING_AGENT, 
@@ -450,8 +411,8 @@ export const homepageAgentCards = [
     },
     { 
         type: AgentType.GNSS_AGENT,
-        title: 'RINEX Agent', 
-        description: 'Process RINEX files to generate high-precision GNSS solutions and perform RTK positioning.',
+        title: 'RINEX Agent (Experimental)', 
+        description: 'Experimental — process RINEX files to generate high-precision GNSS solutions and perform RTK positioning. Can be turned off in Settings → Experimental Agents.',
         icon: SatelliteIcon,
         color: 'lime',
         actionType: 'agent' as const,
@@ -459,8 +420,8 @@ export const homepageAgentCards = [
     },
     {
       type: AgentType.DRONE_AGENT,
-      title: 'Drone Agent',
-      description: 'Stage imagery in temporary processing storage, run photogrammetry through NodeODM, and export deliverables back to connected user storage.',
+      title: 'Drone Agent (Experimental)',
+      description: 'Experimental — stage imagery in temporary processing storage, run photogrammetry through NodeODM, and export deliverables back to connected user storage. Can be turned off in Settings → Experimental Agents.',
       icon: DroneIcon,
       color: 'amber',
       actionType: 'agent' as const,
@@ -486,8 +447,8 @@ export const homepageAgentCards = [
     },
     { 
         type: AgentType.AR_AGENT,
-        title: 'AR Visualization', 
-        description: 'Visualize survey points and data in 3D augmented reality using your Meta Quest headset.',
+        title: 'AR Visualization (Experimental)', 
+        description: 'Experimental — visualize survey points and data in 3D augmented reality using your Meta Quest headset. Can be turned off in Settings → Experimental Agents.',
         icon: ARIcon,
         color: 'rose',
         actionType: 'agent' as const,
@@ -549,7 +510,7 @@ export const homepageAgentCards = [
     },
     {
         type: AgentType.DIRT_VOLUME_AGENT,
-        title: 'Dirt Volume Agent',
+        title: 'Earth Volume Agent',
         description: 'Obtain and compare earthwork quantities — end-area cut/fill from cross sections, TIN-to-TIN surface comparisons, grid takeoffs, and stockpile volumes. Save scenarios, compare design options, and export quantity reports.',
         icon: DirtVolumeIcon,
         color: 'amber',
@@ -893,7 +854,7 @@ const Card: React.FC<{ card: Card, onClick: () => void, onToolOptionClick?: () =
                           <button
                             type="button"
                             onClick={(e) => { e.stopPropagation(); onOpenContouringFromTin(); }}
-                            title="Import a .tin or LandXML surface and use its vertices for contour generation"
+                            title="Import a proprietary .ait or LandXML surface and use its vertices for contour generation"
                             className={QUICK_CHIP_CLASS}
                           >
                             <ArrowUpTrayIcon className="w-3 h-3" />
@@ -991,7 +952,7 @@ const Card: React.FC<{ card: Card, onClick: () => void, onToolOptionClick?: () =
 };
 
 /** Common non-US CRSs shown before the user types, so worldwide support is discoverable. */
-const POPULAR_GLOBAL_CODES = [3997, 32640, 32639, 27700, 2154, 7856, 2193];
+const POPULAR_GLOBAL_CODES = [27700, 2154, 7856, 2193];
 const POPULAR_GLOBAL_CRS = POPULAR_GLOBAL_CODES
   .map(code => getBundledCrs(code))
   .filter((def): def is CrsDefinition => Boolean(def));
@@ -1120,9 +1081,7 @@ const ProjectionMenuButton: React.FC<{
     }
   };
 
-  const label = currentEpsg
-    ? `EPSG:${currentEpsg}`
-    : null;
+  const label = currentEpsg ? projectionDisplayCode(currentEpsg) : null;
 
   const zones = stateCode ? (projectionZones[stateCode] || []) : [];
   const stateName = stateCode ? (projectionStates.find(s => s.code === stateCode)?.name || stateCode) : '';
@@ -1247,7 +1206,7 @@ const ProjectionMenuButton: React.FC<{
                   <button
                     key={z.epsg}
                     onClick={() => {
-                      onSelect?.(stateCode!, z.name, z.epsg, z.proj4def);
+                      onSelect?.(stateCode!, z.name, z.epsg, proj4DefinitionForProjection(z.epsg, z.proj4def));
                       setOpen(false);
                       setStateCode(null);
                     }}
@@ -1256,7 +1215,7 @@ const ProjectionMenuButton: React.FC<{
                   >
                     <div className="flex items-center justify-between">
                       <span>{z.name}</span>
-                      <span className="text-[10px] text-gray-500">EPSG:{z.epsg}</span>
+                      <span className="text-[10px] text-gray-500">{projectionDisplayCode(z.epsg)}</span>
                     </div>
                   </button>
                 );
@@ -1291,11 +1250,20 @@ const GpsStatus: React.FC<{
   }
 
   return (
-    <div className="mt-8 text-sm">
-      <p className={`flex items-center justify-center gap-2 ${statusColor}`}>
+    <div className="mt-8 pb-2 text-sm space-y-1">
+      <p className={`flex flex-wrap items-center justify-center gap-2 ${statusColor}`}>
         <MapPinIcon className="w-4 h-4" />
-        {statusText}
-        {version && <span className="text-gray-500 ml-2">| v{version}</span>}
+        <span>{statusText}</span>
+        {version && <span className="text-gray-500 ml-1">| v{version}</span>}
+        <span className="text-slate-600" aria-hidden="true">·</span>
+        <a
+          href="https://github.com/LandSurvAi/landsurv-core"
+          target="_blank"
+          rel="noopener noreferrer"
+          className="text-xs font-medium text-slate-400 hover:text-cyan-300 transition-colors"
+        >
+          Free CAD forever · <span className="text-emerald-400/85">landsurv-core (Apache-2.0)</span>
+        </a>
       </p>
     </div>
   );
@@ -1309,7 +1277,6 @@ const InitialAgentSelection: React.FC<InitialAgentSelectionProps> = ({
     onExperimentalAgentPrompt,
     onShowApiKeySettings,
     onShowUpgrade,
-    onOpenUaeSample,
     onShowDoc,
     onShowReleaseLog,
     onShowTech,
@@ -1343,6 +1310,9 @@ const InitialAgentSelection: React.FC<InitialAgentSelectionProps> = ({
   const experimentalRoadingEnabled = useExperimentalAgentEnabled(AgentType.ROADING_AGENT);
   const experimentalStormwaterEnabled = useExperimentalAgentEnabled(AgentType.STORMWATER_AGENT);
   const experimentalRedlineEnabled = useExperimentalAgentEnabled(AgentType.REDLINE_AGENT);
+  const experimentalRinexEnabled = useExperimentalAgentEnabled(AgentType.GNSS_AGENT);
+  const experimentalDroneEnabled = useExperimentalAgentEnabled(AgentType.DRONE_AGENT);
+  const experimentalArEnabled = useExperimentalAgentEnabled(AgentType.AR_AGENT);
   const [isJobInfoOpen, setIsJobInfoOpen] = useState(false);
   const [activeInfoAgent, setActiveInfoAgent] = useState<AgentType | null>(null);
   const [showCallUsModal, setShowCallUsModal] = useState(false);
@@ -1422,12 +1392,16 @@ const InitialAgentSelection: React.FC<InitialAgentSelectionProps> = ({
     else onShowSettings();
   };
 
+  const isExperimentalCardDisabled = (agent: AgentType) =>
+    (agent === AgentType.ROADING_AGENT && !experimentalRoadingEnabled) ||
+    (agent === AgentType.STORMWATER_AGENT && !experimentalStormwaterEnabled) ||
+    (agent === AgentType.REDLINE_AGENT && !experimentalRedlineEnabled) ||
+    (agent === AgentType.GNSS_AGENT && !experimentalRinexEnabled) ||
+    (agent === AgentType.DRONE_AGENT && !experimentalDroneEnabled) ||
+    (agent === AgentType.AR_AGENT && !experimentalArEnabled);
+
   const handleCardClick = (card: Card) => {
-    if (
-      (card.type === AgentType.ROADING_AGENT && !experimentalRoadingEnabled) ||
-      (card.type === AgentType.STORMWATER_AGENT && !experimentalStormwaterEnabled) ||
-      (card.type === AgentType.REDLINE_AGENT && !experimentalRedlineEnabled)
-    ) {
+    if (isExperimentalCardDisabled(card.type)) {
       promptExperimentalAgent(card.type);
       return;
     }
@@ -1814,7 +1788,7 @@ const InitialAgentSelection: React.FC<InitialAgentSelectionProps> = ({
 
     return (
     <div className={`flex flex-col h-full relative aesthetic-grid${isThanksgivingTheme() ? ' thanksgiving-ui' : ''}`}>
-      <RegionOnboardingBanner onOpenUaeSample={onOpenUaeSample} />
+      <RegionOnboardingBanner />
       {/* C3D Connect + API Key buttons - now rendered inline above chat bar (see scrollable section) */}
       {onShowC3DConnect && null /* moved inline */}
 
@@ -2079,7 +2053,7 @@ const InitialAgentSelection: React.FC<InitialAgentSelectionProps> = ({
               onClick={onShowUpgrade}
               className="group flex-1 min-w-[calc(20%-0.5rem)] py-2.5 px-3 welcome-chrome-btn rounded-lg backdrop-blur-md border border-dashed transition-all duration-300 flex items-center justify-center gap-2 text-sm font-semibold tracking-tight bg-slate-950/75 hover:bg-slate-900/85 border-slate-400/25 hover:border-emerald-400/50 text-emerald-400 hover:text-emerald-300 shadow-[inset_0_1px_0_0_rgba(255,255,255,0.08)] hover:shadow-lg active:translate-y-0"
               type="button"
-              title="Purchase service access or hosted compute credits"
+              title="Choose a plan or add an Enabling Key"
             >
               <CurrencyDollarIcon className="w-[18px] h-[18px] text-emerald-400 flex-shrink-0 transition-transform duration-200 group-hover:scale-105" />
               <span>Upgrade</span>
@@ -2219,11 +2193,7 @@ const InitialAgentSelection: React.FC<InitialAgentSelectionProps> = ({
                   card={cardWithRelease}
                   onClick={() => handleCardClick(cardWithRelease)}
                   onToolOptionClick={onSelectAgentToolOption ? () => {
-                    if (
-                      (cardWithRelease.type === AgentType.ROADING_AGENT && !experimentalRoadingEnabled) ||
-                      (cardWithRelease.type === AgentType.STORMWATER_AGENT && !experimentalStormwaterEnabled) ||
-                      (cardWithRelease.type === AgentType.REDLINE_AGENT && !experimentalRedlineEnabled)
-                    ) {
+                    if (isExperimentalCardDisabled(cardWithRelease.type)) {
                       promptExperimentalAgent(cardWithRelease.type);
                       return;
                     }

@@ -20,6 +20,7 @@ const DISPLAY_SETTING_KEYS = [
   'pointAttributeScaling',
   'showPointSymbols',
   'pointEfficiencyMode',
+  'pointCurveFitting',
   'showCacpNotifications',
   'showCacpHandlerNotifications',
   'floodHatch',

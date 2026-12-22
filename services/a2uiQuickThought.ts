@@ -37,8 +37,10 @@ export const MAX_QUICK_THOUGHT_FIELDS = 6;
  */
 export const AGENT_INITIAL_QUICK_THOUGHTS: Record<AgentType, string[]> = {
   [AgentType.RAW_REPLAY]: [
-    'Open Raw Replay',
-    'Upload a .rw5 file',
+    // Raw upload is presented once, by the dedicated raw-upload Quick Thought
+    // card. Do not repeat it as an opening choice.
+    'Make it night time',
+    'Turn off the clouds',
     'Explain the field summary',
   ],
   [AgentType.RAW_CRAWLER]: [
@@ -192,7 +194,7 @@ export const AGENT_INITIAL_QUICK_THOUGHTS: Record<AgentType, string[]> = {
     'Compute cut and fill from my sections',
     'Compare two TIN surfaces',
     'Compare saved volume scenarios',
-    'Open Dirt Volume workspace',
+    'Open Earth Volume workspace',
   ],
   [AgentType.STORMWATER_AGENT]: [
     'Run a 25-year runoff quick-check',
@@ -225,10 +227,19 @@ export function getAgentInitialQuickThoughtOptions(
   agent: AgentType,
   context: AgentInitialQuickThoughtContext = {},
 ): string[] {
-  // LSAI is the front door to the whole suite. On a blank canvas, lead with the
-  // three intake actions instead of project questions that cannot be answered yet.
+  // LSAI is the front door to the whole suite. On a blank canvas, stay inside
+  // the supported scope: uploads, point/point-list work, and GIS fetches. Do
+  // not offer deliverable workflows (site plans, roads, storm systems, etc.).
   if (agent === AgentType.LSVZ_AGENT && context.isWorkspaceEmpty) {
-    return ['Upload points', 'Process a deed', 'Upload a PDF'];
+    return [
+      'Define an AOI',
+      'Upload points',
+      'Manage point lists',
+      'Fetch county parcels',
+      'Fetch FEMA flood',
+      'Fetch soils',
+      'Generate contours',
+    ];
   }
   return AGENT_INITIAL_QUICK_THOUGHTS[agent] ?? [];
 }
@@ -466,6 +477,12 @@ export function decomposeMessageForQuickThought(
   };
 
   if (!message || message.role !== MessageRole.MODEL) {
+    return empty;
+  }
+
+  // A durable proactive observation is its own compact block. Decomposing it
+  // again would duplicate the card when the chat closes.
+  if (message.lsaiAwareness) {
     return empty;
   }
 

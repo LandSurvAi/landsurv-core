@@ -57,12 +57,14 @@ export interface DockableToolItem {
 interface AgentToolDockProps {
   activeAgent: AgentType | null;
   items: DockableToolItem[];
-  headerControls?: React.ReactNode;
-  toolsRowAccessories?: React.ReactNode;
   /** Select this docked tool after a toolbar action. */
   requestedTabId?: string | null;
   /** Bump this token to re-apply the requested tab even when the id is unchanged. */
   requestedTabToken?: number;
+  /** Select and flash this tab after an explicit panel alert. */
+  alertedTabId?: string | null;
+  /** Bump this token to replay the flash for the same panel. */
+  alertToken?: number;
   /** Hide the tab strip when the toolbar already switches between the docked tools. */
   hideToolTabs?: boolean;
   /** Workspace panels listed by the shelf header and its no-tools default state (legacy). */
@@ -79,7 +81,6 @@ interface AgentToolDockProps {
   defaultOpenPanelIds?: string[];
   /** Reports which docked tool is actually visible (drives workflow "away" detection). */
   onActiveTabChange?: (tabId: string | null) => void;
-  onClose: () => void;
 }
 
 interface ShelfTab {
@@ -94,6 +95,11 @@ interface ShelfTab {
 }
 
 const TAB_SCROLL_STEP = 140;
+
+/** Share of the Command Reference tab given to the command list by default. */
+const COMMAND_HELP_SPLIT_DEFAULT = 0.8;
+const COMMAND_HELP_SPLIT_MIN = 0.15;
+const COMMAND_HELP_SPLIT_MAX = 0.9;
 
 /** Splash palette for tool buttons, echoing the welcome screen's agent pills. */
 const TOOL_SPLASH_COLORS = [
@@ -203,10 +209,9 @@ const ShelfToolGrid: React.FC<{
             onClick={tool.onSelect}
             title={tool.label}
             style={{
-              borderColor: `${color}4d`,
               transform: 'translateY(var(--shelf-tool-lift, 0px)) scale(var(--shelf-tool-scale, 1))',
             }}
-            className="group relative flex min-w-0 items-center gap-1.5 overflow-hidden rounded-md border bg-white/[0.02] py-1 pl-2.5 pr-2 text-left text-[10px] font-medium text-slate-300 transition-all duration-150 will-change-transform hover:bg-white/[0.06] hover:text-white focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-cyan-300/70 light-theme:bg-white light-theme:text-gray-700 light-theme:hover:bg-gray-100"
+            className="black-hole-btn black-hole-btn--neutral group relative flex min-w-0 items-center gap-1.5 overflow-hidden rounded-md py-1 pl-2.5 pr-2 text-left text-[10px] font-medium text-slate-300 transition-all duration-150 will-change-transform focus-visible:outline-none"
           >
             <span
               aria-hidden="true"
@@ -235,10 +240,10 @@ const ShelfToolGrid: React.FC<{
 export const AgentToolDock: React.FC<AgentToolDockProps> = ({
   activeAgent,
   items,
-  headerControls,
-  toolsRowAccessories,
   requestedTabId,
   requestedTabToken,
+  alertedTabId,
+  alertToken,
   hideToolTabs = false,
   defaultTools = [],
   defaultCadCommands,
@@ -247,7 +252,6 @@ export const AgentToolDock: React.FC<AgentToolDockProps> = ({
   onOpenPanelIdsChange,
   defaultOpenPanelIds = [],
   onActiveTabChange,
-  onClose,
 }) => {
   const effectiveAgent = activeAgent || AgentType.LSVZ_AGENT;
   const agentMeta = agentConfig[effectiveAgent];
@@ -283,6 +287,65 @@ export const AgentToolDock: React.FC<AgentToolDockProps> = ({
   const [panelQuery, setPanelQuery] = useState('');
   const tabStripRef = useRef<HTMLDivElement>(null);
   const [tabScroll, setTabScroll] = useState({ left: false, right: false });
+  const [chromeAlertTabId, setChromeAlertTabId] = useState<string | null>(null);
+
+  // Command Reference split: the command list and the colorful tool tray can
+  // be re-proportioned by dragging the divider between them. The drag writes a
+  // CSS variable straight to the pane container and commits one state update
+  // on release, so the long command list does not re-render at pointer rate.
+  const [commandHelpSplit, setCommandHelpSplit] = useState(COMMAND_HELP_SPLIT_DEFAULT);
+  const commandHelpSplitRef = useRef<HTMLDivElement | null>(null);
+  const commandHelpDragCleanupRef = useRef<(() => void) | null>(null);
+
+  const applyCommandHelpSplitPreview = (split: number) => {
+    commandHelpSplitRef.current?.style.setProperty('--command-help-split', String(split));
+  };
+
+  const handleCommandHelpSplitMouseDown = (event: React.MouseEvent<HTMLDivElement>) => {
+    if (event.button !== 0) return;
+    const container = commandHelpSplitRef.current;
+    if (!container) return;
+    const height = container.getBoundingClientRect().height;
+    if (height <= 0) return;
+    event.preventDefault();
+
+    const startY = event.clientY;
+    const startSplit = commandHelpSplit;
+    let nextSplit = startSplit;
+
+    const handleMove = (moveEvent: MouseEvent) => {
+      const delta = (moveEvent.clientY - startY) / height;
+      nextSplit = Math.min(
+        COMMAND_HELP_SPLIT_MAX,
+        Math.max(COMMAND_HELP_SPLIT_MIN, startSplit + delta)
+      );
+      applyCommandHelpSplitPreview(nextSplit);
+    };
+
+    const cleanup = () => {
+      window.removeEventListener('mousemove', handleMove);
+      window.removeEventListener('mouseup', handleUp);
+      window.removeEventListener('blur', handleUp);
+      commandHelpDragCleanupRef.current = null;
+    };
+
+    const handleUp = () => {
+      cleanup();
+      setCommandHelpSplit(nextSplit);
+    };
+
+    window.addEventListener('mousemove', handleMove);
+    window.addEventListener('mouseup', handleUp);
+    window.addEventListener('blur', handleUp);
+    commandHelpDragCleanupRef.current = cleanup;
+  };
+
+  const resetCommandHelpSplit = () => {
+    applyCommandHelpSplitPreview(COMMAND_HELP_SPLIT_DEFAULT);
+    setCommandHelpSplit(COMMAND_HELP_SPLIT_DEFAULT);
+  };
+
+  useEffect(() => () => commandHelpDragCleanupRef.current?.(), []);
 
   const openPanels = effectiveOpenPanelIds
     .map(id => panelCatalog.find(panel => panel.id === id))
@@ -370,6 +433,28 @@ export const AgentToolDock: React.FC<AgentToolDockProps> = ({
       setSelectedTabId(requestedTabId);
     }
   }, [requestedTabId, requestedTabToken, requestedTabAvailable]);
+
+  // A panel alert selects the target and flashes its chip. Keep the chip in
+  // view even when the strip has scrolled; the token replays the animation.
+  useEffect(() => {
+    if (!alertedTabId || !alertToken) return;
+    if (!tabIdsKey.split('|').includes(alertedTabId)) return;
+    setSelectedTabId(alertedTabId);
+    setChromeAlertTabId(alertedTabId);
+    const frame = window.requestAnimationFrame(() => {
+      const strip = tabStripRef.current;
+      const tab = strip
+        ? Array.from(strip.querySelectorAll<HTMLElement>('[data-shelf-tab-id]'))
+          .find(node => node.dataset.shelfTabId === alertedTabId)
+        : null;
+      tab?.scrollIntoView?.({ block: 'nearest', inline: 'center', behavior: 'smooth' });
+    });
+    const timer = window.setTimeout(() => setChromeAlertTabId(null), 2800);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      window.clearTimeout(timer);
+    };
+  }, [alertedTabId, alertToken, tabIdsKey]);
 
   useEffect(() => {
     onActiveTabChange?.(activeTabId);
@@ -480,11 +565,9 @@ export const AgentToolDock: React.FC<AgentToolDockProps> = ({
               allPanelsMenu.open();
             }
           }}
-          className={`flex h-7 items-center gap-1 rounded-md px-2 text-[10px] font-semibold transition-colors ${
-            allPanelsMenu.isOpen
-              ? 'bg-cyan-500/15 text-cyan-200'
-              : 'text-slate-400 hover:bg-white/[0.06] hover:text-slate-100'
-          }`}
+          className={`black-hole-btn ${
+            allPanelsMenu.isOpen ? 'black-hole-btn--cyan text-white' : 'black-hole-btn--neutral text-slate-300'
+          } flex h-7 items-center gap-1 rounded-md px-2 text-[10px] font-semibold transition-colors`}
           title="Panels — search and open a workspace panel"
           aria-haspopup="dialog"
           aria-expanded={allPanelsMenu.isOpen}
@@ -516,7 +599,7 @@ export const AgentToolDock: React.FC<AgentToolDockProps> = ({
                 type="button"
                 onClick={allPanelsMenu.close}
                 aria-label="Close panel list"
-                className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-slate-500 hover:bg-white/10 hover:text-slate-200 light-theme:hover:bg-gray-100"
+                className="black-hole-btn black-hole-btn--neutral flex h-5 w-5 shrink-0 items-center justify-center rounded text-slate-300"
               >
                 <X className="h-3.5 w-3.5" />
               </button>
@@ -545,11 +628,9 @@ export const AgentToolDock: React.FC<AgentToolDockProps> = ({
                             openPanel(panel.id);
                             allPanelsMenu.close();
                           }}
-                          className={`flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[11.5px] font-medium transition-colors ${
-                            isActive
-                              ? 'bg-cyan-400/10 text-cyan-100 light-theme:bg-cyan-50 light-theme:text-cyan-800'
-                              : 'text-slate-300 hover:bg-white/[0.06] hover:text-white light-theme:text-gray-700 light-theme:hover:bg-gray-100'
-                          }`}
+                          className={`black-hole-btn ${
+                            isActive ? 'black-hole-btn--cyan text-white' : 'black-hole-btn--neutral text-slate-300'
+                          } flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[11.5px] font-medium transition-colors`}
                         >
                           <span className="flex h-4 w-4 shrink-0 items-center justify-center text-cyan-300/80">
                             {panel.icon}
@@ -574,97 +655,18 @@ export const AgentToolDock: React.FC<AgentToolDockProps> = ({
 
   return (
     <div className="flex flex-col h-full bg-[#0a0f16] text-gray-200 light-theme:bg-gray-100 light-theme:text-gray-800">
-      {/* Tools-first header: no title strip, so the shelf starts with controls. */}
+      {/* Single header line: tabs, active-tool actions and the panel launcher. */}
       <header className="flex-shrink-0 border-b border-white/[0.06] bg-[#080d14] light-theme:border-gray-300/40 light-theme:bg-white">
-        <div className="flex items-center gap-1.5 px-2 py-1.5">
-          <div className="scrollbar-hide flex min-w-0 flex-1 flex-wrap items-center gap-1.5 overflow-x-auto">
-            {toolsRowAccessories}
-            {headerControls}
-          </div>
-          {activeDockedItem?.headerActions}
-          {activeDockedItem?.onFullscreen && (
-            <button
-              type="button"
-              onClick={activeDockedItem.onFullscreen}
-              data-testid="agent-tool-fullscreen"
-              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-500 transition-colors hover:bg-cyan-500/10 hover:text-cyan-300"
-              title={`Open ${activeDockedItem.title} fullscreen`}
-              aria-label={`Open ${activeDockedItem.title} fullscreen`}
-            >
-              <Maximize2 className="h-3.5 w-3.5" />
-            </button>
-          )}
-          {defaultTools.length > 0 && panelCatalog.length === 0 && (
-            <div className="relative" ref={legacyPanelsMenu.containerRef}>
-              <button
-                ref={legacyPanelsMenu.triggerRef}
-                type="button"
-                onClick={() => (legacyPanelsMenu.isOpen ? legacyPanelsMenu.close() : legacyPanelsMenu.open())}
-                className={`flex h-7 shrink-0 items-center gap-1 rounded-lg px-2 text-[10px] font-semibold transition-colors ${
-                  legacyPanelsMenu.isOpen
-                    ? 'bg-cyan-500/15 text-cyan-200'
-                    : 'text-slate-400 hover:bg-white/[0.06] hover:text-slate-100'
-                }`}
-                title="Panels — open a workspace panel"
-                aria-haspopup="menu"
-                aria-expanded={legacyPanelsMenu.isOpen}
-                data-testid="tool-shelf-panels-menu"
-              >
-                Panels
-                <ChevronDownIcon className={`h-3 w-3 transition-transform ${legacyPanelsMenu.isOpen ? 'rotate-180' : ''}`} />
-              </button>
-              {legacyPanelsMenu.isOpen && (
-                <div
-                  role="menu"
-                  data-testid="tool-shelf-panels-dropdown"
-                  className="scrollbar-hide absolute right-0 top-full z-50 mt-1 max-h-[60vh] w-60 overflow-y-auto rounded-lg border border-white/10 bg-[#0b1119]/95 p-1.5 text-slate-300 shadow-2xl backdrop-blur-md light-theme:border-gray-300 light-theme:bg-white light-theme:text-gray-700"
-                >
-                  <div className="px-2 pb-1 pt-0.5 text-[9px] font-bold uppercase tracking-[0.18em] text-slate-500">
-                    Panels
-                  </div>
-                  {defaultTools.map(tool => (
-                    <button
-                      key={tool.id}
-                      type="button"
-                      role="menuitem"
-                      data-testid={`tool-shelf-panels-item-${tool.id}`}
-                      onClick={() => {
-                        legacyPanelsMenu.close();
-                        tool.onSelect();
-                      }}
-                      className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[11.5px] font-medium transition-colors hover:bg-white/[0.06] hover:text-white light-theme:hover:bg-gray-100"
-                    >
-                      {tool.icon}
-                      <span className="truncate">{tool.label}</span>
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
-          <button
-            type="button"
-            onClick={onClose}
-            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-500 transition-colors hover:bg-white/[0.06] hover:text-slate-100"
-            title="Collapse the tool shelf"
-            aria-label="Collapse the tool shelf"
-          >
-            <ChevronDownIcon className="h-4 w-4" />
-          </button>
-        </div>
-
-        {/* Unified tab bar: every docked tool and open panel lives on the
-            same shelf, with scroll controls and a searchable launcher so the
-            strip stays usable with dozens of panels. */}
-        {!hideToolTabs && (tabs.length > 0 || panelCatalog.length > 0) && (
-          <div className="flex items-center gap-0.5 border-t border-white/[0.05] bg-black/25 px-1 py-1">
+        {/* One line: tabs, active-tool actions and the panel launcher. */}
+        {!hideToolTabs && (tabs.length > 0 || panelCatalog.length > 0 || defaultTools.length > 0) && (
+          <div className="flex items-center gap-0.5 bg-black/25 px-1 py-1">
             <button
               type="button"
               onClick={() => scrollTabs(-1)}
               disabled={!tabScroll.left}
               aria-label="Scroll tabs left"
               title="Scroll tabs left"
-              className="flex h-6 w-6 shrink-0 items-center justify-center rounded text-slate-500 transition-colors hover:bg-white/[0.06] hover:text-slate-200 disabled:pointer-events-none disabled:opacity-25"
+              className="black-hole-btn black-hole-btn--neutral flex h-6 w-6 shrink-0 items-center justify-center rounded text-slate-300 transition-colors disabled:pointer-events-none disabled:opacity-25"
             >
               <ChevronLeft className="h-3.5 w-3.5" />
             </button>
@@ -677,16 +679,20 @@ export const AgentToolDock: React.FC<AgentToolDockProps> = ({
             >
               {tabs.map(tab => {
                 const isSelected = activeTabId === tab.id;
+                const isAlerted = chromeAlertTabId === tab.id;
                 return (
                   <div
                     key={tab.id}
                     data-shelf-tab-id={tab.id}
-                    className={`group/tab flex h-7 shrink-0 items-center overflow-hidden rounded-md border transition-colors ${
-                      isSelected
-                        ? 'border-cyan-400/40 bg-cyan-400/10 text-cyan-100 shadow-sm'
+                    data-panel-alert={isAlerted ? 'true' : undefined}
+                    className={`group/tab black-hole-btn flex h-7 shrink-0 items-center overflow-hidden rounded-md transition-colors ${
+                      isAlerted
+                        ? 'panel-alert-chip black-hole-btn--amber text-amber-100'
+                        : isSelected
+                        ? 'black-hole-btn--cyan text-white'
                         : tab.isFloating
-                        ? 'border-dashed border-cyan-500/30 bg-cyan-950/25 text-cyan-300/80 hover:bg-cyan-900/30'
-                        : 'border-transparent text-slate-400 hover:bg-white/[0.05] hover:text-slate-200'
+                        ? 'black-hole-btn--cyan border-dashed text-cyan-200/80'
+                        : 'black-hole-btn--neutral text-slate-300/80'
                     }`}
                   >
                     <button
@@ -734,11 +740,69 @@ export const AgentToolDock: React.FC<AgentToolDockProps> = ({
               disabled={!tabScroll.right}
               aria-label="Scroll tabs right"
               title="Scroll tabs right"
-              className="flex h-6 w-6 shrink-0 items-center justify-center rounded text-slate-500 transition-colors hover:bg-white/[0.06] hover:text-slate-200 disabled:pointer-events-none disabled:opacity-25"
+              className="black-hole-btn black-hole-btn--neutral flex h-6 w-6 shrink-0 items-center justify-center rounded text-slate-300 transition-colors disabled:pointer-events-none disabled:opacity-25"
             >
               <ChevronRight className="h-3.5 w-3.5" />
             </button>
-            {panelCatalog.length > 0 && renderPanelMenu()}
+            {activeDockedItem?.headerActions}
+            {activeDockedItem?.onFullscreen && (
+              <button
+                type="button"
+                onClick={activeDockedItem.onFullscreen}
+                data-testid="agent-tool-fullscreen"
+                className="black-hole-btn black-hole-btn--neutral flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-300 transition-colors"
+                title={`Open ${activeDockedItem.title} fullscreen`}
+                aria-label={`Open ${activeDockedItem.title} fullscreen`}
+              >
+                <Maximize2 className="h-3.5 w-3.5" />
+              </button>
+            )}
+            {panelCatalog.length > 0 ? renderPanelMenu() : defaultTools.length > 0 ? (
+              <div className="relative" ref={legacyPanelsMenu.containerRef}>
+                <button
+                  ref={legacyPanelsMenu.triggerRef}
+                  type="button"
+                  onClick={() => (legacyPanelsMenu.isOpen ? legacyPanelsMenu.close() : legacyPanelsMenu.open())}
+                  className={`black-hole-btn ${
+                    legacyPanelsMenu.isOpen ? 'black-hole-btn--cyan text-white' : 'black-hole-btn--neutral text-slate-300'
+                  } flex h-7 shrink-0 items-center gap-1 rounded-lg px-2 text-[10px] font-semibold transition-colors`}
+                  title="Panels — open a workspace panel"
+                  aria-haspopup="menu"
+                  aria-expanded={legacyPanelsMenu.isOpen}
+                  data-testid="tool-shelf-panels-menu"
+                >
+                  Panels
+                  <ChevronDownIcon className={`h-3 w-3 transition-transform ${legacyPanelsMenu.isOpen ? 'rotate-180' : ''}`} />
+                </button>
+                {legacyPanelsMenu.isOpen && (
+                  <div
+                    role="menu"
+                    data-testid="tool-shelf-panels-dropdown"
+                    className="scrollbar-hide absolute right-0 top-full z-50 mt-1 max-h-[60vh] w-60 overflow-y-auto rounded-lg border border-white/10 bg-[#0b1119]/95 p-1.5 text-slate-300 shadow-2xl backdrop-blur-md light-theme:border-gray-300 light-theme:bg-white light-theme:text-gray-700"
+                  >
+                    <div className="px-2 pb-1 pt-0.5 text-[9px] font-bold uppercase tracking-[0.18em] text-slate-500">
+                      Panels
+                    </div>
+                    {defaultTools.map(tool => (
+                      <button
+                        key={tool.id}
+                        type="button"
+                        role="menuitem"
+                        data-testid={`tool-shelf-panels-item-${tool.id}`}
+                        onClick={() => {
+                          legacyPanelsMenu.close();
+                          tool.onSelect();
+                        }}
+                        className="black-hole-btn black-hole-btn--neutral flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[11.5px] font-medium text-slate-300 transition-colors"
+                      >
+                        {tool.icon}
+                        <span className="truncate">{tool.label}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ) : null}
           </div>
         )}
       </header>
@@ -752,13 +816,38 @@ export const AgentToolDock: React.FC<AgentToolDockProps> = ({
             className="flex-1 min-h-0 flex flex-col"
           >
             {activeTab.id === 'command-help' && defaultTools.length > 0 ? (
-              <>
-                <div className="scrollbar-hide min-h-0 flex-[4] overflow-y-auto">
+              <div
+                ref={commandHelpSplitRef}
+                data-testid="command-reference-split"
+                className="flex min-h-0 flex-1 flex-col"
+                style={{ '--command-help-split': commandHelpSplit } as React.CSSProperties}
+              >
+                <div
+                  data-testid="command-reference-commands"
+                  className="scrollbar-hide min-h-0 overflow-y-auto"
+                  style={{ flexGrow: 'var(--command-help-split)', flexBasis: 0 }}
+                >
                   {activeTab.renderBody()}
                 </div>
                 <div
+                  data-testid="command-reference-split-handle"
+                  role="separator"
+                  aria-orientation="horizontal"
+                  aria-label="Resize the command reference and tool tray"
+                  aria-valuemin={Math.round(COMMAND_HELP_SPLIT_MIN * 100)}
+                  aria-valuemax={Math.round(COMMAND_HELP_SPLIT_MAX * 100)}
+                  aria-valuenow={Math.round(commandHelpSplit * 100)}
+                  title="Drag to resize the command list and tools. Double-click to reset."
+                  onMouseDown={handleCommandHelpSplitMouseDown}
+                  onDoubleClick={resetCommandHelpSplit}
+                  className="group relative z-10 flex h-3 shrink-0 cursor-row-resize items-center justify-center border-y border-white/[0.07] bg-[#070c12] transition-colors hover:bg-cyan-400/10 light-theme:border-gray-200 light-theme:bg-gray-50"
+                >
+                  <span className="pointer-events-none h-[3px] w-9 rounded-full bg-white/20 transition-colors group-hover:bg-cyan-300/80 light-theme:bg-gray-400/60" />
+                </div>
+                <div
                   data-testid="command-reference-tools"
-                  className="flex min-h-0 flex-[1] flex-col border-t border-white/[0.07] bg-black/20 p-2 light-theme:border-gray-200 light-theme:bg-gray-50"
+                  className="flex min-h-0 flex-col bg-black/20 p-2 light-theme:bg-gray-50"
+                  style={{ flexGrow: 'calc(1 - var(--command-help-split))', flexBasis: 0 }}
                 >
                   <div className="mb-1 flex items-center justify-between px-0.5">
                     <p className="text-[9px] font-bold uppercase tracking-[0.18em] text-slate-500">
@@ -772,7 +861,7 @@ export const AgentToolDock: React.FC<AgentToolDockProps> = ({
                     <ShelfToolGrid tools={defaultTools} testIdPrefix="command-reference-tool" />
                   </div>
                 </div>
-              </>
+              </div>
             ) : (
               activeTab.renderBody()
             )}
@@ -800,7 +889,7 @@ export const AgentToolDock: React.FC<AgentToolDockProps> = ({
                           item.onDock();
                           setSelectedTabId(item.id);
                         }}
-                        className="inline-flex items-center gap-1 rounded-md border border-cyan-500/30 bg-cyan-950/30 px-1.5 py-0.5 text-[9.5px] font-semibold text-cyan-200 transition-colors hover:bg-cyan-900/40"
+                        className="black-hole-btn black-hole-btn--cyan inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[9.5px] font-semibold text-white transition-colors"
                       >
                         <ArrowDownOnSquareIcon className="h-3 w-3 text-cyan-400" />
                         <span className="max-w-[150px] truncate">Move {item.title}</span>
@@ -859,7 +948,7 @@ export const AgentToolDock: React.FC<AgentToolDockProps> = ({
                       item.onDock();
                       setSelectedTabId(item.id);
                     }}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-950/50 px-3 py-1.5 text-xs font-semibold text-cyan-200 hover:bg-cyan-900/60 transition-colors"
+                    className="black-hole-btn black-hole-btn--cyan inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold text-white transition-colors"
                   >
                     <ArrowDownOnSquareIcon className="w-4 h-4 text-cyan-400" />
                     <span>Move {item.title} to Toolshelf</span>
@@ -879,7 +968,7 @@ export const AgentToolDock: React.FC<AgentToolDockProps> = ({
                       type="button"
                       data-testid={`tool-shelf-default-${tool.id}`}
                       onClick={tool.onSelect}
-                      className="flex w-full items-center gap-2 rounded-lg border border-white/[0.06] bg-white/[0.02] px-2.5 py-1.5 text-left text-[11px] font-medium text-slate-300 transition-colors hover:border-cyan-400/30 hover:bg-cyan-400/[0.06] hover:text-cyan-100 light-theme:border-gray-200 light-theme:bg-white light-theme:text-gray-700 light-theme:hover:bg-gray-100"
+                      className="black-hole-btn black-hole-btn--neutral flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[11px] font-medium text-slate-300 transition-colors"
                     >
                       {tool.icon}
                       <span className="truncate">{tool.label}</span>

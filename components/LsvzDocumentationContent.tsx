@@ -19,6 +19,7 @@ import {
   LSVZ_SPEC_RELEASE,
 } from '../utils/lsvzSchema';
 import { APP_VERSION } from '../utils/appVersion';
+import { CACP_SPEC_VERSION } from './CacpSubdomainPage';
 
 const exampleManifest = renderExampleManifest(APP_VERSION);
 const fieldCount = lsvzFieldCount();
@@ -229,6 +230,12 @@ export const LsvzDocumentationContent: React.FC = () => {
                   Every other entry is a source file or an agent-produced artifact. Nothing proprietary is
                   hidden in a binary database.
                 </p>
+                <p>
+                  Parcel data is first-class, not inferred from linework. The <code className="font-mono text-cyan-300">parcels</code>{' '}
+                  array stores each boundary together with its owner, legal description, assessed/market/taxable
+                  values, taxes, latest sale and history, complete source attributes, and provenance. A county
+                  fetch can therefore answer landowner-list and valuation questions without a second download.
+                </p>
               </div>
               <div className="rounded-xl border border-white/[0.08] bg-slate-950/50 p-4">
                 <div className="flex items-center gap-2 text-xs font-semibold text-white">
@@ -381,7 +388,7 @@ export const LsvzDocumentationContent: React.FC = () => {
               <article className="rounded-xl border border-emerald-400/20 bg-emerald-950/10 p-5">
                 <div className="flex items-center gap-2">
                   <Waypoints className="h-4 w-4 text-emerald-400" />
-                  <h3 className="text-sm font-semibold text-white">CACP v1.3 project memory</h3>
+                  <h3 className="text-sm font-semibold text-white">CACP v{CACP_SPEC_VERSION} project memory</h3>
                 </div>
                 <p className="mt-2 text-[13px] leading-6 text-gray-400">
                   Cross-agent work is persisted where it changes the project: point-number reservations,
@@ -392,6 +399,7 @@ export const LsvzDocumentationContent: React.FC = () => {
                 <ul className="mt-3 space-y-1.5 text-[11px] text-gray-500">
                   <li><code className="font-mono text-emerald-300">cacpReservations</code> · point blocks owned by an agent</li>
                   <li><code className="font-mono text-emerald-300">knowledgeFacts</code> · sourced, timestamped facts</li>
+                  <li><code className="font-mono text-emerald-300">parcels</code> · boundary + owner/legal/value/tax/sale records with provenance</li>
                   <li><code className="font-mono text-emerald-300">descriptionKeys</code> · VLM-to-CAD code registry</li>
                   <li><code className="font-mono text-emerald-300">keyframeCache</code> · event-linked visual evidence</li>
                 </ul>
@@ -418,7 +426,7 @@ export const LsvzDocumentationContent: React.FC = () => {
 
             <div className="mt-4 overflow-hidden rounded-xl border border-white/[0.08] bg-slate-950/70">
               <div className="flex items-center justify-between border-b border-white/[0.06] px-4 py-2.5">
-                <span className="font-mono text-[10px] uppercase tracking-[0.14em] text-gray-500">CACP message shape · v1.3</span>
+                <span className="font-mono text-[10px] uppercase tracking-[0.14em] text-gray-500">CACP message shape · v{CACP_SPEC_VERSION}</span>
                 <button type="button" onClick={() => copy(`{"id":"msg_01J...","from":"BOUNDARY_AGENT","to":"POINT_EDITOR","command":"request_next_point_number","data":{"count":6},"metadata":{"traceId":"trace-...","requiresResponse":true},"timestamp":1762891200000}`, setCopiedMessage)} className="inline-flex items-center gap-1 text-[10px] text-gray-500 transition-colors hover:text-cyan-300">
                   {copiedMessage ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
                   {copiedMessage ? 'Copied' : 'Copy'}
@@ -492,9 +500,11 @@ export const LsvzDocumentationContent: React.FC = () => {
               ))}
             </div>
             <div className="mt-4 rounded-lg border border-amber-400/20 bg-amber-950/15 px-4 py-3 text-[12px] leading-6 text-amber-100/80">
-              <strong className="text-amber-200">v1.3 note.</strong> The manifest adds the Redline run group and the
-              parametric road-model record. Legacy <code className="font-mono">roadCorridors</code> entries remain
-              readable; new models use the baseline-linked <code className="font-mono">road-model</code> mode.
+              <strong className="text-amber-200">v{LSVZ_SPEC_VERSION} note.</strong> The manifest adds the timeline
+              group for feature and sketch history, the embedded training index for read-only replay bundles, and
+              first-class parcel records with ownership, valuation, and source provenance. Legacy{' '}
+              <code className="font-mono">roadCorridors</code> entries remain readable; new models use the
+              baseline-linked <code className="font-mono">road-model</code> mode.
             </div>
           </section>
 

@@ -231,7 +231,7 @@ export const DIRT_VOLUME_SKILLS: SkillSchema[] = [
   },
   {
     id: 'dirt_volume_format_report',
-    name: 'Format Dirt Volume Report',
+    name: 'Format Earth Volume Report',
     description:
       'Returns a copy-ready earthwork quantity report for one saved scenario (or the latest result) and ' +
       'optionally the scenario comparison. Use when the user asks to "write it up", "create the report", ' +
@@ -257,7 +257,7 @@ export const DIRT_VOLUME_SKILLS: SkillSchema[] = [
   },
   {
     id: 'dirt_volume_export_pdf',
-    name: 'Export Dirt Volume Report (PDF)',
+    name: 'Export Earth Volume Report (PDF)',
     type: 'action',
     description:
       'Builds and downloads a PDF earthwork quantity report for a saved scenario, with the comparison table ' +
@@ -278,10 +278,10 @@ export const DIRT_VOLUME_SKILLS: SkillSchema[] = [
   },
   {
     id: 'dirt_volume_open_panel',
-    name: 'Open Dirt Volume Workspace',
+    name: 'Open Earth Volume Workspace',
     type: 'action',
     description:
-      'Opens the Dirt Volume workspace in the agent chat so the user can enter sections or pick project TINs, ' +
+      'Opens the Earth Volume workspace in the agent chat so the user can enter sections or pick project TINs, ' +
       'compute quantities, save scenarios, compare them, and export the report.',
     inputs: {},
     outputs: {

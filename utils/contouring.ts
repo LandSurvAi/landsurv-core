@@ -1,4 +1,5 @@
 import { type SurveyPoint, type SurveyLine, type ContourLabel, type ProfilePoint, type IsoPath, type TinSurface, type ContourInclusionMode } from '../types.ts';
+import { createSurveyPointLookup, resolveLineEndpoint } from './inclusionBoundary.ts';
 
 // Types for Delaunay triangulation
 export type DPoint = { x: number; y: number; z: number; };
@@ -239,12 +240,18 @@ function segmentsIntersect(p1: DPoint, q1: DPoint, p2: DPoint, q2: DPoint): bool
 
 // ── Polygon helpers for inclusion/exclusion zones ─────────────────────────────
 
-/** Extract {x1,y1,x2,y2} pairs from SurveyLine segments using fromPt/toPt. */
-function getSegPairs(surveyLines: SurveyLine[]): Array<{ x1: number; y1: number; x2: number; y2: number }> {
+/** Extract segment pairs, preferring live point references over cached endpoints. */
+function getSegPairs(
+    surveyLines: SurveyLine[],
+    points: readonly SurveyPoint[] = [],
+): Array<{ x1: number; y1: number; x2: number; y2: number }> {
+    const lookup = createSurveyPointLookup(points);
     const result: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
     for (const l of surveyLines) {
-        if (l.fromPt && l.toPt) {
-            result.push({ x1: l.fromPt.x, y1: l.fromPt.y, x2: l.toPt.x, y2: l.toPt.y });
+        const from = resolveLineEndpoint(l, 'from', lookup);
+        const to = resolveLineEndpoint(l, 'to', lookup);
+        if (from && to) {
+            result.push({ x1: from.x, y1: from.y, x2: to.x, y2: to.y });
         }
     }
     return result;
@@ -538,10 +545,10 @@ export function generateContours(
     if (surveyPoints.length < 3) return { lines: [], labels: [], elevationReport: emptyElevationReport() };
 
     // ── Build inclusion/exclusion polygons ─────────────────────────────────
-    const inclSegs = getSegPairs(inclusionLines ?? []);
+    const inclSegs = getSegPairs(inclusionLines ?? [], surveyPoints);
     const inclPoly = inclSegs.length >= 3 ? buildPolygonFromSegments(inclSegs) : null;
 
-    const exclSegs = getSegPairs(exclusionLines ?? []);
+    const exclSegs = getSegPairs(exclusionLines ?? [], surveyPoints);
     const exclPoly = exclSegs.length >= 3 ? buildPolygonFromSegments(exclSegs) : null;
 
     // ── Filter survey points by inclusion/exclusion zones ──────────────────
@@ -737,10 +744,10 @@ export function generateContoursAsIsoPaths(
 ): { isoPaths: IsoPath[], labels: ContourLabel[], elevationReport: ElevationFilterReport } {
     if (surveyPoints.length < 3) return { isoPaths: [], labels: [], elevationReport: emptyElevationReport() };
 
-    const inclSegs = getSegPairs(inclusionLines ?? []);
+    const inclSegs = getSegPairs(inclusionLines ?? [], surveyPoints);
     const inclPoly = inclSegs.length >= 3 ? buildPolygonFromSegments(inclSegs) : null;
 
-    const exclSegs = getSegPairs(exclusionLines ?? []);
+    const exclSegs = getSegPairs(exclusionLines ?? [], surveyPoints);
     const exclPoly = exclSegs.length >= 3 ? buildPolygonFromSegments(exclSegs) : null;
 
     const keepInside = inclusionMode !== 'outside';

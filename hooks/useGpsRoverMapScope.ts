@@ -19,6 +19,8 @@ function sameGoogleMaps(
     left.enabled === right.enabled &&
     left.apiKey === right.apiKey &&
     left.mapType === right.mapType &&
+    left.pasdaSource === right.pasdaSource &&
+    left.stateImagerySourceId === right.stateImagerySourceId &&
     left.opacity === right.opacity &&
     left.scale === right.scale &&
     left.showLabels === right.showLabels

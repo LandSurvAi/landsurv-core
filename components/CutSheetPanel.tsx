@@ -31,11 +31,11 @@ const CutSheetPanel: React.ForwardRefRenderFunction<CutSheetPanelHandles, CutShe
 
     const headerRow = new docx.TableRow({
         children: [
-            new docx.TableCell({ children: [new docx.Paragraph({ text: 'Point #', bold: true })] }),
-            new docx.TableCell({ children: [new docx.Paragraph({ text: 'Description', bold: true })] }),
-            new docx.TableCell({ children: [new docx.Paragraph({ text: 'Design Elev', bold: true })] }),
-            new docx.TableCell({ children: [new docx.Paragraph({ text: 'Field Elev', bold: true })] }),
-            new docx.TableCell({ children: [new docx.Paragraph({ text: 'Cut / Fill', bold: true })] }),
+            new docx.TableCell({ children: [new docx.Paragraph({ children: [new docx.TextRun({ text: 'Point #', bold: true })] })] }),
+            new docx.TableCell({ children: [new docx.Paragraph({ children: [new docx.TextRun({ text: 'Description', bold: true })] })] }),
+            new docx.TableCell({ children: [new docx.Paragraph({ children: [new docx.TextRun({ text: 'Design Elev', bold: true })] })] }),
+            new docx.TableCell({ children: [new docx.Paragraph({ children: [new docx.TextRun({ text: 'Field Elev', bold: true })] })] }),
+            new docx.TableCell({ children: [new docx.Paragraph({ children: [new docx.TextRun({ text: 'Cut / Fill', bold: true })] })] }),
         ],
     });
 
@@ -74,7 +74,7 @@ const CutSheetPanel: React.ForwardRefRenderFunction<CutSheetPanelHandles, CutShe
                 table,
                 new docx.Paragraph({ text: '' }), // spacer
                 new docx.Paragraph({
-                    children: [new docx.TextRun({ text: "Disclaimer: Your requested data is ready for professional review.", size: 16, italic: true })],
+                    children: [new docx.TextRun({ text: "Disclaimer: Your requested data is ready for professional review.", size: 16, italics: true })],
                     alignment: docx.AlignmentType.CENTER,
                 })
             ],

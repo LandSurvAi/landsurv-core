@@ -11,7 +11,7 @@
 
 import { AgentType } from '../types.ts';
 import { agentConfig, agentThemeColors } from '../constants/agents.ts';
-import { routeIntent } from './cacpIntentRouter.ts';
+import { routeIntent, type IntentRoute } from './cacpIntentRouter.ts';
 
 export interface ConversationIdentity {
   /** Who the user is talking to. LSAI unless Force Agent is active. */
@@ -140,6 +140,7 @@ export function shouldRelayToCalledIn(
   query: string,
   calledInAgent: AgentType | null | undefined,
   lastRelayAgent?: AgentType | null,
+  precomputedRoute?: IntentRoute,
 ): boolean {
   if (!calledInAgent || calledInAgent === AgentType.LSVZ_AGENT) return false;
   if (!isChatCapableAgent(calledInAgent)) return false;
@@ -147,7 +148,7 @@ export function shouldRelayToCalledIn(
 
   if (lastRelayAgent === calledInAgent && isFollowUpQuery(query)) return true;
 
-  const route = routeIntent(query, calledInAgent);
+  const route = precomputedRoute ?? routeIntent(query, calledInAgent);
   if (route.primary?.agent === calledInAgent) return true;
 
   // Document-centric specialists hold the uploaded PDF/deed/DXF/images in their

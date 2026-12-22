@@ -45,11 +45,14 @@ class VectorSearchService {
   /**
    * Get ID token for API authentication
    */
-  private async getIdToken(): Promise<string> {
-    const auth = getAuth(firebaseApp);
-    const user = auth.currentUser;
+  private getCurrentUser(): { uid?: string; getIdToken?: () => Promise<string> } | null {
+    return (window as unknown as { currentUser?: { uid?: string; getIdToken?: () => Promise<string> } }).currentUser ?? null;
+  }
 
-    if (!user) {
+  private async getIdToken(): Promise<string> {
+    const user = this.getCurrentUser();
+
+    if (!user?.getIdToken) {
       throw new Error('User not authenticated');
     }
 
@@ -79,7 +82,7 @@ class VectorSearchService {
         },
         body: JSON.stringify({
           projectId,
-          userId: getAuth(firebaseApp).currentUser?.uid
+          userId: this.getCurrentUser()?.uid
         })
       });
 
@@ -117,7 +120,7 @@ class VectorSearchService {
         },
         body: JSON.stringify({
           projectId,
-          userId: getAuth(firebaseApp).currentUser?.uid,
+          userId: this.getCurrentUser()?.uid,
           query,
           topK,
           filters
@@ -168,7 +171,7 @@ class VectorSearchService {
         },
         body: JSON.stringify({
           projectId,
-          userId: getAuth(firebaseApp).currentUser?.uid,
+          userId: this.getCurrentUser()?.uid,
           question,
           systemPrompt: options?.systemPrompt,
           topK: options?.topK || 5,
@@ -215,7 +218,7 @@ class VectorSearchService {
         },
         body: JSON.stringify({
           projectId,
-          userId: getAuth(firebaseApp).currentUser?.uid,
+          userId: this.getCurrentUser()?.uid,
           question,
           systemPrompt: options?.systemPrompt,
           topK: options?.topK || 5

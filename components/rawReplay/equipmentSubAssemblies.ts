@@ -8,10 +8,12 @@ import {
   StandardMaterial,
   TransformNode,
   Vector3,
+  VertexData,
 } from '@babylonjs/core';
 import {
   createLandSurvTabletScreenMaterial,
   getSurveyMaterialKit,
+  type LandSurvCollectorMode,
 } from './equipmentMaterials';
 
 export const TRIPOD_DESIGN_APEX_M = 1.28;
@@ -676,16 +678,125 @@ export function buildPrecisionTribrach(
 }
 
 /**
- * Builds a properly proportioned modern 10.1" widescreen Windows 11 Field Survey
- * Tablet Data Collector (modelled after Leica CS35 / Trimble T100 / Carlson RT4+,
- * ~26.8 cm × 18.2 cm × 2.1 cm) on an articulated pole claw quick-clamp + RAM ball arm,
- * with thick TPU corner shock bumpers, docked stylus, rear robotic radio pack,
- * and a high-DPI anisotropic screen displaying the "LandSurv.ai" brand name wordmark.
+ * Builds a watertight rounded-corner 3D prism slab in the XY plane (depth along Z,
+ * centered at the origin) with crisp separate front/back cap normals and smooth
+ * filleted perimeter normals — zero side-effect dependencies on ExtrudeShape!
+ */
+function createRoundedSlabXY(
+  scene: Scene,
+  name: string,
+  width: number,
+  height: number,
+  depth: number,
+  cornerRadius: number,
+  cornerSegments = 6,
+): Mesh {
+  const hw = Math.max(0.001, width * 0.5);
+  const hh = Math.max(0.001, height * 0.5);
+  const hz = Math.max(0.0005, depth * 0.5);
+  const r = Math.min(Math.max(0.0002, cornerRadius), hw * 0.85, hh * 0.85);
+  const segs = Math.max(2, cornerSegments);
+
+  const ringPts: Array<{ x: number; y: number; nx: number; ny: number }> = [];
+  const corners: Array<{ cx: number; cy: number; startA: number }> = [
+    { cx: hw - r, cy: hh - r, startA: 0 },
+    { cx: -hw + r, cy: hh - r, startA: Math.PI * 0.5 },
+    { cx: -hw + r, cy: -hh + r, startA: Math.PI },
+    { cx: hw - r, cy: -hh + r, startA: Math.PI * 1.5 },
+  ];
+
+  for (const c of corners) {
+    for (let i = 0; i <= segs; i++) {
+      const a = c.startA + (i / segs) * (Math.PI * 0.5);
+      const ca = Math.cos(a);
+      const sa = Math.sin(a);
+      ringPts.push({ x: c.cx + ca * r, y: c.cy + sa * r, nx: ca, ny: sa });
+    }
+  }
+
+  const n = ringPts.length;
+  const positions: number[] = [];
+  const normals: number[] = [];
+  const uvs: number[] = [];
+  const indices: number[] = [];
+
+  // 1. Front Cap (z = -hz, outward normal = (0, 0, -1))
+  const frontCenterIdx = 0;
+  positions.push(0, 0, -hz);
+  normals.push(0, 0, -1);
+  uvs.push(0.5, 0.5);
+  for (let i = 0; i < n; i++) {
+    const p = ringPts[i];
+    positions.push(p.x, p.y, -hz);
+    normals.push(0, 0, -1);
+    uvs.push(p.x / (2 * hw) + 0.5, p.y / (2 * hh) + 0.5);
+  }
+  for (let i = 0; i < n; i++) {
+    const cur = 1 + i;
+    const nxt = 1 + ((i + 1) % n);
+    indices.push(frontCenterIdx, cur, nxt);
+  }
+
+  // 2. Back Cap (z = +hz, outward normal = (0, 0, +1))
+  const backCenterIdx = positions.length / 3;
+  positions.push(0, 0, hz);
+  normals.push(0, 0, 1);
+  uvs.push(0.5, 0.5);
+  for (let i = 0; i < n; i++) {
+    const p = ringPts[i];
+    positions.push(p.x, p.y, hz);
+    normals.push(0, 0, 1);
+    uvs.push(p.x / (2 * hw) + 0.5, p.y / (2 * hh) + 0.5);
+  }
+  for (let i = 0; i < n; i++) {
+    const cur = backCenterIdx + 1 + i;
+    const nxt = backCenterIdx + 1 + ((i + 1) % n);
+    indices.push(backCenterIdx, nxt, cur);
+  }
+
+  // 3. Smooth Filleted Perimeter Side Band
+  const sideBaseIdx = positions.length / 3;
+  for (let i = 0; i <= n; i++) {
+    const p = ringPts[i % n];
+    const u = i / n;
+    positions.push(p.x, p.y, -hz);
+    normals.push(p.nx, p.ny, 0);
+    uvs.push(u, 0);
+
+    positions.push(p.x, p.y, hz);
+    normals.push(p.nx, p.ny, 0);
+    uvs.push(u, 1);
+  }
+  for (let i = 0; i < n; i++) {
+    const f0 = sideBaseIdx + i * 2;
+    const b0 = f0 + 1;
+    const f1 = f0 + 2;
+    const b1 = f0 + 3;
+    indices.push(f0, b0, f1, f1, b0, b1);
+  }
+
+  const mesh = new Mesh(name, scene);
+  const vd = new VertexData();
+  vd.positions = positions;
+  vd.normals = normals;
+  vd.uvs = uvs;
+  vd.indices = indices;
+  vd.applyToMesh(mesh);
+  return mesh;
+}
+
+/**
+ * Builds a hero-grade 10.1" widescreen Windows 11 Field Survey Tablet Data Collector
+ * (modelled after Leica CS35 / Trimble T100 / Panasonic Toughbook G2,
+ * ~26.8 cm × 18.2 cm × 2.0 cm) on an articulated CNC split-jaw pole claw +
+ * dual-socket RAM ball arm, with sculpted rounded corners, wrap-around MIL-STD-810H
+ * corner bumpers, stainless Torx bezel fasteners, front status camera/ambient sensor,
+ * recessed stylus garage + tether, tactile sculpted keypad, and crisp outdoor IPS display.
  */
 export function buildWindowsSurveyTabletRig(
   scene: Scene,
   parent: TransformNode,
-  mode: 'robotic' | 'gnss',
+  mode: LandSurvCollectorMode,
   prefix: string,
 ): TransformNode {
   const group = new TransformNode(`${prefix}-windows-tablet-rig`, scene);
@@ -695,14 +806,15 @@ export function buildWindowsSurveyTabletRig(
   const screenMat = createLandSurvTabletScreenMaterial(scene, mode);
   const powerLedMat = makeGlowMaterial(scene, `${prefix}-tablet-pwr-led`, '#22c55e');
   const cyanAccentMat = makeGlowMaterial(scene, `${prefix}-tablet-cyan-accent`, '#22d3ee');
+  const radioLinkLedMat = makeGlowMaterial(scene, `${prefix}-tablet-radio-led`, '#a3e635');
 
   // ── 1. CNC Split-Jaw Pole Claw Quick-Clamp (centered at x=0, z=0 on pole) ──
   const clampCollar = MeshBuilder.CreateCylinder(
     `${prefix}-pole-claw-collar`,
     {
-      height: 0.046,
-      diameter: 0.048,
-      tessellation: 20,
+      height: 0.048,
+      diameter: 0.049,
+      tessellation: 32,
     },
     scene,
   );
@@ -710,49 +822,96 @@ export function buildWindowsSurveyTabletRig(
   clampCollar.material = kit.castAnthracite;
   clampCollar.isPickable = false;
 
-  // Anodized quick-release clamping hand-knob on -X side of pole clamp
+  // Top & bottom machined anodized chamfer rings on the pole clamp
+  for (const sy of [-1, 1] as const) {
+    const lip = MeshBuilder.CreateTorus(
+      `${prefix}-pole-claw-lip-${sy}`,
+      { diameter: 0.049, thickness: 0.0035, tessellation: 28 },
+      scene,
+    );
+    lip.parent = group;
+    lip.position.y = sy * 0.023;
+    lip.material = kit.machinedAluminum;
+    lip.isPickable = false;
+  }
+
+  // Split-jaw clevis ears + stainless M6 socket cap bolts on -X side
+  const clevisEar = MeshBuilder.CreateBox(
+    `${prefix}-pole-claw-clevis`,
+    { width: 0.022, height: 0.040, depth: 0.024 },
+    scene,
+  );
+  clevisEar.parent = group;
+  clevisEar.position.set(-0.026, 0, 0);
+  clevisEar.material = kit.castAnthracite;
+  clevisEar.isPickable = false;
+
+  // Ergonomic fluted 5-lobe tightening hand-knob on -X side of pole clamp
   createAlignedStrut(
     scene,
     group,
     `${prefix}-pole-claw-bolt`,
     new Vector3(-0.020, 0, 0),
-    new Vector3(-0.056, 0, 0),
+    new Vector3(-0.058, 0, 0),
     0.010,
     0.010,
     kit.hardenedSteel,
-    12,
+    16,
   );
   const clawKnob = MeshBuilder.CreateCylinder(
     `${prefix}-pole-claw-knob`,
     {
-      height: 0.018,
-      diameterTop: 0.036,
-      diameterBottom: 0.032,
-      tessellation: 18,
+      height: 0.020,
+      diameterTop: 0.038,
+      diameterBottom: 0.033,
+      tessellation: 24,
     },
     scene,
   );
   clawKnob.parent = group;
   clawKnob.rotation.z = Math.PI / 2;
-  clawKnob.position.set(-0.054, 0, 0);
-  clawKnob.material = kit.safetyOrangeCoat;
+  clawKnob.position.set(-0.056, 0, 0);
+  clawKnob.material = kit.rubberGrip;
   clawKnob.isPickable = false;
 
-  // ── 2. Articulated Double-Ball RAM/Seco Mount Arm ──────────────────────────
+  const knobCap = MeshBuilder.CreateCylinder(
+    `${prefix}-pole-claw-knob-cap`,
+    { height: 0.003, diameter: 0.018, tessellation: 18 },
+    scene,
+  );
+  knobCap.parent = group;
+  knobCap.rotation.z = Math.PI / 2;
+  knobCap.position.set(-0.067, 0, 0);
+  knobCap.material = kit.safetyOrangeCoat;
+  knobCap.isPickable = false;
+
+  // ── 2. Articulated Double-Ball RAM C-Size Mount Arm ────────────────────────
+  const poleBallPos = new Vector3(0.034, 0, -0.012);
+  createAlignedStrut(
+    scene,
+    group,
+    `${prefix}-ram-pole-neck`,
+    new Vector3(0.018, 0, -0.004),
+    poleBallPos,
+    0.014,
+    0.018,
+    kit.machinedAluminum,
+    16,
+  );
   const poleBall = MeshBuilder.CreateSphere(
     `${prefix}-ram-ball-pole`,
-    { diameter: 0.028, segments: 12 },
+    { diameter: 0.030, segments: 20 },
     scene,
   );
   poleBall.parent = group;
-  poleBall.position.set(0.032, 0, -0.012);
+  poleBall.position.copyFrom(poleBallPos);
   poleBall.material = kit.rubberGrip;
   poleBall.isPickable = false;
 
   const cradleBallPos = new Vector3(0.148, 0.032, -0.058);
   const cradleBall = MeshBuilder.CreateSphere(
     `${prefix}-ram-ball-cradle`,
-    { diameter: 0.028, segments: 12 },
+    { diameter: 0.030, segments: 20 },
     scene,
   );
   cradleBall.parent = group;
@@ -760,27 +919,61 @@ export function buildWindowsSurveyTabletRig(
   cradleBall.material = kit.rubberGrip;
   cradleBall.isPickable = false;
 
+  // Dual-rail dogbone socket arm (two parallel cast rails + flared socket cups)
+  const armDir = cradleBallPos.subtract(poleBallPos);
+  const armUp = new Vector3(0, 1, 0);
+  const armSide = Vector3.Cross(armDir, armUp).normalize();
+  for (const railSign of [-1, 1] as const) {
+    const offset = new Vector3(0, railSign * 0.0085, 0);
+    createAlignedStrut(
+      scene,
+      group,
+      `${prefix}-ram-socket-rail-${railSign}`,
+      poleBallPos.add(offset),
+      cradleBallPos.add(offset),
+      0.012,
+      0.012,
+      kit.castAnthracite,
+      16,
+    );
+  }
+  for (const [tag, pt] of [['pole', poleBallPos], ['cradle', cradleBallPos]] as const) {
+    const cup = MeshBuilder.CreateSphere(
+      `${prefix}-ram-cup-${tag}`,
+      { diameter: 0.034, segments: 18, slice: 0.65 },
+      scene,
+    );
+    cup.parent = group;
+    cup.position.copyFrom(pt);
+    cup.material = kit.castAnthracite;
+    cup.isPickable = false;
+  }
+
+  // Sculpted T-handle tightening knob on center of RAM socket arm
+  const armMid = Vector3.Center(poleBallPos, cradleBallPos);
   createAlignedStrut(
     scene,
     group,
-    `${prefix}-ram-socket-arm`,
-    poleBall.position,
-    cradleBallPos,
-    0.024,
-    0.024,
-    kit.castAnthracite,
+    `${prefix}-ram-knob-stem`,
+    armMid,
+    armMid.add(armSide.scale(0.024)),
+    0.011,
+    0.014,
+    kit.hardenedSteel,
     14,
   );
-
-  // Wing-T tightening knob on center of RAM socket arm
-  const armMid = Vector3.Center(poleBall.position, cradleBallPos);
-  const armWing = MeshBuilder.CreateBox(
-    `${prefix}-ram-arm-wing`,
-    { width: 0.012, height: 0.042, depth: 0.016 },
+  const armWing = createRoundedSlabXY(
     scene,
+    `${prefix}-ram-arm-wing`,
+    0.048,
+    0.016,
+    0.012,
+    0.005,
+    4,
   );
   armWing.parent = group;
-  armWing.position = armMid.add(new Vector3(0, 0.018, -0.014));
+  armWing.position = armMid.add(armSide.scale(0.026));
+  armWing.rotation.y = 0.35;
   armWing.material = kit.knurledBlackAnodized;
   armWing.isPickable = false;
 
@@ -796,11 +989,15 @@ export function buildWindowsSurveyTabletRig(
   const tabH = 0.182; // 18.2 cm landscape height
   const tabD = 0.020; // 2.0 cm slim rugged thickness
 
-  // Rear spring-loaded 4-claw tablet cradle spine + CTR35/EM120 radio expansion module
-  const cradlePlate = MeshBuilder.CreateBox(
-    `${prefix}-tablet-cradle-plate`,
-    { width: 0.145, height: tabH + 0.014, depth: 0.008 },
+  // Rear spring-loaded 4-claw RAM/Seco dock spine + AMPS diamond ball flange
+  const cradlePlate = createRoundedSlabXY(
     scene,
+    `${prefix}-tablet-cradle-plate`,
+    0.152,
+    tabH + 0.012,
+    0.008,
+    0.014,
+    5,
   );
   cradlePlate.parent = tabletNode;
   cradlePlate.position.set(0, 0, tabD * 0.5 + 0.005);
@@ -808,159 +1005,284 @@ export function buildWindowsSurveyTabletRig(
   cradlePlate.isPickable = false;
 
   for (const vSign of [-1, 1] as const) {
-    const claw = MeshBuilder.CreateBox(
-      `${prefix}-tablet-cradle-claw-${vSign}`,
-      { width: 0.095, height: 0.012, depth: tabD + 0.014 },
+    const claw = createRoundedSlabXY(
       scene,
+      `${prefix}-tablet-cradle-claw-${vSign}`,
+      0.098,
+      0.014,
+      tabD + 0.012,
+      0.004,
+      4,
     );
     claw.parent = tabletNode;
-    claw.position.set(0, vSign * (tabH * 0.5 + 0.004), 0.002);
+    claw.position.set(0, vSign * (tabH * 0.5 + 0.003), 0.001);
     claw.material = kit.castAnthracite;
     claw.isPickable = false;
   }
 
-  // Rear Long-Range Robotic Radio / 5G Modem Pack + Stubby Antenna
-  const radioPack = MeshBuilder.CreateBox(
-    `${prefix}-tablet-radio-pack`,
-    { width: 0.092, height: 0.118, depth: 0.016 },
+  // Rear Long-Range Spread-Spectrum Radio / 5G Modem Pack + Articulated Dipole Antenna
+  const radioPack = createRoundedSlabXY(
     scene,
+    `${prefix}-tablet-radio-pack`,
+    0.096,
+    0.122,
+    0.016,
+    0.012,
+    5,
   );
   radioPack.parent = tabletNode;
-  radioPack.position.set(0.062, 0.014, tabD * 0.5 + 0.009);
+  radioPack.position.set(0.064, 0.012, tabD * 0.5 + 0.009);
   radioPack.material = kit.castMagnesiumDark;
   radioPack.isPickable = false;
 
+  const radioSmaCollar = MeshBuilder.CreateCylinder(
+    `${prefix}-tablet-radio-sma`,
+    { height: 0.010, diameter: 0.013, tessellation: 16 },
+    scene,
+  );
+  radioSmaCollar.parent = tabletNode;
+  radioSmaCollar.position.set(0.092, tabH * 0.5 - 0.004, tabD * 0.5 + 0.009);
+  radioSmaCollar.material = kit.brassHardware;
+  radioSmaCollar.isPickable = false;
+
   const radioStub = MeshBuilder.CreateCylinder(
     `${prefix}-tablet-radio-stub`,
-    { height: 0.072, diameterTop: 0.009, diameterBottom: 0.013, tessellation: 12 },
+    { height: 0.078, diameterTop: 0.0085, diameterBottom: 0.0135, tessellation: 18 },
     scene,
   );
   radioStub.parent = tabletNode;
-  radioStub.position.set(0.092, tabH * 0.5 + 0.028, tabD * 0.5 + 0.008);
+  radioStub.position.set(0.092, tabH * 0.5 + 0.036, tabD * 0.5 + 0.009);
   radioStub.material = kit.rubberGrip;
   radioStub.isPickable = false;
 
-  // Main Magnesium-Alloy Tablet Body
-  const chassis = MeshBuilder.CreateBox(
-    `${prefix}-tablet-body`,
-    { width: tabW - 0.012, height: tabH - 0.012, depth: tabD },
+  const radioTipCap = MeshBuilder.CreateSphere(
+    `${prefix}-tablet-radio-tip`,
+    { diameter: 0.0085, segments: 12 },
     scene,
+  );
+  radioTipCap.parent = tabletNode;
+  radioTipCap.position.set(0.092, tabH * 0.5 + 0.075, tabD * 0.5 + 0.009);
+  radioTipCap.material = kit.rubberGrip;
+  radioTipCap.isPickable = false;
+
+  // Main Sculpted Rounded-Corner Magnesium-Alloy Tablet Chassis
+  const chassis = createRoundedSlabXY(
+    scene,
+    `${prefix}-tablet-body`,
+    tabW - 0.008,
+    tabH - 0.008,
+    tabD,
+    0.018,
+    6,
   );
   chassis.parent = tabletNode;
   chassis.material = kit.castMagnesiumDark;
-  chassis.isPickable = false;
+  chassis.isPickable = true;
+  chassis.metadata = { rawReplayDataCollector: true, rawReplayDataCollectorMode: mode };
 
-  // Chamfered Brushed-Aluminum Front Display Frame
-  const bezelFrame = MeshBuilder.CreateBox(
-    `${prefix}-tablet-bezel-frame`,
-    { width: tabW - 0.018, height: tabH - 0.018, depth: 0.003 },
+  // Precision Machined Brushed-Anodized Front Perimeter Trim Ring
+  const trimRing = createRoundedSlabXY(
     scene,
+    `${prefix}-tablet-trim-ring`,
+    tabW - 0.014,
+    tabH - 0.014,
+    0.0028,
+    0.015,
+    6,
+  );
+  trimRing.parent = tabletNode;
+  trimRing.position.z = -tabD * 0.5 - 0.0014;
+  trimRing.material = kit.machinedAluminum;
+  trimRing.isPickable = false;
+
+  // Matte-Graphite Recessed Front Display Bezel Deck (clean 2.2 mm step in front of trim)
+  const bezelFrame = createRoundedSlabXY(
+    scene,
+    `${prefix}-tablet-bezel-frame`,
+    tabW - 0.020,
+    tabH - 0.020,
+    0.0032,
+    0.013,
+    6,
   );
   bezelFrame.parent = tabletNode;
-  bezelFrame.position.z = -tabD * 0.5 - 0.0005;
+  bezelFrame.position.z = -tabD * 0.5 - 0.0030;
   bezelFrame.material = kit.matteGraphite;
-  bezelFrame.isPickable = false;
+  bezelFrame.isPickable = true;
+  bezelFrame.metadata = { rawReplayDataCollector: true, rawReplayDataCollectorMode: mode };
 
-  // 4 Thick Molded TPU Elastomer Corner Shock Bumpers (MIL-STD-810H styling)
+  // 4 Sculpted Contoured MIL-STD-810H TPU Corner Shock Bumpers + Stainless Torx Bosses
   for (const sx of [-1, 1] as const) {
     for (const sy of [-1, 1] as const) {
-      const bumper = MeshBuilder.CreateBox(
-        `${prefix}-tablet-bumper-${sx}-${sy}`,
-        { width: 0.052, height: 0.048, depth: tabD + 0.007 },
+      const bx = sx * (tabW * 0.5 - 0.022);
+      const by = sy * (tabH * 0.5 - 0.020);
+      const bumper = createRoundedSlabXY(
         scene,
+        `${prefix}-tablet-bumper-${sx}-${sy}`,
+        0.056,
+        0.050,
+        tabD + 0.008,
+        0.016,
+        5,
       );
       bumper.parent = tabletNode;
-      bumper.position.set(sx * (tabW * 0.5 - 0.022), sy * (tabH * 0.5 - 0.020), 0);
+      bumper.position.set(bx, by, 0);
       bumper.material = kit.rubberGrip;
       bumper.isPickable = false;
 
-      // High-tech cyan corner trim accent
-      const accent = MeshBuilder.CreateBox(
-        `${prefix}-tablet-corner-accent-${sx}-${sy}`,
-        { width: 0.024, height: 0.005, depth: tabD + 0.008 },
+      // Chamfered teal-slate corner armor insert
+      const accent = createRoundedSlabXY(
         scene,
+        `${prefix}-tablet-corner-accent-${sx}-${sy}`,
+        0.028,
+        0.006,
+        tabD + 0.0095,
+        0.0025,
+        3,
       );
       accent.parent = tabletNode;
-      accent.position.set(sx * (tabW * 0.5 - 0.020), sy * (tabH * 0.5 + 0.003), 0);
+      accent.position.set(sx * (tabW * 0.5 - 0.022), sy * (tabH * 0.5 + 0.0025), 0);
       accent.material = kit.leicaTealSlate;
       accent.isPickable = false;
+
+      // Exposed stainless Torx bezel fastener screw head on each corner
+      const torx = MeshBuilder.CreateCylinder(
+        `${prefix}-tablet-torx-${sx}-${sy}`,
+        { height: 0.0018, diameter: 0.0046, tessellation: 12 },
+        scene,
+      );
+      torx.parent = tabletNode;
+      torx.rotation.x = Math.PI / 2;
+      torx.position.set(sx * (tabW * 0.5 - 0.016), sy * (tabH * 0.5 - 0.014), -tabD * 0.5 - 0.0048);
+      torx.material = kit.hardenedSteel;
+      torx.isPickable = false;
     }
   }
 
-  // Side elastomer grip rails
+  // Side ribbed elastomer grip bolsters
   for (const sx of [-1, 1] as const) {
-    const rail = MeshBuilder.CreateBox(
-      `${prefix}-tablet-side-grip-${sx}`,
-      { width: 0.010, height: tabH - 0.076, depth: tabD + 0.004 },
+    const rail = createRoundedSlabXY(
       scene,
+      `${prefix}-tablet-side-grip-${sx}`,
+      0.011,
+      tabH - 0.078,
+      tabD + 0.0045,
+      0.004,
+      4,
     );
     rail.parent = tabletNode;
-    rail.position.set(sx * (tabW * 0.5 - 0.003), 0, 0);
+    rail.position.set(sx * (tabW * 0.5 - 0.0025), 0, 0);
     rail.material = kit.rubberGrip;
     rail.isPickable = false;
   }
 
-  // Docked Capacitive Survey Stylus along top recess
-  const stylus = MeshBuilder.CreateCylinder(
+  // Docked Capacitive Survey Stylus with Precision Tip + Clips along top recess
+  const stylusBody = MeshBuilder.CreateCylinder(
     `${prefix}-tablet-stylus`,
-    { height: 0.132, diameter: 0.0075, tessellation: 12 },
+    { height: 0.124, diameter: 0.0076, tessellation: 18 },
     scene,
   );
-  stylus.parent = tabletNode;
-  stylus.rotation.z = Math.PI / 2;
-  stylus.position.set(-0.025, tabH * 0.5 + 0.002, -0.002);
-  stylus.material = kit.machinedAluminum;
-  stylus.isPickable = false;
+  stylusBody.parent = tabletNode;
+  stylusBody.rotation.z = Math.PI / 2;
+  stylusBody.position.set(-0.026, tabH * 0.5 + 0.0035, -0.002);
+  stylusBody.material = kit.knurledBlackAnodized;
+  stylusBody.isPickable = false;
+
+  const stylusTip = MeshBuilder.CreateCylinder(
+    `${prefix}-tablet-stylus-tip`,
+    { height: 0.014, diameterTop: 0.002, diameterBottom: 0.0076, tessellation: 16 },
+    scene,
+  );
+  stylusTip.parent = tabletNode;
+  stylusTip.rotation.z = -Math.PI / 2;
+  stylusTip.position.set(0.043, tabH * 0.5 + 0.0035, -0.002);
+  stylusTip.material = kit.machinedAluminum;
+  stylusTip.isPickable = false;
+
+  for (const clipX of [-0.062, 0.010] as const) {
+    const clip = MeshBuilder.CreateBox(
+      `${prefix}-tablet-stylus-clip-${clipX}`,
+      { width: 0.008, height: 0.009, depth: 0.011 },
+      scene,
+    );
+    clip.parent = tabletNode;
+    clip.position.set(clipX, tabH * 0.5 + 0.002, -0.002);
+    clip.material = kit.castAnthracite;
+    clip.isPickable = false;
+  }
 
   // Illuminated High-DPI "LandSurv.ai" Windows Survey Display Plane (front = -Z)
-  const lcdW = 0.214;
-  const lcdH = 0.142;
+  // Positioned with clean 2.2 mm clearance in front of bezelFrame so it never Z-fights!
+  const lcdW = 0.208;
+  const lcdH = 0.138;
+  const lcdX = -0.012;
+  const lcdZ = -tabD * 0.5 - 0.0056;
   const lcdPlane = MeshBuilder.CreatePlane(
     `${prefix}-tablet-landsurv-screen`,
     { width: lcdW, height: lcdH },
     scene,
   );
   lcdPlane.parent = tabletNode;
-  // Keep a visible depth gap from the bezel behind it; 0.4 mm z-fought at scene scale.
-  lcdPlane.position.set(-0.009, 0, -tabD * 0.5 - 0.0040);
+  lcdPlane.position.set(lcdX, 0, lcdZ);
   lcdPlane.material = screenMat;
-  lcdPlane.isPickable = false;
+  lcdPlane.isPickable = true;
+  lcdPlane.metadata = { rawReplayDataCollector: true, rawReplayDataCollectorMode: mode };
 
-  // Clear-Coated Gorilla Glass Specular Cover Layer over LCD
+  // Anti-Glare Satin Gorilla Glass Specular Cover Layer over LCD (+1.6 mm clearance)
   const glassCover = MeshBuilder.CreatePlane(
     `${prefix}-tablet-cover-glass`,
     { width: lcdW + 0.004, height: lcdH + 0.004 },
     scene,
   );
   glassCover.parent = tabletNode;
-  glassCover.position.set(-0.009, 0, -tabD * 0.5 - 0.0056);
+  glassCover.position.set(lcdX, 0, lcdZ - 0.0016);
   glassCover.material = kit.screenCoverGlass;
   glassCover.isPickable = false;
 
-  // Right-Bezel Programmable Hardware Keys (F1, F2, F3, Cyan Measure Key, Green Power LED)
+  // Front top-bezel webcam lens + ambient daylight sensor dot
+  const camLens = MeshBuilder.CreateCylinder(
+    `${prefix}-tablet-webcam`,
+    { height: 0.0015, diameter: 0.0052, tessellation: 16 },
+    scene,
+  );
+  camLens.parent = tabletNode;
+  camLens.rotation.x = Math.PI / 2;
+  camLens.position.set(lcdX, tabH * 0.5 - 0.0145, -tabD * 0.5 - 0.0050);
+  camLens.material = kit.objectiveLensGlass;
+  camLens.isPickable = false;
+
+  // Right-Bezel Tactile Field Keypad Pod (D-Pad / Enter Measure Key + Function Keys + Dual Status LEDs)
   const keyX = tabW * 0.5 - 0.021;
+  const keyZ = -tabD * 0.5 - 0.0058;
   for (let k = 0; k < 4; k++) {
-    const ky = 0.044 - k * 0.025;
-    const hwKey = MeshBuilder.CreateBox(
-      `${prefix}-tablet-hw-key-${k}`,
-      { width: 0.013, height: 0.016, depth: 0.0035 },
+    const ky = 0.045 - k * 0.025;
+    const isMeasureEnter = k === 2;
+    const hwKey = createRoundedSlabXY(
       scene,
+      `${prefix}-tablet-hw-key-${k}`,
+      0.0155,
+      isMeasureEnter ? 0.019 : 0.0155,
+      0.0036,
+      0.0035,
+      4,
     );
     hwKey.parent = tabletNode;
-    hwKey.position.set(keyX, ky, -tabD * 0.5 - 0.0025);
-    hwKey.material = k === 2 ? cyanAccentMat : kit.knurledBlackAnodized;
+    hwKey.position.set(keyX, ky, keyZ);
+    hwKey.material = isMeasureEnter ? cyanAccentMat : kit.knurledBlackAnodized;
     hwKey.isPickable = false;
   }
 
-  const pwrLed = MeshBuilder.CreateSphere(
-    `${prefix}-tablet-power-led`,
-    { diameter: 0.0045, segments: 8 },
-    scene,
-  );
-  pwrLed.parent = tabletNode;
-  pwrLed.position.set(keyX, -0.056, -tabD * 0.5 - 0.0025);
-  pwrLed.material = powerLedMat;
-  pwrLed.isPickable = false;
+  for (const [idx, ledMat] of [[0, powerLedMat], [1, radioLinkLedMat]] as const) {
+    const led = MeshBuilder.CreateSphere(
+      `${prefix}-tablet-status-led-${idx}`,
+      { diameter: 0.0042, segments: 12 },
+      scene,
+    );
+    led.parent = tabletNode;
+    led.position.set(keyX - 0.0035 + idx * 0.007, -0.056, keyZ);
+    led.material = ledMat;
+    led.isPickable = false;
+  }
 
   return group;
 }
@@ -972,11 +1294,16 @@ export interface ModernGnssHeadRig {
 }
 
 /**
- * Builds a sleek, modern IMU tilt-compensating GNSS Smart Antenna Receiver
- * (modelled after Trimble R12i / Leica GS18, ~15.8 cm diameter × 11.8 cm height)
- * with fluted cast-magnesium lower skirt, ribbed TPU shock bumper, front multi-LED
- * status bezel, 360° RTK status light pipe, sculpted matte-white radome cap,
- * quick-disconnect 5/8"-11 base mount, and compact 450 MHz UHF whip antenna.
+ * Builds a hero-grade IMU tilt-compensating GNSS Smart Antenna Receiver
+ * (modelled after Trimble R12i / Leica GS18i, ~16.0 cm diameter × 12.0 cm height)
+ * using smooth 64-segment revolved lathe profiles (`CreateLathe`) for seamless
+ * automotive-grade curvature:
+ *  - Precision 5/8"-11 stainless quick-release bayonet adapter + knurled collar
+ *  - Sculpted die-cast magnesium lower receiver bowl with recessed fluting & NFC badge
+ *  - Recessed bottom LEMO 7-pin serial/power & TNC UHF ports with dust caps
+ *  - Contoured TPU equatorial shock-absorbing overmold bumper with height-mark notch
+ *  - Recessed 360° RTK status light-pipe channel + curved flush membrane control keypad
+ *  - Seamless aerodynamic matte-white polycarbonate radome crown + laser-etched phase medallion
  */
 export function buildModernGnssSmartAntenna(
   scene: Scene,
@@ -990,106 +1317,161 @@ export function buildModernGnssSmartAntenna(
   const statusRingMat = makeGlowMaterial(scene, `${prefix}-rtk-status-led`, '#a3e635');
   const btLedMat = makeGlowMaterial(scene, `${prefix}-bt-led`, '#38bdf8');
   const satLedMat = makeGlowMaterial(scene, `${prefix}-sat-led`, '#22d3ee');
+  const pwrLedMat = makeGlowMaterial(scene, `${prefix}-pwr-led`, '#4ade80');
 
-  // 1. Bottom 5/8"-11 Stainless Quick-Release Mount Collar (ARP at y = 0)
-  const qrAdapter = MeshBuilder.CreateCylinder(
+  // ── 1. Precision 5/8"-11 Stainless Quick-Release Mount & Knurled Collar (ARP y = 0) ──
+  const qrProfile = [
+    new Vector3(0.000, -0.024, 0),
+    new Vector3(0.019, -0.024, 0),
+    new Vector3(0.021, -0.021, 0),
+    new Vector3(0.021, -0.010, 0),
+    new Vector3(0.027, -0.006, 0),
+    new Vector3(0.029,  0.000, 0),
+    new Vector3(0.044,  0.002, 0),
+    new Vector3(0.000,  0.002, 0),
+  ];
+  const qrAdapter = MeshBuilder.CreateLathe(
     `${prefix}-qr-collar`,
-    {
-      height: 0.028,
-      diameterTop: 0.058,
-      diameterBottom: 0.042,
-      tessellation: 24,
-    },
+    { shape: qrProfile, tessellation: 48, sideOrientation: Mesh.DOUBLESIDE },
     scene,
   );
   qrAdapter.parent = headRoot;
-  qrAdapter.position.y = -0.012;
   qrAdapter.material = kit.machinedAluminum;
   qrAdapter.isPickable = false;
 
+  const qrKnurlBand = MeshBuilder.CreateCylinder(
+    `${prefix}-qr-knurl-band`,
+    { height: 0.009, diameter: 0.056, tessellation: 40 },
+    scene,
+  );
+  qrKnurlBand.parent = headRoot;
+  qrKnurlBand.position.y = -0.006;
+  qrKnurlBand.material = kit.knurledSteel;
+  qrKnurlBand.isPickable = false;
+
   const qrButton = MeshBuilder.CreateCylinder(
     `${prefix}-qr-push-button`,
-    { height: 0.010, diameter: 0.012, tessellation: 12 },
+    { height: 0.008, diameter: 0.011, tessellation: 18 },
     scene,
   );
   qrButton.parent = headRoot;
   qrButton.rotation.z = Math.PI / 2;
-  qrButton.position.set(0.028, -0.012, 0);
+  qrButton.position.set(0.029, -0.006, 0);
   qrButton.material = kit.safetyOrangeCoat;
   qrButton.isPickable = false;
 
-  // 2. Sculpted Cast-Magnesium Lower Receiver Chassis (y = 0.002 .. 0.058 m)
-  const basePlate = MeshBuilder.CreateCylinder(
-    `${prefix}-lower-base`,
-    {
-      height: 0.012,
-      diameterTop: 0.124,
-      diameterBottom: 0.092,
-      tessellation: 32,
-    },
-    scene,
-  );
-  basePlate.parent = headRoot;
-  basePlate.position.y = 0.008;
-  basePlate.material = kit.castAnthracite;
-  basePlate.isPickable = false;
-
-  const lowerSkirt = MeshBuilder.CreateCylinder(
+  // ── 2. Seamless Revolved Cast-Magnesium Lower Receiver Bowl (y = 0.002 .. 0.058 m) ──
+  const lowerBowlProfile = [
+    new Vector3(0.000, 0.002, 0),
+    new Vector3(0.044, 0.002, 0),
+    new Vector3(0.052, 0.005, 0),
+    new Vector3(0.059, 0.011, 0),
+    new Vector3(0.066, 0.022, 0),
+    new Vector3(0.073, 0.036, 0),
+    new Vector3(0.078, 0.049, 0),
+    new Vector3(0.079, 0.057, 0),
+    new Vector3(0.074, 0.059, 0),
+    new Vector3(0.000, 0.059, 0),
+  ];
+  const lowerBowl = MeshBuilder.CreateLathe(
     `${prefix}-lower-housing`,
-    {
-      height: 0.046,
-      diameterTop: 0.158,
-      diameterBottom: 0.124,
-      tessellation: 36,
-    },
+    { shape: lowerBowlProfile, tessellation: 64, sideOrientation: Mesh.DOUBLESIDE },
     scene,
   );
-  lowerSkirt.parent = headRoot;
-  lowerSkirt.position.y = 0.037;
-  lowerSkirt.material = kit.leicaTealSlate;
-  lowerSkirt.isPickable = false;
+  lowerBowl.parent = headRoot;
+  lowerBowl.material = kit.leicaTealSlate;
+  lowerBowl.isPickable = false;
 
-  // Subtle vertical structural ribs around the lower magnesium housing
+  // Machined anthracite base trim ring + dual recessed LEMO 7-pin I/O ports underneath
+  const bottomTrim = MeshBuilder.CreateTorus(
+    `${prefix}-bottom-trim`,
+    { diameter: 0.106, thickness: 0.005, tessellation: 44 },
+    scene,
+  );
+  bottomTrim.parent = headRoot;
+  bottomTrim.position.y = 0.006;
+  bottomTrim.material = kit.castAnthracite;
+  bottomTrim.isPickable = false;
+
+  for (const portAngle of [Math.PI * 0.72, -Math.PI * 0.72] as const) {
+    const lemo = MeshBuilder.CreateCylinder(
+      `${prefix}-lemo-port-${portAngle > 0 ? 'L' : 'R'}`,
+      { height: 0.010, diameter: 0.013, tessellation: 16 },
+      scene,
+    );
+    lemo.parent = headRoot;
+    lemo.position.set(Math.cos(portAngle) * 0.042, 0.004, Math.sin(portAngle) * 0.042);
+    lemo.rotation.z = Math.cos(portAngle) * 0.22;
+    lemo.material = kit.hardenedSteel;
+    lemo.isPickable = false;
+  }
+
+  // Sleek low-relief anodized magnesium structural fins around the lower bowl
+  // (inset flush into the curved bowl profile — no bright white stripes!)
   const ribCount = 12;
   for (let r = 0; r < ribCount; r++) {
     const a = (r / ribCount) * Math.PI * 2;
-    if (Math.abs(Math.sin(a)) < 0.28 && Math.cos(a) < 0) continue; // leave front LED bezel clear
+    // Leave a clean wide window at -Z (a ≈ -π/2) for the curved front control bezel
+    if (Math.sin(a) < -0.70) continue;
     const rib = createAlignedStrut(
       scene,
       headRoot,
       `${prefix}-housing-rib-${r}`,
-      new Vector3(Math.cos(a) * 0.061, 0.016, Math.sin(a) * 0.061),
-      new Vector3(Math.cos(a) * 0.077, 0.055, Math.sin(a) * 0.077),
-      0.0045,
-      0.0045,
-      kit.castMagnesiumDark,
-      8,
+      new Vector3(Math.cos(a) * 0.0585, 0.012, Math.sin(a) * 0.0585),
+      new Vector3(Math.cos(a) * 0.0772, 0.051, Math.sin(a) * 0.0772),
+      0.0038,
+      0.0032,
+      kit.castAnthracite,
+      10,
     );
     rib.isPickable = false;
   }
 
-  // 3. Molded TPU Shock-Absorbing Equatorial Bumper Ring (y = 0.062 m)
-  const bumper = MeshBuilder.CreateTorus(
+  // ── 3. Contoured TPU Equatorial Overmold Shock Bumper (y = 0.056 .. 0.070 m) ──
+  const bumperProfile = [
+    new Vector3(0.072, 0.055, 0),
+    new Vector3(0.0815, 0.058, 0),
+    new Vector3(0.0835, 0.0625, 0),
+    new Vector3(0.0820, 0.067, 0),
+    new Vector3(0.075, 0.0695, 0),
+  ];
+  const bumper = MeshBuilder.CreateLathe(
     `${prefix}-equator-bumper`,
-    {
-      diameter: 0.160,
-      thickness: 0.015,
-      tessellation: 36,
-    },
+    { shape: bumperProfile, tessellation: 64, sideOrientation: Mesh.DOUBLESIDE },
     scene,
   );
   bumper.parent = headRoot;
-  bumper.position.y = 0.062;
   bumper.material = kit.rubberGrip;
   bumper.isPickable = false;
 
-  // 4. 360° RTK Fix-Quality Illuminated Light-Pipe Ring (y = 0.072 m)
+  // Precision brass slant-height measurement tab on the side of the bumper (+X)
+  const heightMarkTab = MeshBuilder.CreateBox(
+    `${prefix}-slant-height-tab`,
+    { width: 0.005, height: 0.008, depth: 0.016 },
+    scene,
+  );
+  heightMarkTab.parent = headRoot;
+  heightMarkTab.position.set(0.083, 0.0625, 0);
+  heightMarkTab.material = kit.machinedAluminum;
+  heightMarkTab.isPickable = false;
+
+  // ── 4. Recessed 360° RTK Status Light-Pipe Channel (y = 0.0715 m) ──────────
+  const lightGroove = MeshBuilder.CreateCylinder(
+    `${prefix}-led-groove-backing`,
+    { height: 0.0065, diameter: 0.151, tessellation: 56 },
+    scene,
+  );
+  lightGroove.parent = headRoot;
+  lightGroove.position.y = 0.072;
+  lightGroove.material = kit.matteGraphite;
+  lightGroove.isPickable = false;
+
   const ledRing = MeshBuilder.CreateTorus(
     `${prefix}-rtk-led-ring`,
     {
-      diameter: 0.157,
-      thickness: 0.0075,
-      tessellation: 36,
+      diameter: 0.1545,
+      thickness: 0.0052,
+      tessellation: 64,
     },
     scene,
   );
@@ -1098,114 +1480,462 @@ export function buildModernGnssSmartAntenna(
   ledRing.material = statusRingMat;
   ledRing.isPickable = false;
 
-  // Front Recessed Power & Multi-LED Status Bezel (facing -Z toward operator)
-  const frontBezel = MeshBuilder.CreateBox(
-    `${prefix}-front-bezel`,
-    { width: 0.056, height: 0.026, depth: 0.010 },
+  // ── 5. Flush Contoured Front Membrane Control & Multi-LED Bezel (-Z face) ──
+  // Contoured rounded bezel nestled naturally into the 22° lower bowl slope
+  const bezelNode = new TransformNode(`${prefix}-front-bezel-node`, scene);
+  bezelNode.parent = headRoot;
+  bezelNode.position.set(0, 0.036, -0.0695);
+  bezelNode.rotation.x = 0.36;
+
+  const bezelRim = createRoundedSlabXY(
+    scene,
+    `${prefix}-front-bezel-rim`,
+    0.058,
+    0.025,
+    0.005,
+    0.008,
+    5,
+  );
+  bezelRim.parent = bezelNode;
+  bezelRim.material = kit.castAnthracite;
+  bezelRim.isPickable = false;
+
+  const bezelFace = createRoundedSlabXY(
+    scene,
+    `${prefix}-front-bezel-face`,
+    0.053,
+    0.0205,
+    0.003,
+    0.0065,
+    5,
+  );
+  bezelFace.parent = bezelNode;
+  bezelFace.position.z = -0.0022;
+  bezelFace.material = kit.matteGraphite;
+  bezelFace.isPickable = false;
+
+  // Tactile recessed power button with illuminated status halo ring
+  const pwrHalo = MeshBuilder.CreateTorus(
+    `${prefix}-pwr-halo`,
+    { diameter: 0.0115, thickness: 0.0014, tessellation: 24 },
     scene,
   );
-  frontBezel.parent = headRoot;
-  frontBezel.position.set(0, 0.042, -0.072);
-  frontBezel.rotation.x = 0.30;
-  frontBezel.material = kit.matteGraphite;
-  frontBezel.isPickable = false;
+  pwrHalo.parent = bezelNode;
+  pwrHalo.rotation.x = Math.PI / 2;
+  pwrHalo.position.set(-0.0165, 0, -0.0042);
+  pwrHalo.material = pwrLedMat;
+  pwrHalo.isPickable = false;
 
   const pwrBtn = MeshBuilder.CreateCylinder(
     `${prefix}-pwr-btn`,
-    { height: 0.004, diameter: 0.012, tessellation: 14 },
+    { height: 0.0028, diameter: 0.0092, tessellation: 20 },
     scene,
   );
-  pwrBtn.parent = frontBezel;
+  pwrBtn.parent = bezelNode;
   pwrBtn.rotation.x = Math.PI / 2;
-  pwrBtn.position.set(-0.016, 0, -0.005);
-  pwrBtn.material = kit.safetyYellowCoat;
+  pwrBtn.position.set(-0.0165, 0, -0.0046);
+  pwrBtn.material = kit.knurledBlackAnodized;
   pwrBtn.isPickable = false;
 
+  // Three crisp recessed optical LED lenses (Satellites, RTK Link, Bluetooth)
   const ledMaterials: Material[] = [satLedMat, statusRingMat, btLedMat];
   ledMaterials.forEach((mat, idx) => {
-    const dot = MeshBuilder.CreateSphere(
-      `${prefix}-panel-led-${idx}`,
-      { diameter: 0.005, segments: 8 },
+    const bezelCollar = MeshBuilder.CreateCylinder(
+      `${prefix}-panel-led-bezel-${idx}`,
+      { height: 0.0018, diameter: 0.0056, tessellation: 16 },
       scene,
     );
-    dot.parent = frontBezel;
-    dot.position.set(0.002 + idx * 0.010, 0, -0.0055);
+    bezelCollar.parent = bezelNode;
+    bezelCollar.rotation.x = Math.PI / 2;
+    bezelCollar.position.set(0.001 + idx * 0.0095, 0.0015, -0.0040);
+    bezelCollar.material = kit.castAnthracite;
+    bezelCollar.isPickable = false;
+
+    const dot = MeshBuilder.CreateSphere(
+      `${prefix}-panel-led-${idx}`,
+      { diameter: 0.0038, segments: 12 },
+      scene,
+    );
+    dot.parent = bezelNode;
+    dot.position.set(0.001 + idx * 0.0095, 0.0015, -0.0048);
     dot.material = mat;
     dot.isPickable = false;
   });
 
-  // 5. Modern Sculpted Low-Profile Matte-White Radome Cap (y = 0.074 .. 0.118 m)
-  const radomeCollar = MeshBuilder.CreateCylinder(
-    `${prefix}-radome-collar`,
-    {
-      height: 0.020,
-      diameterTop: 0.148,
-      diameterBottom: 0.156,
-      tessellation: 36,
-    },
-    scene,
-  );
-  radomeCollar.parent = headRoot;
-  radomeCollar.position.y = 0.083;
-  radomeCollar.material = kit.radomeMatteWhite;
-  radomeCollar.isPickable = false;
-
-  const radomeDome = MeshBuilder.CreateSphere(
+  // ── 6. Seamless Revolved Matte-White Aerodynamic Radome Cap (y = 0.0745 .. 0.119 m) ──
+  // Continuous C2-smooth lathe curve from the light-pipe lip up to the crown —
+  // completely eliminates the flat seam line between collar cylinder and dome sphere!
+  const radomeProfile: Vector3[] = [
+    new Vector3(0.0755, 0.0745, 0),
+    new Vector3(0.0780, 0.0765, 0),
+    new Vector3(0.0774, 0.0835, 0),
+  ];
+  const crownSteps = 14;
+  for (let s = 1; s <= crownSteps; s++) {
+    const t = s / crownSteps; // 0..1 from shoulder to apex
+    const theta = t * (Math.PI * 0.5);
+    const r = Math.cos(theta) * 0.0774;
+    const y = 0.0835 + Math.sin(theta) * 0.0345;
+    radomeProfile.push(new Vector3(r, y, 0));
+  }
+  const radomeCap = MeshBuilder.CreateLathe(
     `${prefix}-radome-dome`,
-    {
-      diameter: 0.148,
-      segments: 24,
-      slice: 0.5,
-    },
+    { shape: radomeProfile, tessellation: 64, sideOrientation: Mesh.DOUBLESIDE },
     scene,
   );
-  radomeDome.parent = headRoot;
-  radomeDome.position.y = 0.091;
-  radomeDome.scaling.y = 0.36; // Sleek flattened modern R12i / GS18 crown profile
-  radomeDome.material = kit.radomeMatteWhite;
-  radomeDome.isPickable = false;
+  radomeCap.parent = headRoot;
+  radomeCap.material = kit.radomeMatteWhite;
+  radomeCap.isPickable = false;
 
-  // Top phase-center sight medallion
-  const phaseCap = MeshBuilder.CreateCylinder(
+  // Top phase-center sight medallion + laser crosshair ring (y = 0.1185 m)
+  const phaseCapOuter = MeshBuilder.CreateCylinder(
     `${prefix}-phase-center-cap`,
-    { height: 0.003, diameter: 0.036, tessellation: 20 },
+    { height: 0.0024, diameterTop: 0.034, diameterBottom: 0.038, tessellation: 36 },
     scene,
   );
-  phaseCap.parent = headRoot;
-  phaseCap.position.y = 0.118;
-  phaseCap.material = kit.leicaTealSlate;
-  phaseCap.isPickable = false;
+  phaseCapOuter.parent = headRoot;
+  phaseCapOuter.position.y = 0.1182;
+  phaseCapOuter.material = kit.leicaTealSlate;
+  phaseCapOuter.isPickable = false;
 
-  // 6. Compact Side/Bottom TNC 450 MHz UHF Whip Antenna
-  const tncNut = MeshBuilder.CreateCylinder(
-    `${prefix}-uhf-tnc-nut`,
-    { height: 0.014, diameter: 0.012, tessellation: 12 },
+  const phaseCenterPip = MeshBuilder.CreateCylinder(
+    `${prefix}-phase-center-pip`,
+    { height: 0.0028, diameter: 0.008, tessellation: 20 },
     scene,
   );
-  tncNut.parent = headRoot;
-  tncNut.position.set(-0.056, 0.006, 0.015);
-  tncNut.material = kit.brassHardware;
-  tncNut.isPickable = false;
-
-  const whip = MeshBuilder.CreateCylinder(
-    `${prefix}-uhf-whip`,
-    {
-      height: 0.155,
-      diameterTop: 0.005,
-      diameterBottom: 0.010,
-      tessellation: 10,
-    },
-    scene,
-  );
-  whip.parent = headRoot;
-  whip.position.set(-0.072, 0.078, 0.015);
-  whip.rotation.z = 0.16;
-  whip.material = kit.rubberGrip;
-  whip.isPickable = false;
+  phaseCenterPip.parent = headRoot;
+  phaseCenterPip.position.y = 0.1186;
+  phaseCenterPip.material = kit.machinedAluminum;
+  phaseCenterPip.isPickable = false;
 
   return {
     headRoot,
     statusRingMat,
     totalHeightM: 0.120,
   };
+}
+
+export interface PelicanCaseOptions {
+  /** Exterior length along local X in metres (default 0.525 m, Pelican 1550 class). */
+  lengthM?: number;
+  /** Exterior width along local Z in metres (default 0.428 m, Pelican 1550 class). */
+  widthM?: number;
+  /** Total closed height along local Y in metres (default 0.212 m, Pelican 1550 class). */
+  heightM?: number;
+  /** Primary molded copolymer shell finish. */
+  shellColor?: 'orange' | 'yellow' | 'graphite';
+}
+
+/**
+ * Builds an authentic MIL-STD-810G injection-molded Pelican Protector hard transit
+ * case (modelled after Pelican 1550 / 1600 survey cases) resting flat on local y = 0:
+ * - Deep lower tub + hinged lid separated by a recessed watertight O-ring gasket seam
+ * - Signature longitudinal top & side structural reinforcement ribs + recessed nameplate
+ * - Molded corner shock bumpers
+ * - 2 wide two-piece Double-Throw front latches (-Z) + 2 stainless-steel reinforced padlock protectors
+ * - Centered circular GORE-TEX automatic pressure equalization purge valve beneath the front handle
+ * - Overmolded fold-down front & side bail handles + 3 rear heavy-duty hinge knuckles (+Z)
+ */
+export function buildRuggedPelicanCase(
+  scene: Scene,
+  parent: TransformNode,
+  prefix: string,
+  options: PelicanCaseOptions = {},
+): TransformNode {
+  const caseRoot = new TransformNode(`${prefix}-pelican-case`, scene);
+  caseRoot.parent = parent;
+
+  const kit = getSurveyMaterialKit(scene);
+  const length = options.lengthM ?? 0.525;
+  const width = options.widthM ?? 0.428;
+  const height = options.heightM ?? 0.212;
+  const shellMat = options.shellColor === 'yellow'
+    ? kit.safetyYellowCoat
+    : options.shellColor === 'graphite'
+      ? kit.castMagnesiumDark
+      : kit.safetyOrangeCoat;
+
+  const footH = 0.006;
+  const seamH = 0.008;
+  const tubH = (height - footH - seamH) * 0.72;
+  const lidH = (height - footH - seamH) * 0.28;
+  const tubCenterY = footH + tubH * 0.5;
+  const seamY = footH + tubH + seamH * 0.5;
+  const lidCenterY = footH + tubH + seamH + lidH * 0.5;
+  const lidTopY = footH + tubH + seamH + lidH;
+
+  // 1. 4 Molded Skid Feet Pads on Ground Plane (y = 0 .. footH)
+  for (const sx of [-1, 1] as const) {
+    for (const sz of [-1, 1] as const) {
+      const skid = MeshBuilder.CreateBox(
+        `${prefix}-case-skid-${sx}-${sz}`,
+        { width: length * 0.22, height: footH, depth: width * 0.22 },
+        scene,
+      );
+      skid.parent = caseRoot;
+      skid.position.set(sx * (length * 0.34), footH * 0.5, sz * (width * 0.34));
+      skid.material = kit.rubberGrip;
+      skid.isPickable = false;
+    }
+  }
+
+  // 2. Deep Molded Lower Tub + Chamfered Perimeter Lip + Upper Lid Shell
+  const lowerTub = MeshBuilder.CreateBox(
+    `${prefix}-case-lower-tub`,
+    { width: length - 0.014, height: tubH, depth: width - 0.014 },
+    scene,
+  );
+  lowerTub.parent = caseRoot;
+  lowerTub.position.y = tubCenterY;
+  lowerTub.material = shellMat;
+  lowerTub.isPickable = false;
+
+  // Protruding tongue-and-groove gasket flange lip around the tub/lid parting line
+  const tubFlange = MeshBuilder.CreateBox(
+    `${prefix}-case-tub-flange`,
+    { width: length, height: 0.014, depth: width },
+    scene,
+  );
+  tubFlange.parent = caseRoot;
+  tubFlange.position.y = seamY - 0.006;
+  tubFlange.material = shellMat;
+  tubFlange.isPickable = false;
+
+  const gasketSeam = MeshBuilder.CreateBox(
+    `${prefix}-case-oring-seam`,
+    { width: length - 0.004, height: seamH, depth: width - 0.004 },
+    scene,
+  );
+  gasketSeam.parent = caseRoot;
+  gasketSeam.position.y = seamY;
+  gasketSeam.material = kit.rubberGrip;
+  gasketSeam.isPickable = false;
+
+  const lidFlange = MeshBuilder.CreateBox(
+    `${prefix}-case-lid-flange`,
+    { width: length, height: 0.012, depth: width },
+    scene,
+  );
+  lidFlange.parent = caseRoot;
+  lidFlange.position.y = seamY + 0.006;
+  lidFlange.material = shellMat;
+  lidFlange.isPickable = false;
+
+  const upperLid = MeshBuilder.CreateBox(
+    `${prefix}-case-upper-lid`,
+    { width: length - 0.014, height: lidH, depth: width - 0.014 },
+    scene,
+  );
+  upperLid.parent = caseRoot;
+  upperLid.position.y = lidCenterY;
+  upperLid.material = shellMat;
+  upperLid.isPickable = false;
+
+  // Slightly crowned inner lid panel
+  const lidCrown = MeshBuilder.CreateBox(
+    `${prefix}-case-lid-crown`,
+    { width: length - 0.044, height: 0.006, depth: width - 0.044 },
+    scene,
+  );
+  lidCrown.parent = caseRoot;
+  lidCrown.position.y = lidTopY + 0.002;
+  lidCrown.material = shellMat;
+  lidCrown.isPickable = false;
+
+  // 3. 4 Heavy Corner Bumper Columns (signature Pelican reinforced corners)
+  for (const sx of [-1, 1] as const) {
+    for (const sz of [-1, 1] as const) {
+      const cornerBumper = MeshBuilder.CreateCylinder(
+        `${prefix}-case-corner-${sx}-${sz}`,
+        { height: height - footH - 0.004, diameter: 0.036, tessellation: 14 },
+        scene,
+      );
+      cornerBumper.parent = caseRoot;
+      cornerBumper.position.set(
+        sx * (length * 0.5 - 0.014),
+        footH + (height - footH) * 0.5,
+        sz * (width * 0.5 - 0.014),
+      );
+      cornerBumper.material = shellMat;
+      cornerBumper.isPickable = false;
+    }
+  }
+
+  // 4. Signature Pelican Protector Top Lid Structural Ribs & Center Nameplate
+  const ribOffsetsZ = [-0.34, -0.19, 0.19, 0.34].map(f => f * width);
+  ribOffsetsZ.forEach((rz, idx) => {
+    const topRib = MeshBuilder.CreateBox(
+      `${prefix}-case-top-rib-${idx}`,
+      { width: length - 0.068, height: 0.008, depth: 0.018 },
+      scene,
+    );
+    topRib.parent = caseRoot;
+    topRib.position.set(0, lidTopY + 0.006, rz);
+    topRib.material = shellMat;
+    topRib.isPickable = false;
+  });
+
+  // Recessed dark graphite Pelican-style ID / asset plaque in the center of the lid
+  const idPlaqueBezel = MeshBuilder.CreateBox(
+    `${prefix}-case-id-bezel`,
+    { width: 0.148, height: 0.006, depth: 0.066 },
+    scene,
+  );
+  idPlaqueBezel.parent = caseRoot;
+  idPlaqueBezel.position.set(0, lidTopY + 0.005, 0);
+  idPlaqueBezel.material = shellMat;
+  idPlaqueBezel.isPickable = false;
+
+  const idPlaque = MeshBuilder.CreateBox(
+    `${prefix}-case-id-plate`,
+    { width: 0.128, height: 0.007, depth: 0.048 },
+    scene,
+  );
+  idPlaque.parent = caseRoot;
+  idPlaque.position.set(0, lidTopY + 0.006, 0);
+  idPlaque.material = kit.matteGraphite;
+  idPlaque.isPickable = false;
+
+  // Vertical side stiffening ribs along front/back & left/right tub walls
+  for (const sz of [-1, 1] as const) {
+    for (const rx of [-0.30, 0, 0.30]) {
+      const vRib = MeshBuilder.CreateBox(
+        `${prefix}-case-wall-rib-z-${sz}-${rx}`,
+        { width: 0.016, height: tubH - 0.020, depth: 0.010 },
+        scene,
+      );
+      vRib.parent = caseRoot;
+      vRib.position.set(rx * length, tubCenterY, sz * (width * 0.5 - 0.004));
+      vRib.material = shellMat;
+      vRib.isPickable = false;
+    }
+  }
+
+  // 5. Front (-Z) Hardware: 2 Double-Throw Latches, 2 Stainless Padlock Hasps, Fold-Down Handle & Purge Valve
+  const frontZ = -width * 0.5;
+  for (const lxSign of [-1, 1] as const) {
+    const latchX = lxSign * (length * 0.27);
+    // Molded protective rib guards flanking each latch
+    for (const guardSide of [-1, 1] as const) {
+      const guard = MeshBuilder.CreateBox(
+        `${prefix}-case-latch-guard-${lxSign}-${guardSide}`,
+        { width: 0.010, height: 0.078, depth: 0.022 },
+        scene,
+      );
+      guard.parent = caseRoot;
+      guard.position.set(latchX + guardSide * 0.032, seamY - 0.010, frontZ - 0.006);
+      guard.material = shellMat;
+      guard.isPickable = false;
+    }
+
+    // Black polymer Double-Throw latch paddle spanning across the gasket seam
+    const latchPaddle = MeshBuilder.CreateBox(
+      `${prefix}-case-double-throw-latch-${lxSign}`,
+      { width: 0.048, height: 0.072, depth: 0.018 },
+      scene,
+    );
+    latchPaddle.parent = caseRoot;
+    latchPaddle.position.set(latchX, seamY - 0.008, frontZ - 0.009);
+    latchPaddle.material = kit.knurledBlackAnodized;
+    latchPaddle.isPickable = false;
+
+    // Stainless-steel reinforced padlock protector hasp near outer front corners
+    const haspX = lxSign * (length * 0.41);
+    const haspTab = MeshBuilder.CreateBox(
+      `${prefix}-case-padlock-hasp-${lxSign}`,
+      { width: 0.022, height: 0.026, depth: 0.024 },
+      scene,
+    );
+    haspTab.parent = caseRoot;
+    haspTab.position.set(haspX, seamY, frontZ - 0.010);
+    haspTab.material = kit.hardenedSteel;
+    haspTab.isPickable = false;
+  }
+
+  // Automatic Pressure Equalization Valve (GORE-TEX purge knob centered under front handle)
+  const purgeValveCollar = MeshBuilder.CreateCylinder(
+    `${prefix}-case-purge-collar`,
+    { height: 0.010, diameter: 0.032, tessellation: 18 },
+    scene,
+  );
+  purgeValveCollar.parent = caseRoot;
+  purgeValveCollar.rotation.x = Math.PI / 2;
+  purgeValveCollar.position.set(0, seamY - 0.036, frontZ - 0.006);
+  purgeValveCollar.material = kit.matteGraphite;
+  purgeValveCollar.isPickable = false;
+
+  const purgeValveCap = MeshBuilder.CreateCylinder(
+    `${prefix}-case-purge-valve`,
+    { height: 0.012, diameter: 0.022, tessellation: 16 },
+    scene,
+  );
+  purgeValveCap.parent = caseRoot;
+  purgeValveCap.rotation.x = Math.PI / 2;
+  purgeValveCap.position.set(0, seamY - 0.036, frontZ - 0.011);
+  purgeValveCap.material = kit.knurledBlackAnodized;
+  purgeValveCap.isPickable = false;
+
+  // Front Fold-Down Overmolded Rubber Carry Handle (resting folded down against tub)
+  for (const hSign of [-1, 1] as const) {
+    const lug = MeshBuilder.CreateBox(
+      `${prefix}-case-handle-lug-${hSign}`,
+      { width: 0.020, height: 0.028, depth: 0.024 },
+      scene,
+    );
+    lug.parent = caseRoot;
+    lug.position.set(hSign * 0.088, seamY - 0.012, frontZ - 0.010);
+    lug.material = shellMat;
+    lug.isPickable = false;
+
+    const bailArm = MeshBuilder.CreateBox(
+      `${prefix}-case-handle-arm-${hSign}`,
+      { width: 0.014, height: 0.056, depth: 0.014 },
+      scene,
+    );
+    bailArm.parent = caseRoot;
+    bailArm.position.set(hSign * 0.082, seamY - 0.042, frontZ - 0.018);
+    bailArm.material = kit.castAnthracite;
+    bailArm.isPickable = false;
+  }
+
+  const frontGrip = MeshBuilder.CreateCylinder(
+    `${prefix}-case-front-handle-grip`,
+    { height: 0.156, diameter: 0.030, tessellation: 18 },
+    scene,
+  );
+  frontGrip.parent = caseRoot;
+  frontGrip.rotation.z = Math.PI / 2;
+  frontGrip.position.set(0, seamY - 0.068, frontZ - 0.020);
+  frontGrip.material = kit.rubberGrip;
+  frontGrip.isPickable = false;
+
+  // Side Fold-Down Haul Handles (+X and -X ends)
+  for (const sideX of [-1, 1] as const) {
+    const sideGrip = MeshBuilder.CreateCylinder(
+      `${prefix}-case-side-handle-${sideX}`,
+      { height: 0.124, diameter: 0.024, tessellation: 14 },
+      scene,
+    );
+    sideGrip.parent = caseRoot;
+    sideGrip.rotation.x = Math.PI / 2;
+    sideGrip.position.set(sideX * (length * 0.5 + 0.012), seamY - 0.038, 0);
+    sideGrip.material = kit.rubberGrip;
+    sideGrip.isPickable = false;
+  }
+
+  // 6. Rear (+Z) Heavy-Duty Spine Hinges & Stabilizer Ribs
+  const backZ = width * 0.5;
+  for (const hx of [-0.30, 0, 0.30]) {
+    const hinge = MeshBuilder.CreateBox(
+      `${prefix}-case-rear-hinge-${hx}`,
+      { width: 0.038, height: 0.064, depth: 0.020 },
+      scene,
+    );
+    hinge.parent = caseRoot;
+    hinge.position.set(hx * length, seamY, backZ + 0.006);
+    hinge.material = shellMat;
+    hinge.isPickable = false;
+  }
+
+  return caseRoot;
 }

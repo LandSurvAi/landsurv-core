@@ -1,5 +1,8 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useSyncExternalStore } from 'react';
 import type { CanvasHatch } from '../types.ts';
+import { calcStore, type CalcPatch } from '../services/calcStore.ts';
+import { useOptionalCanvasHistory } from '../contexts/CanvasHistoryContext.tsx';
+import { calcCategoryMeta } from '../utils/calc.ts';
 import {
   ALL_BUILT_IN_HATCHES,
   getHatchByName,
@@ -28,7 +31,8 @@ const labelClass = 'block text-[10px] uppercase tracking-wider text-gray-400';
 /**
  * Focused properties editor for a single placed hatch. Double-clicking a hatch
  * on the canvas opens this panel; edits are applied live through App's hatch
- * history slice.
+ * history slice. Hatches owned by a Calc route style edits through calcStore so
+ * every area in that take-off restyles together.
  */
 export const HatchPropertiesDialog: React.FC<HatchPropertiesDialogProps> = ({
   isOpen,
@@ -41,6 +45,12 @@ export const HatchPropertiesDialog: React.FC<HatchPropertiesDialogProps> = ({
   layerColors = {},
   customHatches = [],
 }) => {
+  const calcs = useSyncExternalStore(
+    calcStore.subscribe,
+    () => calcStore.getSnapshot().calcs,
+    () => calcStore.getSnapshot().calcs,
+  );
+  const history = useOptionalCanvasHistory();
   const patternNames = useMemo(() => {
     const names = new Set<string>();
     for (const pattern of ALL_BUILT_IN_HATCHES) names.add(pattern.name);
@@ -48,6 +58,13 @@ export const HatchPropertiesDialog: React.FC<HatchPropertiesDialogProps> = ({
     if (hatch?.patternName) names.add(hatch.patternName);
     return Array.from(names).sort((a, b) => a.localeCompare(b));
   }, [customHatches, hatch?.patternName]);
+
+  // A Calc owns one hatch per area; style edits must flow through the Calc so a
+  // single change repaints every area instead of one hatch that reconciliation
+  // would immediately overwrite.
+  const calc = hatch?.calcId
+    ? calcs.find(candidate => candidate.id === hatch.calcId) ?? null
+    : null;
 
   if (!isOpen || !hatch) return null;
 
@@ -62,6 +79,25 @@ export const HatchPropertiesDialog: React.FC<HatchPropertiesDialogProps> = ({
 
   const update = (patch: Partial<CanvasHatch>) => {
     if (!onUpdate) return;
+    if (calc) {
+      const calcPatch: CalcPatch = {};
+      if (patch.patternName !== undefined) calcPatch.hatchPattern = patch.patternName;
+      if (patch.scale !== undefined) calcPatch.hatchScale = patch.scale;
+      if (patch.angleDeg !== undefined) calcPatch.hatchAngle = patch.angleDeg;
+      if (patch.opacity !== undefined) calcPatch.hatchOpacity = patch.opacity;
+      if ('color' in patch) {
+        // ByLayer has no meaning for a Calc hatch; fall back to its category.
+        calcPatch.color = patch.color ?? calcCategoryMeta(calc.category).color;
+      }
+      if (history) {
+        // The Calc edit and the hatches it regenerates share one undo entry.
+        history.setCoalesceKey('calc-edit');
+        window.setTimeout(() => history.setCoalesceKey(null), 50);
+      }
+      if (Object.keys(calcPatch).length > 0) calcStore.updateCalc(calc.id, calcPatch);
+      if (patch.hidden !== undefined) calcStore.setVisible(calc.id, !patch.hidden);
+      return;
+    }
     onUpdate(hatch.id, patch);
   };
 
@@ -124,6 +160,16 @@ export const HatchPropertiesDialog: React.FC<HatchPropertiesDialogProps> = ({
           </div>
         </div>
 
+        {calc && (
+          <p
+            data-testid="hatch-property-calc-note"
+            className="rounded border border-emerald-500/25 bg-emerald-500/[0.07] px-2 py-1.5 text-[10px] text-emerald-200"
+          >
+            Calc hatch — edits apply to all {calc.areas.length}{' '}
+            {calc.areas.length === 1 ? 'area' : 'areas'} in “{calc.name}”.
+          </p>
+        )}
+
         <label className="block">
           <span className={labelClass}>Pattern</span>
           <select
@@ -177,7 +223,8 @@ export const HatchPropertiesDialog: React.FC<HatchPropertiesDialogProps> = ({
             <select
               data-testid="hatch-property-layer"
               value={hatch.layer}
-              disabled={disabled}
+              disabled={disabled || Boolean(calc)}
+              title={calc ? 'Calc hatches always plot on CALC-TAKEOFF' : undefined}
               onChange={event => update({ layer: event.target.value })}
               className={`mt-1 ${fieldClass}`}
             >
@@ -202,14 +249,14 @@ export const HatchPropertiesDialog: React.FC<HatchPropertiesDialogProps> = ({
               />
               <button
                 type="button"
-                disabled={disabled}
+                disabled={disabled || Boolean(calc)}
                 onClick={() => update({ color: undefined })}
                 className={`rounded border px-1.5 py-1 text-[10px] ${
                   hatch.color
                     ? 'border-gray-600 text-gray-300 hover:bg-gray-800'
                     : 'border-cyan-500/60 bg-cyan-950/50 text-cyan-200'
                 } disabled:cursor-not-allowed disabled:opacity-60`}
-                title="Use the layer color"
+                title={calc ? 'Calc hatches use the Calc colour' : 'Use the layer color'}
               >
                 ByLayer
               </button>
@@ -258,18 +305,29 @@ export const HatchPropertiesDialog: React.FC<HatchPropertiesDialogProps> = ({
               Hatch Manager
             </button>
           )}
-          <button
-            type="button"
-            disabled={!onDelete}
-            onClick={() => onDelete?.(hatch.id)}
-            className="ml-auto rounded-md border border-red-700/70 bg-red-950/60 px-2 py-1 text-[11px] font-medium text-red-300 hover:bg-red-900/60 disabled:cursor-not-allowed disabled:opacity-60"
-          >
-            Delete
-          </button>
+          {calc ? (
+            <span
+              className="ml-auto rounded-md border border-emerald-700/50 bg-emerald-950/40 px-2 py-1 text-[10px] font-medium text-emerald-300"
+              title="Delete the Calc from the Calc panel"
+            >
+              Calc-managed
+            </span>
+          ) : (
+            <button
+              type="button"
+              disabled={!onDelete}
+              onClick={() => onDelete?.(hatch.id)}
+              className="ml-auto rounded-md border border-red-700/70 bg-red-950/60 px-2 py-1 text-[11px] font-medium text-red-300 hover:bg-red-900/60 disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              Delete
+            </button>
+          )}
         </div>
 
         <div className="flex items-center justify-between border-t border-gray-700/60 pt-2 text-[10px] text-gray-500">
-          <span>Source: {hatch.sourceMode ?? 'manual'}</span>
+          <span>
+            Source: {calc ? `calc · ${calc.name}` : hatch.sourceMode ?? 'manual'}
+          </span>
           <span className="font-mono">{hatch.id.slice(0, 18)}</span>
         </div>
       </div>

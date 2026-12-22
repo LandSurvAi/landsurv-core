@@ -20,6 +20,7 @@ export const TOOLBAR_DROPDOWN_PANEL_CLASS =
 export function useToolbarDropdown(onDismiss?: () => void) {
   const [isOpen, setIsOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const onDismissRef = useRef(onDismiss);
 
@@ -37,7 +38,8 @@ export function useToolbarDropdown(onDismiss?: () => void) {
   useEffect(() => {
     if (!isOpen) return;
     const handlePointerDown = (event: MouseEvent) => {
-      if (!containerRef.current?.contains(event.target as Node)) close();
+      const target = event.target as Node;
+      if (!containerRef.current?.contains(target) && !panelRef.current?.contains(target)) close();
     };
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return;
@@ -54,5 +56,5 @@ export function useToolbarDropdown(onDismiss?: () => void) {
     };
   }, [isOpen, close]);
 
-  return { isOpen, open, close, containerRef, triggerRef };
+  return { isOpen, open, close, containerRef, panelRef, triggerRef };
 }

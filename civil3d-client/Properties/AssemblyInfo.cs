@@ -8,10 +8,10 @@ using System.Runtime.InteropServices;
 [assembly: AssemblyTitle("LandsurvConnector")]
 [assembly: AssemblyDescription("Civil 3D Cloud Agent Connector")]
 [assembly: AssemblyConfiguration("")]
-[assembly: AssemblyCompany("LandSurv.ai")]
+[assembly: AssemblyCompany("LSAI, Inc.")]
 [assembly: AssemblyProduct("LandsurvConnector")]
-[assembly: AssemblyCopyright("Copyright © 2025")]
-[assembly: AssemblyTrademark("")]
+[assembly: AssemblyCopyright("Copyright © 2025 LSAI, Inc.")]
+[assembly: AssemblyTrademark("LandSurv.ai™")]
 [assembly: AssemblyCulture("")]
 
 // Setting ComVisible to false makes the types in this assembly not visible

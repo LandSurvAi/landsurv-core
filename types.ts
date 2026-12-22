@@ -4,8 +4,10 @@
 
 import React, { createContext, useContext } from 'react';
 import type { Chat as GeminiChat, Part as GeminiPart } from '@google/genai';import type { LinearUnit } from './utils/linearUnits';
+import type { PasdaSourceId } from './utils/pasdaImagery';
 import type { RoadAcceptanceVerdict } from './utils/roadAcceptanceGates';
 import type { HelpGroup } from './utils/canvasCommands';
+import type { StandardDefinition } from './contexts/types/CadManager.types.ts';
 
 // Re-exporting Gemini types locally to avoid direct dependencies in other components.
 export type Chat = GeminiChat;
@@ -290,12 +292,15 @@ export type A2UIWorkspaceToolId =
   | 'tin-surfaces'
   | 'point-studio'
   | 'point-tools'
-  | 'surveyors-eye'
+  | 'visual-qa'
   | 'legend'
   | 'area-of-interest'
   | 'draw-menu'
   | 'command-help'
-  | 'road-links';
+  | 'road-links'
+  | 'surface-overview'
+  | 'parcel-data'
+  | 'calc';
 
 export interface A2UIInputField {
   id: string;
@@ -354,6 +359,7 @@ export type A2UIWidgetType =
   | 'input-form'
   | 'deed-summary'
   | 'selection-prompt'
+  | 'point-efficiency-prompt'
   | 'point-entry'
   | 'point-upload'
   | 'deed-upload'
@@ -392,6 +398,8 @@ export type A2UIWidgetType =
   | 'key-entry'
   | 'properties'
   | 'help'
+  | 'help-topic'
+  | 'help-index'
   | 'page-guide'
   | A2UIContourChipId
   | A2UIWorkspaceToolId;
@@ -460,6 +468,13 @@ export interface A2UISelectionPromptSpec {
   actionLabel?: string;
   /** Number of equally spaced points to place on each selected line/arc. */
   pointCount?: number;
+}
+
+export interface A2UIPointEfficiencyPromptSpec {
+  /** Points on the canvas after the import that triggered the prompt. */
+  pointCount: number;
+  /** Point count at which the prompt is offered. */
+  threshold: number;
 }
 
 /**
@@ -697,6 +712,16 @@ export interface A2UIPropertyField {
   group?: string;
 }
 
+/** Focus and mode for the dedicated parcel-record A2UI dialog. */
+export interface A2UIParcelDataSpec {
+  /** Parcel record to select when the dialog opens. */
+  parcelId?: string | null;
+  /** Start in the review list or directly in the record editor. */
+  mode?: 'view' | 'edit';
+  /** Optional initial text filter. */
+  query?: string;
+}
+
 /** A2UI-compliant live property snapshot for the current object selection. */
 export interface A2UIPropertiesSpec {
   title?: string;
@@ -715,7 +740,7 @@ export interface A2UIScoutActivityEvent {
   url?: string;
   level?: 'info' | 'success' | 'warn' | 'error';
   /** Structured phase so the mascot and panel do not parse prose. */
-  kind?: 'start' | 'jurisdiction' | 'agol' | 'portal' | 'probe' | 'verified' | 'rejected' | 'cache' | 'error' | 'done';
+  kind?: 'start' | 'jurisdiction' | 'index' | 'agol' | 'portal' | 'probe' | 'verified' | 'rejected' | 'cache' | 'error' | 'credentials' | 'done';
   candidateId?: string;
   reason?: ScoutRejectReason;
   runId?: string;
@@ -766,8 +791,21 @@ export interface ScoutCandidateAudit {
   id: string;
   label: string;
   url: string;
-  provider: 'pasda' | 'federal' | 'state' | 'county' | 'agol' | 'scout' | 'custom';
-  kind: 'contours' | 'parcels' | 'flood' | 'soils' | 'zoning' | 'custom';
+  provider: 'pasda' | 'federal' | 'state' | 'county' | 'agol' | 'scout' | 'index' | 'custom';
+  kind:
+    | 'contours'
+    | 'parcels'
+    | 'map_tiles'
+    | 'plss'
+    | 'flood'
+    | 'soils'
+    | 'wetlands'
+    | 'hydrography'
+    | 'transportation'
+    | 'structures'
+    | 'zoning'
+    | 'imagery'
+    | 'custom';
   jurisdiction?: { state?: string; county?: string };
   extent?: [number, number, number, number];
   geometryType?: string;
@@ -777,6 +815,43 @@ export interface ScoutCandidateAudit {
   reason?: ScoutRejectReason;
   message: string;
   verified?: boolean;
+  fromIndex?: boolean;
+}
+
+export type ScoutCredentialRequestStatus =
+  | 'pending'
+  | 'authenticating'
+  | 'authenticated'
+  | 'failed'
+  | 'dismissed';
+
+/** One input a portal's sign-in screen asks the user for. */
+export type ScoutCredentialField = 'username' | 'email' | 'password' | 'code';
+
+/**
+ * A sign-in Scout asked the user for, shown as a Quick Thought card. The
+ * credentials themselves never enter this object — only the portal, why Scout
+ * needs it, and the outcome of the guarded login attempt.
+ */
+export interface ScoutCredentialRequest {
+  id: string;
+  portalId: string;
+  label: string;
+  loginUrl: string;
+  host: string;
+  accountUrl?: string;
+  reason: string;
+  /** Inputs the card asks for, in order. Defaults to username + password. */
+  fields?: ScoutCredentialField[];
+  /** Instruction above the inputs, e.g. check the email for a verification code. */
+  notice?: string;
+  /** Prompt handed back to the agent after a successful sign-in. */
+  continuePrompt?: string;
+  runId?: string;
+  status: ScoutCredentialRequestStatus;
+  message?: string;
+  requestedAt: number;
+  resolvedAt?: number;
 }
 
 /** One short-lived Scout line shown in Quick Thought. */
@@ -794,6 +869,8 @@ export interface ScoutRunStats {
   rejected: number;
   verified: number;
   cacheHit: boolean;
+  indexHit?: boolean;
+  indexLatencyMs?: number;
   browserHops: number;
 }
 
@@ -869,6 +946,7 @@ export interface A2UIPayload {
     | 'intake-prompt'
     | 'upload-widget'
     | 'selection-prompt'
+    | 'point-efficiency-prompt'
     | 'standards-explorer'
     | 'point-entry'
     | 'text-editor'
@@ -893,6 +971,8 @@ export interface A2UIPayload {
     | 'workspace-tool'
     | 'contour-chip'
     | 'help'
+  | 'help-topic'
+  | 'help-index'
     | 'page-guide';
   /** The agent that owns this A2UI surface */
   agent: AgentType;
@@ -914,6 +994,8 @@ export interface A2UIPayload {
   textEditor?: A2UITextEditorSpec;
   /** Tabular data for the shared A2UI spreadsheet surface, or a sheet view of a text payload. */
   spreadsheet?: A2UISpreadsheetSpec;
+  /** Focus binding for the dedicated parcel-record dialog (never a spreadsheet). */
+  parcelData?: A2UIParcelDataSpec;
   /** Interactive A2UI Hatch Studio parameters for fluid conversational hatching. */
   hatchStudio?: A2UIHatchStudioSpec;
   /** Focus mode for the live GPS Rover surface. */
@@ -930,6 +1012,8 @@ export interface A2UIPayload {
   inputForm?: A2UIInputFormSpec;
   /** Canvas entity-selection prompt (used by COGO for divide operations). */
   selectionPrompt?: A2UISelectionPromptSpec;
+  /** Large-upload prompt that toggles Point Efficiency Mode live. */
+  pointEfficiencyPrompt?: A2UIPointEfficiencyPromptSpec;
   /** Notable CACP traffic surfaced for review. */
   cacpReview?: A2UICacpReviewContext;
   /** Public page or subdomain bound to a page-guide surface. */
@@ -946,6 +1030,10 @@ export interface A2UIPayload {
   properties?: A2UIPropertiesSpec;
   /** Specific workspace manager/tool mounted inside the surface. */
   workspaceTool?: A2UIWorkspaceToolId;
+  /** Specific help topic bound to an inline/chat help surface. */
+  helpTopicId?: string;
+  /** Initial search text for the help index surface. */
+  helpQuery?: string;
   /** Grouped reference bound to the dockable canvas command-help surface. */
   commandHelp?: A2UICommandHelpSpec;
   /** Focused point-style controls for a conversational Point Studio request. */
@@ -977,6 +1065,81 @@ export interface A2UIProjectLocationSnapshot {
     segmentCount: number;
     bboxWgs84: [number, number, number, number];
   } | null;
+}
+
+export type LsaiAwarenessEventKind =
+  | 'aoi.held'
+  | 'aoi.released'
+  | 'aoi.replaced'
+  | 'upload'
+  | 'deed.boundary'
+  | 'projection.location'
+  | 'analysis.result'
+  | 'idle'
+  | 'agent.edit'
+  | 'cold.start';
+
+export interface LsaiAwarenessFact {
+  label: string;
+  value: string;
+  key?: string;
+}
+
+export interface LsaiAwarenessEvent {
+  id: string;
+  kind: LsaiAwarenessEventKind;
+  occurredAt: number;
+  facts: LsaiAwarenessFact[];
+  priority: number;
+  dedupeKey: string;
+  ownerAgent?: AgentType;
+  issues?: string[];
+  suppressBecauseAgentAsked?: boolean;
+}
+
+export interface LsaiAwarenessOffer {
+  id: string;
+  label: string;
+  prompt: string;
+  group?: 'data' | 'review' | 'scope' | 'intent' | 'analysis';
+  available: boolean;
+  reason?: string;
+  confidence?: number;
+}
+
+export interface LsaiAwarenessObservation {
+  eventId: string;
+  kind: LsaiAwarenessEventKind;
+  text: string;
+  why?: string;
+  facts: LsaiAwarenessFact[];
+  offers: LsaiAwarenessOffer[];
+  ownerAgent?: AgentType;
+  createdAt: number;
+  presentation?: 'card' | 'inline' | 'badge';
+}
+
+export interface LsaiAwarenessMessageMeta {
+  eventId: string;
+  kind: LsaiAwarenessEventKind;
+  facts: LsaiAwarenessFact[];
+  offerIds: string[];
+  /** Full offers so a durable inline message can still render its chips. */
+  offers?: LsaiAwarenessOffer[];
+  why?: string;
+  createdAt: number;
+}
+
+export interface LsaiAwarenessDevSettings {
+  idleMs?: number;
+  debounceMs?: number;
+  timeoutMs?: number;
+  maxOffers?: number;
+  visibleOffers?: number;
+  cooldownMs?: number;
+  localLogLimit?: number;
+  templateFallback?: boolean;
+  eventToggles?: Partial<Record<LsaiAwarenessEventKind, boolean>>;
 }
 
 export interface ChatMessage {
@@ -1013,9 +1176,13 @@ export interface ChatMessage {
     /** Final composer when a CACP hand-off happened inside the relay. */
     composedBy?: AgentType;
     model?: string;
-    status: 'streaming' | 'complete' | 'failed' | 'stopped';
+    status: 'streaming' | 'complete' | 'failed' | 'stopped' | 'done';
     label?: string;
   };
+  /** Thumbnail + counts for a Markup Pen instruction sent in this turn. */
+  markupAttachment?: MarkupAttachment;
+  /** Durable LSAI-voiced proactive observation (only written when engaged). */
+  lsaiAwareness?: LsaiAwarenessMessageMeta;
 }
 
 export type PointSymbol = 'circle' | 'square' | 'triangle' | 'cross' | 'x';
@@ -1088,6 +1255,8 @@ export interface SurveyPoint {
   latitude?: number; // Optional geographic coordinates
   longitude?: number; // Optional geographic coordinates
   layer?: string; // CAD layer this point belongs to (from CAD Manager standard)
+  /** Field/feature code (for example a LandXML CgPoint code or PennDOT feature code). */
+  featureCode?: string;
   /** Live parametric link; this point is rebuilt when its source changes. */
   parametricAssociation?: ParametricAssociation;
   hidden?: boolean; // When true, hidden from canvas/exports — toggled by Boundary visibility (drawn + associated points).
@@ -1106,7 +1275,7 @@ export interface SurveyLine {
   hatchSolid?: boolean;
   bearing?: string;
   distance?: string;
-  type?: 'baseline' | 'breakline' | 'inclusion' | 'exclusion' | 'shrinkwrap-preview' | 'contour-major' | 'contour-minor' | 'parcel' | 'flood' | 'bfe' | 'fema-cross-section' | 'fema-firm-panel' | 'fema-political' | 'fema-lomr' | 'fema-loma' | 'fema-water' | 'fema-limwa' | 'fema-levee' | 'fema-structure' | 'fema-dune' | 'fema-hydrology' | 'fema-boundary' | 'fema-other' | 'fema-point' | 'soils' | 'steep-slope' | 'tin-edge' | 'road-paint' | 'dxf-text' | 'dxf-hatch';
+  type?: 'baseline' | 'breakline' | 'inclusion' | 'exclusion' | 'shrinkwrap-preview' | 'contour-major' | 'contour-minor' | 'parcel' | 'flood' | 'bfe' | 'fema-cross-section' | 'fema-firm-panel' | 'fema-political' | 'fema-lomr' | 'fema-loma' | 'fema-water' | 'fema-limwa' | 'fema-levee' | 'fema-structure' | 'fema-dune' | 'fema-hydrology' | 'fema-boundary' | 'fema-other' | 'fema-point' | 'soils' | 'steep-slope' | 'steep-slope-preview' | 'tin-edge' | 'road-paint' | 'dxf-text' | 'dxf-hatch';
   fromPt?: { x: number, y: number, z: number };
   toPt?: { x: number, y: number, z: number };
   // Curve parameters (for closure calculations and plotting)
@@ -1124,6 +1293,8 @@ export interface SurveyLine {
   /** World-unit text height for imported CAD annotation (DXF TEXT/MTEXT). */
   labelHeight?: number;
   layer?: string; // CAD layer name for export
+  /** Feature code used for PennDOT preset mapping (falls back to the layer name). */
+  featureCode?: string;
   /** Parcel key for linework fetched from a county parcel layer. */
   parcelId?: string;
   lineType?: string; // CAD linetype for export (e.g., "CONTINUOUS", "DASHED", "FENCELINE")
@@ -1605,6 +1776,260 @@ export interface ParcelLabelTextData {
   deedRef?: string | null;
 }
 
+/** One closed ring of a parcel boundary, in project coordinates. */
+export interface ParcelBoundary {
+  /** Outer ring first; subsequent rings are interior holes where the source distinguishes them. */
+  rings: HatchBoundaryLoop[];
+  /** Label/anchor point in project coordinates. */
+  centroid: { x: number; y: number };
+  /** Area in the project's linear units squared (not assumed to be feet). */
+  areaSqUnits?: number;
+  /** Parcel line IDs that render this boundary on the canvas. */
+  lineIds?: string[];
+}
+
+export interface ParcelTaxingAuthority {
+  /** Authority name as published, e.g. 'County' or 'School District'. */
+  name: string;
+  kind: 'county' | 'municipality' | 'school-district' | 'community-college' | 'other';
+  amount: number | null;
+  /** Millage or rate, only when the county publishes it. */
+  rate?: number | null;
+}
+
+export interface ParcelPermitInfo {
+  permitNumber?: string | null;
+  type?: string | null;
+  description?: string | null;
+  issuedDate?: string | null;
+  status?: string | null;
+  value?: number | null;
+}
+
+export interface ParcelAppealInfo {
+  appealNumber?: string | null;
+  taxYear?: number | null;
+  filedDate?: string | null;
+  decisionDate?: string | null;
+  status?: string | null;
+  priorValue?: number | null;
+  requestedValue?: number | null;
+  decidedValue?: number | null;
+}
+
+export interface ParcelRecordLinks {
+  record: string;
+  taxClaim?: string | null;
+  recorder?: string | null;
+  appeals?: string | null;
+}
+
+export interface ParcelRecordField {
+  /** Section heading as published, e.g. 'Estimated Taxes'. */
+  section?: string | null;
+  /** Label as published, e.g. 'Front Feet'. */
+  label: string;
+  /** Value exactly as published, before type coercion. */
+  value: string;
+  /** True when the adapter typed this row into a first-class field. */
+  mapped: boolean;
+}
+
+/** Parsed public record for the currently selected tax year, if fetched. */
+export interface ParcelPublicRecord {
+  /** Registry adapter that produced this record, e.g. 'pa-montgomery'. */
+  adapterId: string;
+  /** How the record was retrieved. */
+  strategy: 'html' | 'arcgis-layer' | 'json-api' | 'deep-link';
+  /** Human label, e.g. 'Montgomery County, PA Board of Assessment Appeals'. */
+  sourceLabel: string;
+  /** Canonical record page URL actually fetched. */
+  recordUrl: string;
+  state: string | null;
+  county: string | null;
+  /** Assessment/tax year the page was rendered for. */
+  taxYear: number | null;
+  /** ISO timestamp of the successful retrieval. */
+  retrievedAt: string;
+  status: 'ok' | 'not-found' | 'unavailable' | 'blocked' | 'layout-changed' | 'unsupported';
+  /** Human-readable reason when status !== 'ok'. */
+  statusNote?: string | null;
+
+  // --- Parcel section ---
+  taxMapId?: string | null;
+  formattedParcelId?: string | null;
+  landUseCode?: string | null;
+  landUseDescription?: string | null;
+  lotSizeText?: string | null;
+  frontFeet?: number | null;
+  schoolDistrict?: string | null;
+  utilities?: string[];
+  restrictCode?: string | null;
+  jurisdictionCode?: string | null;
+
+  // --- Owner section ---
+  ownerNames?: string[];
+  careOf?: string | null;
+  mailingAddressLines?: string[];
+
+  // --- Assessment ---
+  appraisedValue?: number | null;
+  assessedValue?: number | null;
+
+  // --- Taxes ---
+  taxingAuthorities?: ParcelTaxingAuthority[];
+  estimatedTaxTotal?: number | null;
+  taxLienUrl?: string | null;
+
+  // --- Last sale / transfer ---
+  recordingDate?: string | null;
+  taxStamps?: number | null;
+  salePriceText?: string | null;
+
+  // --- History ---
+  permits?: ParcelPermitInfo[];
+  appeals?: ParcelAppealInfo[];
+
+  // --- Links ---
+  links?: ParcelRecordLinks;
+
+  /** Every label/value row the adapter saw, typed or not. */
+  fields: ParcelRecordField[];
+}
+
+export interface ParcelFieldConflict {
+  /** Dotted path, e.g. 'legal.acreage' or 'legal.frontageFt'. */
+  field: string;
+  /** Display label used in the panel. */
+  label: string;
+  publicRecordValue: string | number | null;
+  publicRecordSource: string;
+  gisValue: string | number | null;
+  gisSource: string;
+  /** True when values differ only by formatting, not substance. */
+  formattingOnly?: boolean;
+}
+
+export interface ParcelOwnerInfo {
+  /** Owner of record, joined when the source publishes multiple owner columns. */
+  name: string | null;
+  /** Each owner-name row exactly as published. */
+  names?: string[];
+  coOwners?: string[];
+  mailingAddress?: string | null;
+  /** Each mailing-address line exactly as published. */
+  mailingAddressLines?: string[];
+  careOf?: string | null;
+}
+
+export interface ParcelLegalInfo {
+  description?: string | null;
+  situsAddress?: string | null;
+  lot?: string | null;
+  block?: string | null;
+  unit?: string | null;
+  subdivision?: string | null;
+  municipality?: string | null;
+  county?: string | null;
+  state?: string | null;
+  zoning?: string | null;
+  acreage?: number | null;
+  lotSizeSqFt?: number | null;
+  frontageFt?: number | null;
+  taxMapId?: string | null;
+  landUseCode?: string | null;
+  landUseDescription?: string | null;
+  schoolDistrict?: string | null;
+  utilities?: string[];
+  restrictCode?: string | null;
+  lotSizeText?: string | null;
+}
+
+export interface ParcelValueInfo {
+  assessed?: number | null;
+  assessedLand?: number | null;
+  assessedImprovement?: number | null;
+  market?: number | null;
+  appraised?: number | null;
+  taxable?: number | null;
+  total?: number | null;
+  currency?: string | null;
+  assessmentYear?: number | null;
+}
+
+export interface ParcelTaxInfo {
+  annual?: number | null;
+  amountDue?: number | null;
+  year?: number | null;
+  status?: string | null;
+  paid?: boolean | null;
+  paidDate?: string | null;
+  rate?: number | null;
+  authorities?: ParcelTaxingAuthority[];
+  /** Total exactly as published, even if it disagrees with the sum. */
+  publishedTotal?: number | null;
+  lienUrl?: string | null;
+}
+
+export interface ParcelSaleInfo {
+  date?: string | null;
+  price?: number | null;
+  grantor?: string | null;
+  grantee?: string | null;
+  book?: string | null;
+  page?: string | null;
+  instrument?: string | null;
+  recordingDate?: string | null;
+  taxStamps?: number | null;
+}
+
+export interface ParcelHistoryEvent extends ParcelSaleInfo {
+  type?: 'sale' | 'deed' | 'assessment' | 'permit' | 'other';
+  notes?: string | null;
+  source?: string | null;
+}
+
+export interface ParcelSource {
+  kind: 'parcel-gis' | 'assessor' | 'scout' | 'deed' | 'user' | 'public-record';
+  label: string;
+  url?: string;
+  fetchedAt: string;
+  note?: string;
+  /** Adapter id for public-record sources. */
+  adapterId?: string;
+  /** Tax year the source page was rendered for. */
+  taxYear?: number | null;
+}
+
+/**
+ * First-class parcel data record. This is the single object every consumer uses:
+ * geometry, ownership, legal description, assessed/market value, taxes, sale
+ * history, the raw source attributes, and provenance all travel together.
+ * Persisted in `.lsvz` as `SessionState.parcels`.
+ */
+export interface Parcel extends ParcelLabelTextData {
+  /** Stable internal id (not the assessor parcel number). */
+  id: string;
+  boundary?: ParcelBoundary;
+  /** Parsed public record for the currently selected tax year, if fetched. */
+  publicRecord?: ParcelPublicRecord;
+  /** Field-level disagreements between the public record and GIS attributes. */
+  conflicts?: ParcelFieldConflict[];
+  ownerInfo?: ParcelOwnerInfo;
+  legal?: ParcelLegalInfo;
+  values?: ParcelValueInfo;
+  taxes?: ParcelTaxInfo;
+  latestSale?: ParcelSaleInfo;
+  history?: ParcelHistoryEvent[];
+  characteristics?: Record<string, string | number | boolean | null>;
+  /** Complete raw attributes from the parcel polygon layer. */
+  attributes: Record<string, unknown>;
+  /** Complete raw attributes from a joined CAMA/assessor/Scout layer. */
+  enrichmentAttributes?: Record<string, unknown>;
+  sources: ParcelSource[];
+  fetchedAt: string;
+}
+
 /**
  * A county/GIS parcel centroid label placed on the canvas.
  * Rendered as styled annotation text rather than a survey point.
@@ -1652,7 +2077,8 @@ export interface DeedTractSummary {
     tractId: string;            // e.g. "Tract 1", "FIRST PARCEL", "Parcel A"
     tractName?: string;         // optional descriptive name
     sourcePage?: number;        // page in the source PDF where this tract begins
-    snippet?: string;           // first ~200 chars of the description (for UI preview)
+    snippet?: string;           // first ~200 chars of the description (verbatim source preview)
+    description?: string;       // plain-English AI summary of the description (may be inaccurate)
     reason?: string;            // parser note when a description could not be extracted
     grantor?: string;
     grantee?: string;
@@ -2278,21 +2704,59 @@ export interface Settings {
     pointStudio?: PointStudioState;
     /** When true, point descriptions may render matching custom/CAD/built-in symbols. Default: false. */
     showPointSymbols?: boolean;
-    /** When true, points compress into screen-space primitives while zoomed out or crowded. Default: true. */
+    /** When true, points compress into screen-space primitives while zoomed out or crowded. Default: false; large imports offer to enable it. */
     pointEfficiencyMode?: boolean;
+    /** When true, a run of PC / POC / PT shots drafts as a native arc instead of chords. Default: false. */
+    pointCurveFitting?: boolean;
     /** When true, show ephemeral pill notifications for CACP inter-agent traffic. Default: false. */
     showCacpNotifications?: boolean;
     /** When true, include internal CACP handler dispatch phases in activity notifications. */
     showCacpHandlerNotifications?: boolean;
+    /** LSAI proactive awareness master switch. Default true. */
+    lsaiAwarenessEnabled?: boolean;
+    /** Offer the one-time "What are you working on?" intent prompt. Default true. */
+    lsaiAwarenessIntentPrompt?: boolean;
+    /** Developer tuning for the awareness engine. */
+    lsaiAwarenessDev?: LsaiAwarenessDevSettings;
     notion?: NotionIntegration;
-    /** Background map imagery overlay (Google Static Maps by default; NAIP optional). */
+    /** Background map imagery overlay (NAIP default; Google Static Maps, PASDA, and all 51 state clearinghouse providers optional). */
     googleMaps?: {
         enabled?: boolean;
         apiKey?: string;
-        mapType?: 'roadmap' | 'satellite' | 'hybrid' | 'terrain' | 'naip';
+        mapType?:
+            | 'roadmap'
+            | 'satellite'
+            | 'hybrid'
+            | 'terrain'
+            | 'naip'
+            | 'pasda'
+            | 'state-imagery'
+            | 'usgs-topo'
+            | 'usgs-3dep-hillshade';
+        /** PASDA orthoimagery collection used when mapType is 'pasda'. */
+        pasdaSource?: PasdaSourceId;
+        /** Nationwide / state clearinghouse source ID when mapType is 'state-imagery', 'usgs-topo', or 'usgs-3dep-hillshade'. */
+        stateImagerySourceId?: string;
+        /** Selected USPS state abbreviation in Map Settings / Flyout. */
+        stateAbbr?: string;
         opacity?: number;
         scale?: 1 | 2;
         showLabels?: boolean;
+        /** Show per-tile download percentage badges/halos and top progress banner on canvas. Default true. */
+        showDownloadOverlay?: boolean;
+        /** Fetch new map tiles as the view changes; existing drawn tiles stay visible when false. Default true. */
+        tileDownloadsEnabled?: boolean;
+        /** Active scope for automatic tight-bubble tile downloads. Default 'points' (all points in file). */
+        tileScopeMode?: 'points' | 'boundary' | 'inclusion' | 'aoi' | 'address';
+        /** Independent user-defined 2-point box (opposite corners in project units). Acts as final word ceiling across all zoom levels. */
+        definedAreaBox?: {
+            minE: number;
+            minN: number;
+            maxE: number;
+            maxN: number;
+        } | null;
+        /** Radius in feet around the project points where NAIP tiles may download. Default 250 ft. */
+        tileRadiusFt?: number;
         language?: string;
         region?: string;
         styleJson?: string;
@@ -2307,7 +2771,7 @@ export interface Settings {
        */
       debugPreflightEstimate?: boolean;
       /**
-       * When enabled, show the Civil Drafter Gimbal Vision HUD during scans.
+       * When enabled, show the Civil Drafter Visual QA HUD during scans.
        * Debug only — the vision pass still runs either way; this only controls
        * whether the HUD overlay is visible.
        */
@@ -2381,20 +2845,35 @@ export interface SessionSaveOptions {
 export interface SessionMetadata {
     author?: string;
     note?: string;
+    /** Non-fatal save/load notices (for example an oversized embedded context). */
+    warnings?: string[];
     exportFileName?: string;
     exportedByAgent?: AgentType;
     includeTimestampInName?: boolean;
     includeJobNumberInName?: boolean;
     includeActiveAgentInName?: boolean;
     includeAuthorInName?: boolean;
-    /** Map imagery overlay settings (NAIP + Google Static Maps). API key is optional — AutoDraft falls back to the AI key or the backend proxy. */
+    /** Map imagery overlay settings (NAIP + Google Static Maps + PASDA). API key is optional — AutoDraft falls back to the AI key or the backend proxy. */
     googleMaps?: {
         enabled?: boolean;
         apiKey?: string;
-      mapType?: 'roadmap' | 'satellite' | 'hybrid' | 'terrain' | 'naip';
+      mapType?: 'roadmap' | 'satellite' | 'hybrid' | 'terrain' | 'naip' | 'pasda';
+        /** PASDA orthoimagery collection used when mapType is 'pasda'. */
+        pasdaSource?: PasdaSourceId;
         opacity?: number;
         scale?: 1 | 2;
         showLabels?: boolean;
+        showDownloadOverlay?: boolean;
+        tileDownloadsEnabled?: boolean;
+        tileScopeMode?: 'points' | 'boundary' | 'inclusion' | 'aoi' | 'address';
+        definedAreaBox?: {
+            minE: number;
+            minN: number;
+            maxE: number;
+            maxN: number;
+        } | null;
+        /** Radius in feet around the project points where NAIP tiles may download. Default 250 ft. */
+        tileRadiusFt?: number;
         language?: string;
         region?: string;
         styleJson?: string;
@@ -2485,6 +2964,63 @@ export interface DxfExportOptions {
   includePointStyleNames?: boolean;
   /** Point number → Point Studio style name, used by the metadata header. */
   pointStyleNames?: Record<string, string>;
+  /** PennDOT preset mapping. When omitted, DXF output is unchanged. */
+  pennDot?: {
+    standard: StandardDefinition;
+    /** Raw code → PennDOT code overrides chosen in the export dialog. */
+    aliases?: Record<string, string>;
+    /** Entity key → code override (point number for points; line id or `line:<index>` for lines). */
+    codeByEntityId?: Record<string, string>;
+  };
+  /** Human-review acknowledgement written into the DXF disclaimer/metadata. */
+  ack?: ExportReviewAck;
+  /** Optional project/job name written into the DXF metadata. */
+  projectName?: string;
+  /** Optional CRS label written into the DXF metadata. */
+  projectionLabel?: string;
+}
+
+/** Format selector for the shared CAD / Open Standards export dialog. */
+export type ExportFormat = 'dxf' | 'landxml';
+
+/** Content selection passed from the dialog to the export handlers. */
+export interface ExportSelection {
+  pointListIds: string[];
+  boundaryIds: string[];
+  centerlineIds: string[];
+  surfaceIds: string[];
+}
+
+/** Human-review acknowledgement recorded with every export. Not a seal or signature. */
+export interface ExportReviewAck {
+  acknowledged: boolean;
+  acknowledgedAt?: string;
+  toolVersion?: string;
+  fileName?: string;
+  format?: ExportFormat;
+}
+
+/** Request used to open the shared export dialog from any entry point. */
+export interface ExportDialogRequest {
+  format: ExportFormat;
+  source?: string;
+  preselect?: Partial<ExportSelection>;
+}
+
+/** Result summary shown in the dialog after a successful export. */
+export interface ExportResultSummary {
+  format: ExportFormat;
+  fileName: string;
+  counts: {
+    points: number;
+    lines: number;
+    boundaries: number;
+    alignments: number;
+    surfaces: number;
+    triangles: number;
+  };
+  warnings: Array<{ code: string; message: string; count: number }>;
+  unmappedCodes: Array<{ code: string; count: number; layers: string[] }>;
 }
 
 export interface SymbolTextElement {
@@ -2599,6 +3135,12 @@ export interface ProfileInfo {
     type: 'line' | 'centerline';
 }
 
+/** How canvas bearing & distance labels render when a boundary is rotated:
+ *  - 'deed'    → original deed bearing only
+ *  - 'rotated' → as-drawn (rotated) bearing only
+ *  - 'both'    → deed bearing with the rotated bearing stacked above it */
+export type BoundaryBearingLabelMode = 'deed' | 'rotated' | 'both';
+
 export interface BoundaryFileCall {
   id: string;
   from: string;        // CACP point number
@@ -2627,6 +3169,10 @@ export interface BoundaryFile {
   createdAt: string;
   calls: BoundaryFileCall[];
   hidden?: boolean;
+  /** Source file name when this boundary was imported (for example from LandXML). */
+  sourceFileName?: string;
+  /** Source format marker for imported boundaries. */
+  sourceFormat?: 'landxml';
   /** IDs of survey points generated by "Draw to linework" so a re-draw can clean them up. */
   drawnPointIds?: string[];
   /** IDs of survey lines generated by "Draw to linework" so a re-draw can clean them up. */
@@ -2641,6 +3187,8 @@ export interface BoundaryFile {
   translationN?: number;
   /** Rotation in degrees (positive = counter-clockwise) applied around the rotation anchor (POB by default). */
   rotationDeg?: number;
+  /** Per-tract canvas bearing-label mode while rotated. Missing means 'both'. */
+  bearingLabelMode?: BoundaryBearingLabelMode;
   /** Snapshot of translationE/N/rotationDeg captured at the moment Draft last
    *  committed geometry into pointMap. Lets the amber overlay apply only the
    *  DELTA between current and baked values, so editing the transform after a
@@ -2703,6 +3251,10 @@ export interface TinSurface {
   color?: string;
   /** Canvas draw style. Undefined follows the workspace TIN shading toggle. */
   displayMode?: 'wireframe' | 'shaded';
+  /** Closed inclusion boundary or AOI that contains this surface, when known. */
+  boundaryId?: string;
+  boundaryName?: string;
+  boundaryKind?: 'aoi' | 'inclusion';
 }
 
 export interface SteepSlopeBand {
@@ -2979,8 +3531,12 @@ export interface CanvasHatch {
     boundaryFileId?: string;
     /** ID of the FEMA/soils generation block that produced this hatch. */
     generationId?: string;
+    /** Calc take-off that owns this hatch, when generated from a Calc area. */
+    calcId?: string;
+    /** Calc area row that produced this hatch. */
+    calcAreaId?: string;
     /** How this hatch was created. */
-    sourceMode?: 'select-object' | 'pick-area' | 'cacp' | 'agent';
+    sourceMode?: 'select-object' | 'pick-area' | 'cacp' | 'agent' | 'calc';
     /** Computed area in square feet (outer area minus island holes). */
     areaSqFt?: number;
     /** When true, suppressed on canvas and DXF export. */
@@ -3020,7 +3576,61 @@ export interface MapAreaLabel {
     lines: string[];
     category: MapAreaLabelCategory | string;
     source: MapAreaSource | string;
+    /** CAD layer shared with the source area's boundary and hatch. */
+    layer?: string;
     visible?: boolean;
+}
+
+/** Semantic category for a saved Calc area take-off. */
+export type CalcCategory =
+    | 'impervious'
+    | 'pervious'
+    | 'right-of-way'
+    | 'easement'
+    | 'building'
+    | 'other';
+
+/** One measured region inside a Calc object. */
+export interface CalcArea {
+    id: string;
+    label: string;
+    /** Net area in square feet (outer ring minus island holes). */
+    areaSqFt: number;
+    perimeterFt: number;
+    vertexCount: number;
+    holeCount: number;
+    /** Source SurveyLine ids that formed the region, when known. */
+    lineIds: string[];
+    /** Closed outer ring in project coordinates, used for the canvas overlay. */
+    ring: Array<{ x: number; y: number }>;
+    /** Interior island rings, in project coordinates. */
+    holes?: Array<Array<{ x: number; y: number }>>;
+}
+
+/**
+ * Calc — a saved, named collection of measured areas plus the metadata needed
+ * to label, colour, total, show/hide, and plot them on paper.
+ */
+export interface CalcObject {
+    id: string;
+    name: string;
+    category: CalcCategory;
+    /** Hex colour for the canvas overlay and paper table accent. */
+    color: string;
+    notes?: string;
+    /** Draw the saved rings on the model-space canvas. */
+    visible: boolean;
+    /** CAD pattern for the generated area hatches. Defaults to the category pattern. */
+    hatchPattern?: string;
+    /** Pattern scale multiplier for the generated area hatches. */
+    hatchScale?: number;
+    /** Pattern rotation in degrees for the generated area hatches. */
+    hatchAngle?: number;
+    /** Fill opacity (0–1) for the generated area hatches. */
+    hatchOpacity?: number;
+    areas: CalcArea[];
+    createdAt: string;
+    updatedAt: string;
 }
 
 /** User-controlled hatching for FEMA / soils area overlays. */
@@ -3073,6 +3683,8 @@ export interface ClosureReport {
 
 export interface GisFeature {
     id: string;
+    /** Human-readable feature label from the source properties, when present. */
+    name?: string;
     type: 'Point' | 'LineString' | 'Polygon' | 'MultiPoint' | 'MultiLineString' | 'MultiPolygon' | 'GeometryCollection';
     geometry: any;
     properties: Record<string, any>;
@@ -3655,6 +4267,8 @@ export interface SessionState {
     dimensions?: AnnotationDimension[];
     /** First-class CAD hatch entities placed on the drawing canvas. */
     hatches?: CanvasHatch[];
+    /** Saved Calc area take-offs (named collections of measured areas). */
+    calcObjects?: CalcObject[];
     /** Imported image / PDF plan underlays (scale + rotation via anchor pairs). */
     rasterUnderlays?: RasterUnderlay[];
     tinSurfaces?: TinSurface[];
@@ -3674,6 +4288,8 @@ export interface SessionState {
     roadAcceptanceRecords?: RoadAcceptanceRecord[];
     /** Redline Agent runs (marked-up plan packages, worklists, decisions). */
     redlineRuns?: RedlineRun[];
+    /** Unsent Markup Pen ink. Never CAD geometry; excluded from exports. */
+    markupPen?: MarkupPenSessionState;
     /** Street-name labels placed on the plan (v26.05.19.4). Each label is a
      *  rotated text annotation aligned to the nearest road bearing, derived
      *  from OpenStreetMap road geometry within the inclusion boundary. */
@@ -3681,6 +4297,8 @@ export interface SessionState {
     /** GIS parcel centroid labels (v26.05.19.15). Rendered as styled annotation
      *  text with "N/F [OWNER]" surveying notation rather than survey points. */
     parcelLabels?: ParcelLabel[];
+    /** First-class Parcel records: boundary + ownership + legal/value/tax/sale data + provenance. */
+    parcels?: Parcel[];
     /** FEMA flood-zone / SSURGO soil-map-unit centroid annotations. */
     areaLabels?: MapAreaLabel[];
     /** Source GIS polygons, kept so hatch controls stay live after reload. */
@@ -3767,6 +4385,16 @@ export interface SessionState {
      *  archive stores one baseline snapshot and per-feature entity deltas. */
     timeline?: import('./utils/timeline/types').SerializedTimelineDocument;
     /**
+     * Embedded 3D reference context (OpenStreetMap + USGS 3DEP). The full
+     * document is stored in the `scene-context.json` sibling ZIP entry; the
+     * saved manifest holds a small ref. Context is reference data, never
+     * survey truth, and is excluded from area/volume/QA and default exports.
+     */
+    sceneContext?: import('./utils/sceneContext').SceneContextValue;
+    /** Raw Replay quality, layer visibility and audio preferences. */
+    sceneEnvironment?: import('./utils/sceneContext').RawReplaySceneEnvironmentSnapshot | null;
+
+    /**
      * Embedded training recordings (screen-captured sessions with annotations).
      * The recording payload lives in `training/<id>/` entries inside the ZIP;
      * this index only lists them so loading a project never parses a bundle.
@@ -3828,6 +4456,12 @@ export interface SessionState {
     uiState: {
         activeAgent: AgentType;
         activeModel: string;
+        /** Per-project suppression of LSAI proactive observations. */
+        lsaiAwareness?: {
+            muted: boolean;
+            mutedAt?: string;
+            lastEventId?: string;
+        };
         activeVisualPanel: VisualPanel;
         isPdfViewerFullscreen: boolean;
         isVisualPanelFullscreen: boolean;
@@ -3849,8 +4483,12 @@ export interface SessionState {
         /** Boundary Agent: id of the tract whose overlay renders blue (active).
          *  Persisted so reloads restore the same active tract. */
         activeBoundaryFileId?: string;
-        /** Boundary Agent: when true, B&D canvas labels show rotated (as-drawn)
-         *  bearings instead of deed bearings on the active tract. */
+        /** Legacy global bearing-label mode. New projects store the choice on
+         *  each BoundaryFile; this is only read while loading an older project
+         *  to seed tracts that have no per-tract value. */
+        bearingLabelMode?: BoundaryBearingLabelMode;
+        /** Legacy boolean replaced by `bearingLabelMode`; read only when loading
+         *  older projects. */
         showRotatedBearings?: boolean;
         /** Boundary Agent: parcel label field include/exclude and prefix controls. */
         parcelLabelFormatter?: ParcelLabelFormatter;
@@ -4049,4 +4687,120 @@ export interface GNSSJobStatus {
   currentStep?: string;
   result?: GNSSProcessingResult;
   error?: string;
+}
+
+// =============================================================================
+// Markup Pen — ephemeral ink drawn on the canvas to explain a drafting request.
+// Ink is never CAD geometry: it must not enter exports, the timeline snapshot,
+// other agents' geometry context, or the canvas undo stack.
+// =============================================================================
+
+export type MarkupInkKind = 'freehand' | 'line' | 'arrow';
+export type MarkupInkSemantic = 'change' | 'add' | 'verify';
+export type MarkupTool = 'pen' | 'line' | 'arrow' | 'eraser';
+export type MarkupSubmitTarget = 'chat' | 'refine' | 'redraft';
+
+export interface MarkupWorldPoint {
+    easting: number;
+    northing: number;
+}
+
+export interface MarkupBounds {
+    minE: number;
+    minN: number;
+    maxE: number;
+    maxN: number;
+}
+
+export interface MarkupStroke {
+    id: string;
+    kind: MarkupInkKind;
+    semantic: MarkupInkSemantic;
+    /** Resolved hex at draw time; `semantic` is authoritative. */
+    color: string;
+    /** Screen width at draw time converted to world units. */
+    widthWorld: number;
+    points: MarkupWorldPoint[];
+    bounds: MarkupBounds;
+    /** Total polyline length in project units. */
+    length: number;
+    createdAt: number;
+}
+
+export interface MarkupViewContext {
+    scale: number;
+    offsetX: number;
+    offsetY: number;
+    width: number;
+    height: number;
+    devicePixelRatio: number;
+    worldBounds: MarkupBounds;
+    /** Drafting rotation applied by the origin widget, radians. */
+    rotation: number;
+}
+
+export interface MarkupSnapshot {
+    viewportDataUrl: string;
+    cropDataUrl: string;
+    viewportSize: { width: number; height: number };
+    cropSize: { width: number; height: number };
+    cropWorldBounds: MarkupBounds;
+}
+
+export type MarkupCompassDirection = 'N' | 'NE' | 'E' | 'SE' | 'S' | 'SW' | 'W' | 'NW' | '-';
+
+export interface MarkupStrokeSummary {
+    id: string;
+    kind: MarkupInkKind;
+    semantic: MarkupInkSemantic;
+    bounds: MarkupBounds;
+    length: number;
+    direction: MarkupCompassDirection;
+    closed: boolean;
+}
+
+export interface MarkupSummary {
+    strokeCount: number;
+    byKind: Record<MarkupInkKind, number>;
+    bySemantic: Record<MarkupInkSemantic, number>;
+    bounds: MarkupBounds;
+    centroid: MarkupWorldPoint;
+    extent: { east: number; north: number };
+    dominantDirection: MarkupCompassDirection;
+    strokes: MarkupStrokeSummary[];
+    view: MarkupViewContext;
+    units?: string;
+}
+
+export interface MarkupSubmission {
+    id: string;
+    createdAt: number;
+    /** Draft text at submit time; may be empty. */
+    note: string;
+    agent: AgentType;
+    target: MarkupSubmitTarget;
+    strokes: MarkupStroke[];
+    summary: MarkupSummary;
+    snapshot: MarkupSnapshot;
+}
+
+export interface MarkupAttachment {
+    id: string;
+    strokeCount: number;
+    bySemantic: Record<MarkupInkSemantic, number>;
+    byKind: Record<MarkupInkKind, number>;
+    bounds: MarkupBounds;
+    target: MarkupSubmitTarget;
+    agent: AgentType;
+    /** <= 320 px long edge, JPEG. The only image persisted with the message. */
+    thumbnailDataUrl: string;
+    createdAt: number;
+}
+
+export interface MarkupPenSessionState {
+    strokes: MarkupStroke[];
+    tool: MarkupTool;
+    semantic: MarkupInkSemantic;
+    armed: boolean;
+    lastTargetByAgent?: Partial<Record<AgentType, MarkupSubmitTarget>>;
 }

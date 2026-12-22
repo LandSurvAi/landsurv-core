@@ -9,7 +9,7 @@
 
 import proj4 from 'proj4';
 import type { GisFeature, SurveyLine } from '../types.ts';
-import { initProjections } from '../utils/projections.ts';
+import { authoritativeEpsgForProjection, initProjections, projectionProj4Key } from '../utils/projections.ts';
 import { registerBundledCrs } from '../utils/crs/registry.ts';
 
 interface GeoJsonGeometry {
@@ -79,8 +79,11 @@ export function buildGisOverlay(
   }
 
   initProjections();
-  const key = `EPSG:${projectEpsg}`;
-  if (!proj4.defs(key)) registerBundledCrs(projectEpsg);
+  const key = projectionProj4Key(projectEpsg);
+  if (!proj4.defs(key)) {
+    const authoritative = authoritativeEpsgForProjection(projectEpsg);
+    if (authoritative != null) registerBundledCrs(authoritative);
+  }
 
   const layerName = gisOverlayLayerName(topic);
   const lines: SurveyLine[] = [];

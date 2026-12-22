@@ -8,6 +8,18 @@
   color-scheme: dark;
 }
 
+/* Lets the transport rim draw itself on with a conic gradient. */
+@property --transport-progress {
+  syntax: '<angle>';
+  inherits: false;
+  initial-value: 0deg;
+}
+
+/* Opt-in light theme utilities for agent surfaces. The app's older
+   `light-theme:` classes were never compiled by Tailwind, so this variant is
+   scoped per component instead of switching every legacy class at once. */
+@custom-variant surface-light (&:where(.light-theme *));
+
 @layer components {
   /* Dense agent-panel typography: tighter metrics, optical sizing, and
      tabular figures keep bearings, distances, and parcel IDs aligned. */
@@ -161,6 +173,9 @@
     animation: none;
   }
 
+  /* Monochrome controls that keep the recessed core without the word pulse. */
+  .black-hole-btn--static { animation: none; }
+
   .black-hole-btn--neutral { --bh-accent: #e2e8f0; }
   .black-hole-btn--blue { --bh-accent: #60a5fa; }
   .black-hole-btn--violet { --bh-accent: #a78bfa; }
@@ -168,6 +183,184 @@
   .black-hole-btn--cyan { --bh-accent: #67e8f9; }
   .black-hole-btn--emerald { --bh-accent: #6ee7b7; }
   .black-hole-btn--indigo { --bh-accent: #a5b4fc; }
+  .black-hole-btn--amber { --bh-accent: #fbbf24; }
+
+  /* Transport variant: keep the black-hole core colorless and put the action
+     color only in a conic flare orbiting the rim. */
+  .black-hole-btn--edge {
+    overflow: visible;
+    animation: none;
+    background-image:
+      radial-gradient(100% 120% at 50% 120%, rgba(0, 0, 0, 0.72), transparent 68%),
+      linear-gradient(180deg, #0b111a, #05080d);
+    text-shadow: none;
+  }
+
+  .black-hole-btn--edge::before {
+    border-color: rgba(255, 255, 255, 0.055);
+  }
+
+  .black-hole-btn--edge:hover {
+    border-color: rgba(255, 255, 255, 0.34);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.12),
+      inset 0 0 0 3px rgba(0, 0, 0, 0.36),
+      0 0 0 1px rgba(255, 255, 255, 0.045),
+      0 8px 18px -12px rgba(0, 0, 0, 0.9);
+    filter: none;
+  }
+
+  .transport-edge-flare {
+    --transport-delay: calc(var(--transport-index, 0) * 1.05s);
+    position: absolute;
+    inset: -1px;
+    z-index: 2;
+    padding: 1px;
+    border-radius: inherit;
+    overflow: hidden;
+    pointer-events: none;
+    -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+    mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+    -webkit-mask-composite: xor;
+    mask-composite: exclude;
+  }
+
+  /* The tinted trail stays behind after the head sweeps past, so each button
+     keeps its colored rim while the next button takes its turn. */
+  .transport-edge-flare__trail {
+    --transport-progress: 0deg;
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    background: conic-gradient(
+      from 0deg,
+      var(--transport-flare, #e2e8f0) 0deg var(--transport-progress),
+      transparent var(--transport-progress) 360deg
+    );
+    animation: transport-edge-draw 1.05s linear both;
+    animation-delay: var(--transport-delay);
+  }
+
+  .transport-edge-flare__head {
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    background: conic-gradient(
+      from 0deg,
+      transparent 0 316deg,
+      color-mix(in srgb, var(--transport-flare, #e2e8f0) 36%, transparent) 336deg,
+      var(--transport-flare, #e2e8f0) 350deg,
+      #ffffff 359.5deg,
+      transparent 360deg
+    );
+    animation: transport-edge-head 1.05s linear both;
+    animation-delay: var(--transport-delay);
+    will-change: transform, opacity;
+  }
+
+  @keyframes transport-edge-draw {
+    from { --transport-progress: 0deg; }
+    to { --transport-progress: 360deg; }
+  }
+
+  @keyframes transport-edge-head {
+    0% { transform: rotate(0deg); opacity: 0; }
+    6%, 88% { opacity: 1; }
+    100% { transform: rotate(360deg); opacity: 0; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .transport-edge-flare__trail {
+      animation: none;
+      --transport-progress: 360deg;
+    }
+    .transport-edge-flare__head {
+      display: none;
+    }
+  }
+
+  /* Header Upgrade: draw a black-hole rim flare once every five minutes, or
+     immediately when the pointer enters the button. The button keeps its
+     existing chrome; only the conic edge is painted. */
+  .header-upgrade {
+    --upgrade-flare: #67e8f9;
+    position: relative;
+    isolation: isolate;
+    overflow: visible;
+  }
+
+  .header-upgrade-flare {
+    position: absolute;
+    inset: -1px;
+    z-index: 1;
+    padding: 1px;
+    border-radius: inherit;
+    overflow: hidden;
+    pointer-events: none;
+    -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+    mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+    -webkit-mask-composite: xor;
+    mask-composite: exclude;
+  }
+
+  .header-upgrade-flare__sweep {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 240%;
+    height: 240%;
+    background: conic-gradient(
+      from 0deg,
+      transparent 0deg 300deg,
+      color-mix(in srgb, var(--upgrade-flare) 35%, transparent) 326deg,
+      var(--upgrade-flare) 350deg,
+      #ffffff 359deg,
+      transparent 360deg
+    );
+    opacity: 0;
+  }
+
+  .header-upgrade-flare__sweep--idle {
+    animation: header-upgrade-idle 300s linear infinite;
+  }
+
+  .header-upgrade:hover .header-upgrade-flare__sweep--hover {
+    animation: header-upgrade-hover 1.35s ease-out;
+  }
+
+  @keyframes header-upgrade-idle {
+    0%, 99.3% {
+      transform: translate(-50%, -50%) rotate(0deg);
+      opacity: 0;
+    }
+    99.4% { opacity: 1; }
+    99.95% { opacity: 0.86; }
+    100% {
+      transform: translate(-50%, -50%) rotate(360deg);
+      opacity: 0;
+    }
+  }
+
+  @keyframes header-upgrade-hover {
+    0% {
+      transform: translate(-50%, -50%) rotate(0deg);
+      opacity: 0;
+    }
+    8%, 88% { opacity: 1; }
+    100% {
+      transform: translate(-50%, -50%) rotate(360deg);
+      opacity: 0;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .header-upgrade-flare {
+      display: none;
+    }
+    .header-upgrade:hover {
+      box-shadow: 0 0 0 1px color-mix(in srgb, var(--upgrade-flare) 55%, transparent);
+    }
+  }
 
   @media (prefers-reduced-motion: reduce) {
     .black-hole-btn {
@@ -393,9 +586,18 @@
   .agent-rail-name {
     animation: agent-rail-name-in 180ms cubic-bezier(0.22, 1, 0.36, 1);
   }
+  /* Each name's size and brightness ride the same falloff as the glyph scale,
+     so moving the pointer slides the emphasis through neighbouring rows. */
+  .agent-rail-name-glyph {
+    transition: transform 300ms cubic-bezier(0.22, 1, 0.36, 1),
+                opacity 300ms cubic-bezier(0.22, 1, 0.36, 1),
+                font-size 300ms cubic-bezier(0.22, 1, 0.36, 1);
+    will-change: transform, opacity;
+  }
   @media (prefers-reduced-motion: reduce) {
     .agent-rail-glyph,
-    .agent-rail-glyph-color {
+    .agent-rail-glyph-color,
+    .agent-rail-name-glyph {
       transition: none;
     }
     .agent-rail-name {
@@ -802,7 +1004,42 @@
     display: none;
   }
 
-  /* Free CAD welcome path: one-pass color chase around the outside edge. */
+  /* First-visit quick choices: a single vertical wave that travels across
+     the grid. No 3D flip; just a clean rise-and-settle. The class is removed
+     after the wave so it never replays when the user returns to this mode. */
+  @keyframes welcome-choice-wave {
+    0% {
+      opacity: 0;
+      transform: translateY(9px) scale(0.985);
+    }
+    38% {
+      opacity: 1;
+      transform: translateY(-4px) scale(1.012);
+    }
+    68% {
+      transform: translateY(1px) scale(1.002);
+    }
+    100% {
+      opacity: 1;
+      transform: translateY(0) scale(1);
+    }
+  }
+
+  .welcome-choice-wave {
+    transform-origin: center bottom;
+    animation: welcome-choice-wave 560ms cubic-bezier(0.22, 0.8, 0.3, 1) backwards;
+    will-change: transform, opacity;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .welcome-choice-wave {
+      animation: none;
+    }
+  }
+
+  /* Welcome path buttons: one-pass color chase around the outside edge. The
+     delay variable staggers the same animation top-to-bottom across the path
+     buttons (Free CAD, Raw Replay, Business CAD). */
   .free-cad-chase {
     position: absolute;
     inset: -1px;
@@ -825,6 +1062,7 @@
     aspect-ratio: 1;
     background: conic-gradient(from 0deg, transparent 0 248deg, #22d3ee 276deg, #34d399 302deg, #fbbf24 328deg, #f87171 350deg, transparent 360deg);
     animation: free-cad-border-chase 2.4s cubic-bezier(0.2, 0.8, 0.25, 1) 1 both;
+    animation-delay: var(--free-cad-chase-delay, 0s);
   }
   @keyframes free-cad-border-chase {
     0% { transform: translate(-50%, -50%) rotate(0deg); opacity: 0; }
@@ -951,3 +1189,179 @@
     animation: none;
   }
 }
+
+/* Panel alert: a short amber wash on the target tool-shelf chip and on the
+   matching settings section. The token in AgentToolDock replays it. */
+@keyframes panel-alert-chip-flash {
+  0%, 100% {
+    background-color: rgba(245, 158, 11, 0.10);
+    border-color: rgba(251, 191, 36, 0.45);
+    box-shadow: 0 0 0 0 rgba(251, 191, 36, 0);
+  }
+  20%, 60% {
+    background-color: rgba(245, 158, 11, 0.34);
+    border-color: rgba(253, 230, 138, 0.95);
+    box-shadow: 0 0 0 2px rgba(251, 191, 36, 0.45), 0 0 18px rgba(251, 191, 36, 0.35);
+  }
+  40%, 80% {
+    background-color: rgba(245, 158, 11, 0.16);
+    border-color: rgba(251, 191, 36, 0.60);
+    box-shadow: 0 0 0 1px rgba(251, 191, 36, 0.20);
+  }
+}
+
+.panel-alert-chip {
+  animation: panel-alert-chip-flash 1.25s ease-in-out 2;
+}
+
+@keyframes panel-alert-section-flash {
+  0%, 100% {
+    border-color: rgba(51, 65, 85, 0.8);
+    box-shadow: 0 0 0 0 rgba(251, 191, 36, 0);
+  }
+  20%, 60% {
+    border-color: rgba(253, 230, 138, 0.9);
+    box-shadow: 0 0 0 2px rgba(251, 191, 36, 0.55), 0 0 24px rgba(251, 191, 36, 0.22);
+  }
+  40%, 80% {
+    border-color: rgba(251, 191, 36, 0.55);
+    box-shadow: 0 0 0 1px rgba(251, 191, 36, 0.25);
+  }
+}
+
+.panel-alert-section {
+  animation: panel-alert-section-flash 1.25s ease-in-out 2;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .panel-alert-chip,
+  .panel-alert-section {
+    animation: none;
+    border-color: rgba(253, 230, 138, 0.9);
+  }
+}
+
+/* DevOps Demo Mode: blur PII for screen sharing and recordings.
+   pointer-events also suppresses title tooltips so blurred values cannot be
+   read by hovering, and selection is disabled so nothing can be copied out. */
+.devops-demo-mode .devops-demo-sensitive {
+  filter: blur(6px) saturate(0.65);
+  -webkit-user-select: none;
+  user-select: none;
+  pointer-events: none;
+}
+
+.devops-demo-mode .devops-demo-sensitive img {
+  filter: blur(9px);
+}
+
+/* DevOps key workspace: one compact control size for every field so the
+   issue form, policy editor and toolbar read as a single panel. */
+.devops-key-console label {
+  font-size: 0.6875rem;
+  font-weight: 600;
+  color: #94a3b8;
+}
+
+.devops-key-field {
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.devops-key-console input:not([type='checkbox']):not([type='radio']),
+.devops-key-console select,
+.devops-key-console textarea {
+  border-radius: 0.5rem;
+  border-color: rgba(255, 255, 255, 0.1);
+  background-color: rgba(0, 0, 0, 0.25);
+  padding: 0.375rem 0.625rem;
+  font-size: 0.75rem;
+  line-height: 1.25rem;
+  color: #e2e8f0;
+}
+
+.devops-key-console input:focus,
+.devops-key-console select:focus,
+.devops-key-console textarea:focus {
+  border-color: rgba(34, 211, 238, 0.5);
+}
+
+/* ── Parcel report printing ─────────────────────────────────────────────────
+   Print sends only the paper report. The panel clones its styled report node
+   into this body-level host, so app chrome, the tool shelf, and scroll
+   containers never reach the printed page. */
+#parcel-report-print-root {
+  display: none;
+}
+
+@page {
+  margin: 14mm;
+}
+
+@media print {
+  body.printing-parcel-report > *:not(#parcel-report-print-root) {
+    display: none !important;
+  }
+
+  html,
+  body.printing-parcel-report {
+    height: auto !important;
+    max-height: none !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+  }
+
+  body.printing-parcel-report #parcel-report-print-root {
+    display: block !important;
+  }
+
+  #parcel-report-print-root [data-print-hide] {
+    display: none !important;
+  }
+
+  #parcel-report-print-root [data-parcel-report] {
+    width: 100%;
+    max-width: none;
+    border: 0 !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+    background: #ffffff !important;
+    color: #111111 !important;
+  }
+
+  #parcel-report-print-root [data-parcel-report],
+  #parcel-report-print-root [data-parcel-report] * {
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  #parcel-report-print-root dd {
+    font-size: 10pt !important;
+  }
+
+  #parcel-report-print-root section {
+    break-inside: avoid;
+  }
+}
+
+/* Owner dev-session marker. A device whose "it's me" claim DevOps approved gets
+   a pulsing alert-red File menu; every other header control keeps its normal
+   color. Cosmetic only — it grants no access. */
+@keyframes dev-session-file-alert {
+  0%, 100% {
+    color: #f87171;
+    background-color: rgba(220, 38, 38, 0.05);
+    box-shadow: 0 0 0 0 rgba(248, 113, 113, 0);
+  }
+  50% {
+    color: #fca5a5;
+    background-color: rgba(220, 38, 38, 0.13);
+    box-shadow: 0 0 10px 1px rgba(239, 68, 68, 0.22);
+  }
+}
+
+[data-canvas-header][data-developer-session='true'] [data-testid='canvas-file-menu'] {
+  animation: dev-session-file-alert 2.8s ease-in-out infinite;
+  color: #f87171;
+}
+

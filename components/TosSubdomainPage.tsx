@@ -15,8 +15,8 @@ import {
  * Standalone full-page component served when the hostname is tos.landsurv.ai.
  * Also embedded inside the SPA under the same subdomain-routing config.
  *
- * Scope: the *full* binding contract between LandSurv.ai (the Pennsylvania-based
- * operator) and any user of the web application, agent landing pages, API
+ * Scope: the *full* binding contract between LSAI, Inc. (the Delaware corporation
+ * that publishes LandSurv.ai) and any user of the web application, agent landing pages, API
  * endpoints, Claw browser-automation service, Civil 3D connector, and any
  * other service published under landsurv.ai.
  *
@@ -193,7 +193,7 @@ export function TosSubdomainPage() {
 
         {/* Clean Styled Metadata Line (No Pills) */}
         <p className="relative font-mono text-xs font-semibold uppercase tracking-[0.16em] text-cyan-400 mb-3">
-          Version {TOS_VERSION} &nbsp;&middot;&nbsp; Effective {TOS_EFFECTIVE_DATE} &nbsp;&middot;&nbsp; Pennsylvania Governing Law &nbsp;&middot;&nbsp; Build {APP_VERSION}
+          Version {TOS_VERSION} &nbsp;&middot;&nbsp; Effective {TOS_EFFECTIVE_DATE} &nbsp;&middot;&nbsp; Delaware Governing Law &nbsp;&middot;&nbsp; Build {APP_VERSION}
         </p>
 
         <h1 className="relative text-3xl sm:text-4xl md:text-5xl font-extrabold text-white mb-3 leading-tight tracking-tight">
@@ -304,7 +304,7 @@ export function TosSubdomainPage() {
         {/* Footer */}
         <div className="mt-10 text-center">
           <p className="text-gray-500 text-xs">
-            &copy; {new Date().getFullYear()} LandSurv.ai. All rights reserved.
+            &copy; {new Date().getFullYear()} LandSurv.ai™. All rights reserved. &nbsp;&middot;&nbsp; A product of LSAI, Inc.
             &nbsp;&middot;&nbsp; Terms v{TOS_VERSION} (Effective {TOS_EFFECTIVE_DATE}) &nbsp;&middot;&nbsp; App build {APP_VERSION}
           </p>
         </div>

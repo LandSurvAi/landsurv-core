@@ -12,7 +12,7 @@
  */
 
 import type { ProjectionSetting } from '../types.ts';
-import { projectionStates, projectionZones } from './projections.ts';
+import { proj4DefinitionForProjection, projectionStates, projectionZones } from './projections.ts';
 import {
   reverseGeocodeJurisdiction,
   type ProjectJurisdiction,
@@ -129,7 +129,7 @@ export function findStatePlaneZone(
         state: state.name,
         zoneName: match.name,
         epsg: match.epsg,
-        proj4def: match.proj4def,
+        proj4def: proj4DefinitionForProjection(match.epsg, match.proj4def),
       };
     }
   }
@@ -164,7 +164,7 @@ export function findStatePlaneZone(
     state: state.name,
     zoneName: best.name,
     epsg: best.epsg,
-    proj4def: best.proj4def,
+    proj4def: proj4DefinitionForProjection(best.epsg, best.proj4def),
   };
 }
 
@@ -207,7 +207,7 @@ export async function detectProjectionForCoordinates(
           zoneName: zone.zoneName,
           epsg: zone.epsg,
         },
-        proj4def: zone.proj4def,
+        proj4def: proj4DefinitionForProjection(zone.epsg, zone.proj4def),
         label: `${zone.state} · ${zone.zoneName}`,
         source: 'state-plane',
         latitude,

@@ -13,6 +13,9 @@ interface A2UISurfaceConsoleProps {
   onClose?: () => void;
   /** Override the default "Surface console" heading. */
   title?: string;
+  /** Workspace help topics offered alongside surface results. */
+  helpTopics?: Array<{ id: string; title: string; summary: string; keywords: string[] }>;
+  onLaunchHelpTopic?: (topicId: string) => void;
 }
 
 const CATEGORY_LABELS: Record<A2UISurfaceCategory, string> = {
@@ -22,6 +25,7 @@ const CATEGORY_LABELS: Record<A2UISurfaceCategory, string> = {
   protocol: 'CACP',
   dialog: 'Dialogs',
   system: 'System',
+  help: 'Help',
 };
 
 const ACCENT_DOT: Record<string, string> = {
@@ -45,6 +49,8 @@ export const A2UISurfaceConsole: React.FC<A2UISurfaceConsoleProps> = ({
   onLaunch,
   onClose,
   title = 'Surface console',
+  helpTopics,
+  onLaunchHelpTopic,
 }) => {
   const [query, setQuery] = useState('');
   const [category, setCategory] = useState<A2UISurfaceCategory | 'all'>('all');
@@ -63,6 +69,18 @@ export const A2UISurfaceConsole: React.FC<A2UISurfaceConsoleProps> = ({
     const matches = searchA2UISurfaces(query, audience);
     return category === 'all' ? matches : matches.filter(definition => definition.category === category);
   }, [audience, category, query]);
+
+  // Guides appear only for an active text query on the unfiltered list, so the
+  // console never doubles its full catalog with a second copy.
+  const guideMatches = useMemo(() => {
+    if (!helpTopics?.length || !onLaunchHelpTopic || category !== 'all') return [];
+    const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) return [];
+    return helpTopics.filter(topic => {
+      const haystack = `${topic.id} ${topic.title} ${topic.summary} ${topic.keywords.join(' ')}`.toLowerCase();
+      return tokens.every(token => haystack.includes(token));
+    });
+  }, [category, helpTopics, onLaunchHelpTopic, query]);
 
   return (
     <div data-testid="a2ui-surface-console" className="flex min-h-0 flex-col">
@@ -135,7 +153,34 @@ export const A2UISurfaceConsole: React.FC<A2UISurfaceConsoleProps> = ({
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto p-2">
-        {results.length === 0 ? (
+        {guideMatches.length > 0 && (
+          <div className="mb-2">
+            <p className="mb-1 px-1 text-[9px] font-bold uppercase tracking-[0.16em] text-cyan-300">
+              Guides
+            </p>
+            <div className="space-y-1">
+              {guideMatches.map(topic => (
+                <button
+                  key={topic.id}
+                  type="button"
+                  data-testid={`a2ui-surface-console-guide-${topic.id}`}
+                  onClick={() => onLaunchHelpTopic?.(topic.id)}
+                  className="group flex w-full items-start gap-2 rounded-lg border border-cyan-400/20 bg-cyan-400/[0.04] px-2.5 py-2 text-left transition-colors hover:border-cyan-400/45 hover:bg-cyan-400/[0.09]"
+                >
+                  <span className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-cyan-400/25 bg-[#050b13] font-mono text-[10px] font-bold text-cyan-200">
+                    ?
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-[11.5px] font-semibold text-slate-100">{topic.title}</span>
+                    <span className="mt-0.5 block text-[10px] leading-snug text-slate-400">{topic.summary}</span>
+                  </span>
+                  <ArrowUpRight className="mt-0.5 h-3 w-3 shrink-0 text-cyan-400/70 transition-colors group-hover:text-cyan-200" />
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+        {results.length === 0 && guideMatches.length === 0 ? (
           <p className="px-2 py-6 text-center text-[11px] text-slate-500">
             No surfaces match “{query}”. Try “CACP”, “points”, or “zoning”.
           </p>

@@ -232,11 +232,16 @@ function segmentsProperlyIntersect(
   c: Point2D,
   d: Point2D,
 ): boolean {
+  // Proper intersection requires STRICTLY opposite orientations on both lines.
+  // Shared endpoints produce orientation === 0 and must NEVER count as a crossing
+  // (using `(o1 > 0) !== (o2 > 0)` falsely flagged every left-turning vertex!).
+  const EPS = 1e-9;
   const o1 = orientation(a, b, c);
   const o2 = orientation(a, b, d);
   const o3 = orientation(c, d, a);
   const o4 = orientation(c, d, b);
-  return (o1 > 0) !== (o2 > 0) && (o3 > 0) !== (o4 > 0);
+  return ((o1 > EPS && o2 < -EPS) || (o1 < -EPS && o2 > EPS))
+    && ((o3 > EPS && o4 < -EPS) || (o3 < -EPS && o4 > EPS));
 }
 
 /** True when two polylines properly cross (shared endpoints do not count). */
@@ -322,7 +327,10 @@ export interface DrafterChain {
 }
 
 const BREAKLINE_CODE_TOKEN_RE = /^(BRK|BRKL|BRKLN|BREAK|BREAKLINE|TB|TBI|TOB|BB|BBI|BOB|TOE|FL|FLOW|EW|GB)(\d*)$/;
-const ROAD_CODE_TOKEN_RE = /^(EP|EOP|EDGE|PAV|PVMT|CURB|CB|TC|BC|TBC|GUTTER|CL|CTR|CENTER|CENTERLINE|DW|DRV|DRIVE|DRWY|ROAD|ROW|SW|SIDEWALK|WALK|DYL|WL|SWL)\d*$/;
+const EMBANKMENT_BANK_TOKEN_RE = /^(TB|TBI|TOB|BB|BBI|BOB|TOE|EW)(\d*)$/;
+const ROAD_CODE_TOKEN_RE = /^(EP|EOP|EDGE|PAV|PVMT|CURB|CB|TC|BC|TBC|GUTTER|CL|CTR|CENTER|CENTERLINE|DW|DRV|DRIVE|DRWY|DRW|APRON|ROAD|ROW|SW|SIDEWALK|WALK|DYL|DBL|WL|SWL|SHLD|SH|DEP)\d*$/;
+const ROAD_LAYER_RE = /(?:ROAD|PAVE|PAV|CURB|DRIVE|DRWY|WALK|SIDEWALK|CENTER|CNTR|SHLD|SHOULDER|PAINT|EP)/i;
+const BANK_LAYER_OR_ID_RE = /(?:^|[-_\s])(?:TB|TBI|TOB|BB|BBI|BOB|TOE|BANK|BRKL|BREAKLINE|EMBANK|SLOPE|STREAM|CREEK|DITCH|SWALE|CHANNEL)(?:[-_\s\d]|$)/i;
 
 function descriptionTokens(description: string | undefined): string[] {
   return (description ?? '').toUpperCase().split(/[\s/,+&_.-]+/).filter(Boolean);
@@ -354,7 +362,20 @@ export function isBreaklinePointDescription(description?: string): boolean {
   return breaklineCodeLabel(description) !== undefined;
 }
 
-function isRoadCodeDescription(description?: string): boolean {
+/**
+ * True when a shot is purely an embankment / bank / water-edge breakline code
+ * (TB, BB, TOB, BOB, TOE, EW) with NO road, curb, or driveway code on the same
+ * point. These must never be conflated into road or driveway linework.
+ */
+export function isPureEmbankmentBankDescription(description?: string): boolean {
+  const tokens = descriptionTokens(description);
+  if (tokens.length === 0) return false;
+  const hasBank = tokens.some(token => EMBANKMENT_BANK_TOKEN_RE.test(token));
+  if (!hasBank) return false;
+  return !tokens.some(token => ROAD_CODE_TOKEN_RE.test(token));
+}
+
+export function isRoadCodeDescription(description?: string): boolean {
   return descriptionTokens(description).some(token => ROAD_CODE_TOKEN_RE.test(token));
 }
 
@@ -365,7 +386,91 @@ function isRoadCodeDescription(description?: string): boolean {
 export function isBreaklineRequest(query: string): boolean {
   const text = (query ?? '').trim();
   if (!text || /\btitle\s+block\b/i.test(text)) return false;
-  return /\b(?:break\s*-?\s*lines?|breaklines?|brkl|brkln|top\s+of\s+bank|toe\s+of\s+(?:bank|slope)|bottom\s+of\s+bank|flow\s*-?\s*lines?|thalweg|edge\s+of\s+water|tb|bb)\b/i.test(text);
+  return /\b(?:break\s*-?\s*lines?|breaklines?|brkl|brkln|top\s+of\s+bank|toe\s+of\s+(?:bank|slope)|bottom\s+of\s+bank|embankments?|flow\s*-?\s*lines?|thalweg|edge\s+of\s+water|stream[\s-]?beds?|creeks?|channels?|swales?|ditch(?:es)?|banks?|tb|bb|tob|bob|toe)\b/i.test(text);
+}
+
+const ALL_FEATURES_REQUEST_RE =
+  /\b(?:all\s+(?:features?|linework|lines|shots|points)|features?\s+from\s+(?:the\s+)?points|everything|auto[\s-]?draft|full\s+topo|all\s+site\s+features?)\b/i;
+
+const ROAD_OR_DRIVEWAY_REQUEST_RE =
+  /\b(?:roads?|roadway|streets?|pavement|paved|curbs?|gutters?|sidewalks?|corridors?|driveways?|aprons?|shoulders?|dyl|swl|wl|paint|centerlines?|centrelines?)\b/i;
+
+/**
+ * True when the user asked specifically for road/driveway/curb linework and did
+ * NOT ask for breaklines, banks, embankments, streams, or "all features".
+ */
+export function isRoadOrDrivewayOnlyRequest(query: string): boolean {
+  const text = (query ?? '').trim();
+  if (!text) return false;
+  if (!ROAD_OR_DRIVEWAY_REQUEST_RE.test(text)) return false;
+  if (isBreaklineRequest(text) || ALL_FEATURES_REQUEST_RE.test(text)) return false;
+  return true;
+}
+
+/**
+ * Only inject the breakline chain inventory into the Civil Drafter prompt when
+ * the request actually asks for breaklines/embankments/streams or all features.
+ * Injecting it on a road-only turn tricks instruction-following models into
+ * chaining TB/BB embankment shots alongside (or into) the road.
+ */
+export function shouldInjectBreaklineInventory(query: string): boolean {
+  const text = (query ?? '').trim();
+  if (!text) return false;
+  return isBreaklineRequest(text) || ALL_FEATURES_REQUEST_RE.test(text);
+}
+
+/**
+ * On a road-only or driveway-only request, remove any unrequested embankment /
+ * bank chains (TB, BB, TOB, BOB, TOE, EW) and strip stray pure-embankment shots
+ * that the model accidentally mixed into a road or driveway chain.
+ */
+export function filterUnrequestedEmbankmentChains(
+  chains: DrafterChain[],
+  query: string,
+  lookup: (pointNumber: string) => ChainPointMetadata | undefined,
+): { chains: DrafterChain[]; droppedChains: number; strippedPoints: number } {
+  if (!isRoadOrDrivewayOnlyRequest(query)) {
+    return { chains, droppedChains: 0, strippedPoints: 0 };
+  }
+
+  let droppedChains = 0;
+  let strippedPoints = 0;
+  const kept: DrafterChain[] = [];
+
+  for (const chain of chains) {
+    if (!chain || !Array.isArray(chain.pointNumbers) || chain.pointNumbers.length === 0) continue;
+    if (chain.type === 'breakline') {
+      droppedChains += 1;
+      continue;
+    }
+
+    const layerAndId = `${chain.layer ?? ''} ${chain.polylineId ?? ''}`;
+    const resolvedDescs = chain.pointNumbers.map(pn => lookup(String(pn))?.description);
+    const pureBankCount = resolvedDescs.filter(isPureEmbankmentBankDescription).length;
+    const roadCount = resolvedDescs.filter(isRoadCodeDescription).length;
+
+    if (
+      (BANK_LAYER_OR_ID_RE.test(layerAndId) && roadCount === 0)
+      || (pureBankCount > 0 && pureBankCount >= Math.ceil(chain.pointNumbers.length * 0.5) && roadCount === 0)
+    ) {
+      droppedChains += 1;
+      continue;
+    }
+
+    if (pureBankCount > 0) {
+      const cleanedPns = chain.pointNumbers.filter(pn => !isPureEmbankmentBankDescription(lookup(String(pn))?.description));
+      strippedPoints += chain.pointNumbers.length - cleanedPns.length;
+      if (cleanedPns.length < 2) {
+        droppedChains += 1;
+        continue;
+      }
+      kept.push({ ...chain, pointNumbers: cleanedPns });
+    } else {
+      kept.push(chain);
+    }
+  }
+
+  return { chains: kept, droppedChains, strippedPoints };
 }
 
 export interface ChainSurfaceTypeOptions {
@@ -464,7 +569,7 @@ export function inventoryBreaklineChains(
 }
 
 /**
- * Compact surveyor's-eye inventory injected into the Civil Drafter's context.
+ * Compact breakline inventory injected into the Civil Drafter's context.
  * It names the breakline chains the shots actually support and the codes that
  * cannot form one, so the model does not invent a bank line from a lone shot.
  */
@@ -480,7 +585,7 @@ export function buildBreaklineChainInventory(
   ];
   for (const entry of entries) {
     if (entry.status === 'drawable') {
-      lines.push(`- ${entry.code}: ${entry.shots} shots → ${entry.drawableChains} continuous chain(s), longest ${entry.longestChainFt.toFixed(0)} ft. Draw every run as its own breakline.`);
+      lines.push(`- ${entry.code}: ${entry.shots} shots → ${entry.drawableChains} continuous chain(s), longest ${entry.longestChainFt.toFixed(0)} ft (available when breaklines/banks are requested; do NOT draw on road-only or driveway-only requests).`);
     } else if (entry.status === 'single-shot') {
       lines.push(`- ${entry.code}: 1 shot → NOT drawable as a breakline (one shot has no direction or length). Do not connect it to another code to force a line.`);
     } else {
@@ -695,12 +800,23 @@ export function repairBankCorridorChains(
   const passthrough: DrafterChain[] = [];
 
   for (const chain of chains) {
+    const isRoadLayeredChain =
+      ROAD_LAYER_RE.test(chain.layer ?? '')
+      || ROAD_LAYER_RE.test(chain.polylineId ?? '');
     const byCode = new Map<string, { info: BankCodeInfo; points: string[] }>();
     const unmatched: string[] = [];
     for (const rawPn of chain.pointNumbers ?? []) {
       const pn = String(rawPn);
-      const info = bankCode(lookup(pn)?.description);
-      if (!info) {
+      const desc = lookup(pn)?.description;
+      const info = bankCode(desc);
+      // On a road/curb/driveway chain (or on a shot that carries a road/curb
+      // code alongside a gutter FL or grade-break GB modifier), keep FL and GB
+      // in the road chain instead of ripping them out into a stream-bank group
+      // and pulling every FL/GB shot across the entire project.
+      if (
+        !info
+        || ((info.base === 'FLOW' || info.base === 'GB') && (isRoadLayeredChain || isRoadCodeDescription(desc)))
+      ) {
         unmatched.push(pn);
         continue;
       }

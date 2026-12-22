@@ -1222,11 +1222,11 @@ export const ParcelPanel: React.FC<ParcelPanelProps> = ({
               {/* Owner / deed enrichment source (second-layer lookup) */}
               {lastEnrichment && lastEnrichment.enriched > 0 && (
                 <div className="rounded-md border border-cyan-800/60 bg-cyan-950/25 px-2.5 py-1.5 text-[10px] leading-relaxed text-cyan-200">
-                  ✍️ Owner / deed data for{' '}
+                  ✍️ Parcel data for{' '}
                   <span className="font-bold">{lastEnrichment.enriched} parcel{lastEnrichment.enriched === 1 ? '' : 's'}</span>{' '}
                   came from{' '}
                   <span className="font-semibold">{lastEnrichment.sourceName ?? 'the county attribute layer'}</span>
-                  {lastEnrichment.auto ? ' (auto-detected)' : ''}.
+                  {lastEnrichment.auto ? ' (auto-detected through Scout)' : ''}.
                 </div>
               )}
 
@@ -1481,8 +1481,8 @@ export const ParcelPanel: React.FC<ParcelPanelProps> = ({
                   className="p-2 bg-gray-900 border border-gray-800 rounded font-sans space-y-0.5 text-gray-200"
                   style={{
                     fontFamily: effectiveParcelTextStyle.fontFamily,
-                    fontWeight: effectiveParcelTextStyle.bold ? 'bold' : 'normal',
-                    fontStyle: effectiveParcelTextStyle.italic ? 'italic' : 'normal',
+                    fontWeight: effectiveParcelTextStyle.fontBold ? 'bold' : 'normal',
+                    fontStyle: effectiveParcelTextStyle.fontItalic ? 'italic' : 'normal',
                     lineHeight: effectiveParcelTextStyle.lineSpacing,
                   }}
                 >
@@ -1565,11 +1565,6 @@ export const ParcelPanel: React.FC<ParcelPanelProps> = ({
                           <span className="font-mono text-xs font-bold text-sky-300 bg-sky-950/40 px-1.5 py-0.5 rounded border border-sky-500/20 truncate">
                             {p.parcelId || 'Unnamed Parcel'}
                           </span>
-                          {p.coordinates && p.coordinates.length > 0 && (
-                            <span className="text-[10px] text-gray-500 font-mono shrink-0">
-                              {p.coordinates.length} pts
-                            </span>
-                          )}
                         </div>
                         {buildParcelLabelLines(p, parcelLabelFormatter)
                           .map(line => applyAnnotationTextCase(line, effectiveParcelTextStyle.textCase))

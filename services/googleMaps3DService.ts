@@ -143,7 +143,6 @@ export class GoogleMaps3DService {
       }, this.scene);
 
       // Apply height variation based on elevation data
-      const positions = ground.getVertices();
       const data = ground.getVerticesData(BABYLON.VertexBuffer.PositionKind);
 
       if (data) {
@@ -225,7 +224,7 @@ export class GoogleMaps3DService {
         building.position = new BABYLON.Vector3(x, height / 2, z);
 
         const material = new BABYLON.StandardMaterial(`buildingMat_${i}`, this.scene);
-        material.diffuse = new BABYLON.Color3(0.7, 0.7, 0.8);
+        material.diffuseColor = new BABYLON.Color3(0.7, 0.7, 0.8);
         material.emissiveColor = new BABYLON.Color3(0.1, 0.1, 0.12);
         building.material = material;
 
@@ -245,7 +244,7 @@ export class GoogleMaps3DService {
   createNavigationPath(
     points: BABYLON.Vector3[],
     color: BABYLON.Color3 = BABYLON.Color3.Green()
-  ): BABYLON.Tube {
+  ): BABYLON.Mesh {
     const tube = BABYLON.MeshBuilder.CreateTube('navPath', {
       path: points,
       radius: 5,

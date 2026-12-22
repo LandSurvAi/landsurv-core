@@ -50,9 +50,16 @@ export function validateA2UIInputValues(
   return null;
 }
 
+/** A name/value pair the user added to an input panel. */
+export interface A2UIInputAdditionalParameter {
+  name: string;
+  value: string;
+}
+
 export function buildA2UIInputSubmission(
   form: A2UIInputFormLike,
   values: Record<string, string>,
+  additionalParameters: A2UIInputAdditionalParameter[] = [],
 ): string {
   const lines = form.fields.flatMap(field => {
     const raw = (values[field.id] ?? '').trim();
@@ -67,5 +74,15 @@ export function buildA2UIInputSubmission(
     return [`${field.label}: ${value}${field.unit ? ` ${field.unit}` : ''}`];
   });
 
-  return `Here are the requested values:\n${lines.join('\n')}`;
+  const additionalLines = additionalParameters.flatMap(parameter => {
+    const name = parameter.name.trim();
+    const value = parameter.value.trim();
+    if (!name) return [];
+    return [`${name}: ${value}`];
+  });
+  const additional = additionalLines.length > 0
+    ? `\nAdditional parameters:\n${additionalLines.join('\n')}`
+    : '';
+
+  return `Here are the requested values:\n${lines.join('\n')}${additional}`;
 }

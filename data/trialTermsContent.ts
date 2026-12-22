@@ -12,13 +12,13 @@ export const TRIAL_TERMS_VERSION = '1.2';
 export const TRIAL_TERMS_EFFECTIVE_DATE = 'November 17, 2026';
 
 export const TRIAL_TERMS_INTRO =
-  'Free CAD is a limited trial for evaluation. It is not a professional service and does not create a signed agreement. Draw, use the full workspace, and save your work. The trial includes 20 assistant prompts on this device; up to 5 can process deeds. When the prompts are used, drawing, editing, saving, and exports still work; only the assistant pauses until you add a key or move to Business CAD.';
+  'Free CAD is and always will be free — drawing, COGO, surfaces, sheets, project saving, and DXF exports never expire and are built on our open-source Apache-2.0 core (landsurv-core). Only cloud AI inference carries a compute cost. This unsigned evaluation trial includes 20 free AI inference prompts on this device (up to 5 for deeds); when those prompts are used, Free CAD continues at no cost and only AI inference pauses until you connect your own AI key or a LandSurv key.';
 
 export const TRIAL_TERMS_BULLETS = [
-  'Draw, edit, and use the CAD workspace, including surfaces, print-ready sheets, project copy-out, and files for other drafting programs.',
-  'Save and reopen project files, use local autosave, and export point lists.',
-  '20 assistant prompts per device, shared across general chat and text agents. Up to 5 of those prompts can be used for deed processing.',
-  'When the 20 prompts are used, drawing, editing, saving, and exports still work. Inference pauses until you add a key or use Business CAD.',
+  'Free CAD is free forever: draw, edit, build surfaces, lay out print-ready sheets, save .lsvz files, and export DXF for other drafting programs.',
+  'Only AI inference carries a compute cost: this device includes 20 free trial inference prompts across chat and agents (up to 5 for deeds).',
+  'Using your own AI provider key (Gemini, OpenAI, Anthropic, or xAI) or a LandSurv Enabling Key bypasses the 20-prompt trial meter.',
+  'When the 20 free inferences are used, CAD drawing, editing, saving, and exports stay free; only AI inference pauses until a key is added.',
   'Assistant output is probabilistic and must be verified by a qualified professional.',
 ];
 

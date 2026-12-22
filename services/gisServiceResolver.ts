@@ -27,22 +27,44 @@ import {
 import { fetchEsriJson, getServiceInfo, reprojectBbox } from './esriRestClient.ts';
 import { ESRI_STATE_SERVICES } from '../utils/esriStateServices.ts';
 import { USGS_CONTOUR_WFS_SERVICE_URL } from '../utils/usgsNationalContours.ts';
+import { getDiscoveryPortalsForState, getStateGisPortal } from '../constants/stateGisDirectory.ts';
+import { getPlssSourcesForState } from './plssGisService.ts';
 import {
   candidateGroundingDecision,
+  candidateStateAbbr,
   clearScoutGroundingCache,
   resolveScoutJurisdiction,
   SCOUT_GROUNDING_VERSION,
   type ScoutGroundingDecision,
 } from '../utils/scoutGrounding.ts';
+import {
+  clearScoutIndexMirror,
+  lookupScoutIndex,
+  recordWorkingGisSource,
+  type ScoutIndexEntry,
+} from './scoutIndexClient.ts';
 import type {
   ScoutCandidateAudit,
   ScoutJurisdictionResolution,
   ScoutRejectReason,
 } from '../types.ts';
 
-export type GisLayerKind = 'contours' | 'parcels' | 'flood' | 'soils' | 'custom';
+export type GisLayerKind =
+  | 'contours'
+  | 'parcels'
+  | 'map_tiles'
+  | 'plss'
+  | 'flood'
+  | 'soils'
+  | 'wetlands'
+  | 'hydrography'
+  | 'transportation'
+  | 'structures'
+  | 'zoning'
+  | 'imagery'
+  | 'custom';
 
-export type GisSourceProvider = 'pasda' | 'federal' | 'state' | 'county' | 'agol' | 'scout' | 'custom';
+export type GisSourceProvider = 'pasda' | 'federal' | 'state' | 'county' | 'agol' | 'scout' | 'index' | 'custom';
 
 export interface GisBbox {
   xmin: number;
@@ -57,10 +79,12 @@ export interface GisResolvedSource {
   url: string;
   kind: GisLayerKind;
   provider: GisSourceProvider;
+  protocol?: string;
   geometryType?: string;
   featureCount?: number;
   wkid?: number;
   verified: boolean;
+  fromIndex?: boolean;
   portal?: string;
   notes?: string;
   /** Jurisdiction when the candidate declares one (curated/state layers). */
@@ -68,6 +92,8 @@ export interface GisResolvedSource {
   county?: string;
   /** Service extent in WGS84, used for the neighbor-clip rule. */
   extent?: [number, number, number, number];
+  /** Amorphous metadata stored in Scout's GIS index. */
+  extra?: Record<string, unknown>;
 }
 
 export interface GisResolutionAttempt {
@@ -90,6 +116,10 @@ export interface GisResolution {
   pasdaAvailable: boolean;
   /** True when the result came from the on-device cache. */
   cached: boolean;
+  /** True when the result shortcutted via Scout's learned amorphous GIS index. */
+  fromIndex?: boolean;
+  /** Lookup duration in ms when served from Scout's GIS index. */
+  indexLatencyMs?: number;
   resolvedAt: number;
   warnings: string[];
   /** The jurisdiction Scout grounded this run to. */
@@ -110,7 +140,7 @@ export interface GisActivityEvent {
   message: string;
   url?: string;
   level?: 'info' | 'success' | 'warn' | 'error';
-  kind?: 'start' | 'jurisdiction' | 'agol' | 'portal' | 'probe' | 'verified' | 'rejected' | 'cache' | 'error' | 'done';
+  kind?: 'start' | 'jurisdiction' | 'index' | 'agol' | 'portal' | 'probe' | 'verified' | 'rejected' | 'cache' | 'error' | 'done';
   candidateId?: string;
   reason?: ScoutRejectReason;
 }
@@ -186,6 +216,10 @@ export const WATERSHED_BOUNDARIES_SOURCE = {
 
 function isWatershedTopic(query?: string): boolean {
   return /\b(?:watersheds?|subwatersheds?|basins?|subbasins?|huc\s*(?:8|10|12)?|drainage divide)\b/i.test(query ?? '');
+}
+
+function isPlssTopic(query?: string): boolean {
+  return /\b(?:plss|gcdb|cadnsdi|townships?\s+and\s+ranges?|section\s+(?:lines?|corners?)|quarter[- ]sections?|aliquots?|land\s+survey\s+abstracts?)\b/i.test(query ?? '');
 }
 
 /**
@@ -283,6 +317,22 @@ function buildBuiltInCandidates(
       portal: STATE_PLANE_ZONES_SOURCE.portal,
       notes: 'Esri national State Plane Coordinate System zone polygons (NAD 1983).',
     });
+  }
+
+  if (kind === 'plss' || (kind === 'custom' && isPlssTopic(query))) {
+    for (const src of getPlssSourcesForState(abbr)) {
+      out.push({
+        id: src.id,
+        label: src.label,
+        url: src.url,
+        kind,
+        provider: src.state ? 'state' : 'federal',
+        verified: false,
+        portal: src.state ? getStateGisPortal(src.state)?.portalUrl : 'https://gis.blm.gov/',
+        state: src.state,
+        notes: src.attribution,
+      });
+    }
   }
 
   if (kind === 'custom' && isWatershedTopic(query)) {
@@ -538,6 +588,12 @@ async function discoverAgolCandidates(
       }
 
       const title = String(item.title ?? '').trim() || 'ArcGIS service';
+      // The bbox proves the item is nearby; the title/URL prove whose data it
+      // is. An NJ service can publish an extent that reaches into PA, so do not
+      // hand a neighbouring state's layer to the probe pool.
+      const detectedState = candidateStateAbbr({ label: title, url, provider: 'agol' });
+      const requestedState = normalizeStateAbbr(state);
+      if (requestedState && detectedState && detectedState !== requestedState) continue;
       seen.add(url.toLowerCase());
       out.push({
         id: `agol-${item.id ?? url}`,
@@ -547,11 +603,126 @@ async function discoverAgolCandidates(
         provider: 'agol',
         verified: false,
         portal: 'https://www.arcgis.com/',
+        state: detectedState,
         extent,
         notes: [item.owner, countyKey && title.toLowerCase().includes(countyKey) ? 'county-name match' : '']
           .filter(Boolean).join(' · ') || undefined,
       });
       if (out.length >= limit) return out;
+    }
+  }
+  return out;
+}
+
+/**
+ * Client-side API-first State Clearinghouse Catalog Fallback (ArcGIS Hub v3,
+ * CKAN `package_search`, and GeoBlacklight `catalog.json`). Runs only when
+ * LandSurv Scout is unavailable or returns no candidates, so OSS/offline-Scout
+ * builds still resolve state clearinghouse layers without DOM scraping.
+ */
+async function discoverStatePortalCatalogClientSide(
+  kind: GisLayerKind,
+  bbox: [number, number, number, number],
+  stateAbbr?: string,
+  county?: string,
+  query?: string,
+): Promise<GisResolvedSource[]> {
+  const portal = getStateGisPortal(stateAbbr);
+  if (!portal) return [];
+  const topicWords = query?.trim() || (
+    kind === 'contours' ? 'contours elevation'
+      : kind === 'parcels' ? 'parcels cadastral'
+        : kind === 'plss' ? 'PLSS section'
+          : kind
+  );
+  const q = county ? `${county} ${topicWords}` : topicWords;
+  const bboxStr = bbox.join(',');
+  const out: GisResolvedSource[] = [];
+  const seen = new Set<string>();
+
+  for (const feed of portal.catalogFeeds) {
+    try {
+      if (feed.kind === 'arcgis-hub-v3') {
+        const url = `${feed.url}?q=${encodeURIComponent(q)}&filter[bbox]=${encodeURIComponent(bboxStr)}&page[size]=12`;
+        const json = await fetchEsriJson<{ data?: Array<{ id?: string; attributes?: { name?: string; title?: string; url?: string } }> }>(
+          url,
+          { timeoutMs: 8_000, retries: 0 },
+        );
+        for (const item of json.data ?? []) {
+          const svcUrl = normalizeParcelServiceUrl(item.attributes?.url ?? '');
+          if (!svcUrl || !/\/(?:FeatureServer|MapServer)(?:\/\d+)?$/i.test(svcUrl)) continue;
+          if (seen.has(svcUrl.toLowerCase())) continue;
+          seen.add(svcUrl.toLowerCase());
+          out.push({
+            id: `hub-${portal.abbr}-${item.id ?? out.length}`,
+            label: String(item.attributes?.name ?? item.attributes?.title ?? `${portal.shortName} Layer`),
+            url: svcUrl,
+            kind,
+            provider: portal.abbr === 'PA' ? 'pasda' : 'state',
+            verified: false,
+            portal: portal.portalUrl,
+            state: portal.abbr,
+            notes: `${portal.shortName} Hub API`,
+          });
+        }
+      } else if (feed.kind === 'ckan-api') {
+        const url = `${feed.url}?q=${encodeURIComponent(q)}&ext_bbox=${encodeURIComponent(bboxStr)}&rows=12`;
+        const json = await fetchEsriJson<{ result?: { results?: Array<{ title?: string; resources?: Array<{ url?: string; name?: string }> }> } }>(
+          url,
+          { timeoutMs: 8_000, retries: 0 },
+        );
+        for (const pkg of json.result?.results ?? []) {
+          for (const res of pkg.resources ?? []) {
+            const svcUrl = normalizeParcelServiceUrl(res.url ?? '');
+            if (!svcUrl || !/\/(?:FeatureServer|MapServer)(?:\/\d+)?$/i.test(svcUrl)) continue;
+            if (seen.has(svcUrl.toLowerCase())) continue;
+            seen.add(svcUrl.toLowerCase());
+            out.push({
+              id: `ckan-${portal.abbr}-${out.length}`,
+              label: pkg.title || `${portal.shortName} Layer`,
+              url: svcUrl,
+              kind,
+              provider: 'state',
+              verified: false,
+              portal: portal.portalUrl,
+              state: portal.abbr,
+              notes: `${portal.shortName} CKAN API`,
+            });
+          }
+        }
+      } else if (feed.kind === 'geoblacklight') {
+        const url = `${feed.url}?q=${encodeURIComponent(q)}&per_page=12`;
+        const json = await fetchEsriJson<{ data?: Array<{ attributes?: { dct_title_s?: string; dct_references_s?: string | Record<string, unknown> } }> }>(
+          url,
+          { timeoutMs: 8_000, retries: 0 },
+        );
+        for (const doc of json.data ?? []) {
+          const rawRefs = doc.attributes?.dct_references_s;
+          const refs: Record<string, unknown> = typeof rawRefs === 'string'
+            ? (JSON.parse(rawRefs) as Record<string, unknown>)
+            : (rawRefs ?? {});
+          for (const val of Object.values(refs)) {
+            if (typeof val !== 'string') continue;
+            const svcUrl = normalizeParcelServiceUrl(val);
+            if (!svcUrl || !/\/(?:FeatureServer|MapServer)(?:\/\d+)?$/i.test(svcUrl)) continue;
+            if (seen.has(svcUrl.toLowerCase())) continue;
+            seen.add(svcUrl.toLowerCase());
+            out.push({
+              id: `gbl-${portal.abbr}-${out.length}`,
+              label: doc.attributes?.dct_title_s || `${portal.shortName} Layer`,
+              url: svcUrl,
+              kind,
+              provider: 'state',
+              verified: false,
+              portal: portal.portalUrl,
+              state: portal.abbr,
+              notes: `${portal.shortName} GeoBlacklight`,
+            });
+          }
+        }
+      }
+    } catch {
+      /* individual portal feed unreachable — continue */
     }
   }
   return out;
@@ -582,9 +753,67 @@ interface ScoutCandidate {
 }
 
 function allowedProvider(value: unknown): GisSourceProvider {
-  return value === 'pasda' || value === 'federal' || value === 'state' || value === 'county' || value === 'agol' || value === 'scout'
+  return value === 'pasda' || value === 'federal' || value === 'state' || value === 'county' || value === 'agol' || value === 'scout' || value === 'index'
     ? value
     : 'scout';
+}
+
+function indexEntryToResolvedSource(
+  entry: ScoutIndexEntry,
+  kind: GisLayerKind,
+): GisResolvedSource {
+  const extra = entry.extra && typeof entry.extra === 'object' ? entry.extra : undefined;
+  const lastCount = typeof extra?.last_feature_count === 'number' ? extra.last_feature_count : undefined;
+  return {
+    id: `index-${entry.id}`,
+    label: entry.label || entry.url,
+    url: entry.url,
+    kind,
+    provider: allowedProvider(entry.provider || 'index'),
+    protocol: entry.protocol,
+    geometryType: entry.geometry_type ?? undefined,
+    featureCount: lastCount,
+    wkid: typeof entry.wkid === 'number' ? entry.wkid : undefined,
+    verified: true,
+    fromIndex: true,
+    portal: entry.portal ?? undefined,
+    notes: entry.notes ?? undefined,
+    state: entry.state ?? undefined,
+    county: entry.counties?.[0] ?? undefined,
+    extent: entry.extent_wgs84 ?? undefined,
+    extra,
+  };
+}
+
+function recordVerifiedSourcesToIndex(
+  sources: GisResolvedSource[],
+  opts: ResolveGisOptions,
+  state: string | undefined,
+  county: string | undefined,
+  bbox: [number, number, number, number],
+): void {
+  if (opts.includeScout === false) return;
+  for (const source of sources) {
+    if (!source.verified || !source.url) continue;
+    recordWorkingGisSource({
+      url: source.url,
+      kind: opts.kind,
+      protocol: source.protocol,
+      label: source.label,
+      provider: source.provider,
+      portal: source.portal,
+      state: source.state ?? state,
+      county: source.county ?? county,
+      query: opts.query,
+      bboxWgs84: bbox,
+      extentWgs84: source.extent ?? bbox,
+      geometryType: source.geometryType,
+      wkid: source.wkid,
+      featureCount: source.featureCount,
+      notes: source.notes,
+      extra: source.extra,
+    });
+  }
 }
 
 async function discoverWithScout(
@@ -682,7 +911,11 @@ async function discoverWithScout(
         verified: false,
         portal: c.portal,
         notes: c.notes,
-        state: c.state,
+        state: c.state ?? candidateStateAbbr({
+          label: String(c.label ?? ''),
+          url: String(c.url),
+          provider: allowedProvider(c.provider),
+        }),
         county: c.county,
         extent: c.extent,
       }));
@@ -715,15 +948,14 @@ function kindGeometryPattern(kind: GisLayerKind, query?: string): RegExp {
     if (topicPattern) return topicPattern;
   }
   if (kind === 'contours') return /polyline|line/i;
-  if (kind === 'parcels' || kind === 'flood' || kind === 'soils') return /polygon/i;
-  return /polyline|polygon|line/i;
+  if (kind === 'parcels' || kind === 'flood' || kind === 'soils' || kind === 'wetlands' || kind === 'zoning') return /polygon/i;
+  if (kind === 'plss') return /polygon|point/i;
+  if (kind === 'transportation') return /polyline|line/i;
+  return /polyline|polygon|line|point/i;
 }
 
 function kindNamePattern(kind: GisLayerKind, query?: string): RegExp {
   if (kind === 'custom' && query?.trim()) {
-    // Use the user's own topic words so any public layer type works without a
-    // central registry: school district, voting precinct, stream, water body,
-    // oil/gas unit, historic district, etc.
     const stop = new Set(['show', 'draw', 'display', 'map', 'maps', 'layer', 'layers', 'lines', 'line', 'the', 'and', 'for', 'with']);
     const words = (query.toLowerCase().match(/[a-z0-9]{3,}/g) ?? [])
       .filter(word => !stop.has(word))
@@ -735,8 +967,14 @@ function kindNamePattern(kind: GisLayerKind, query?: string): RegExp {
   }
   if (kind === 'contours') return /contour|elevation|topo/i;
   if (kind === 'parcels') return /parcel|tax|cadastr|property/i;
-  if (kind === 'flood') return /flood|nfhl|fema/i;
+  if (kind === 'plss') return /plss|gcdb|cadnsdi|section|township|aliquot|abstract|cadastr/i;
+  if (kind === 'flood') return /flood|nfhl|fema|dfirm/i;
   if (kind === 'soils') return /soil|ssurgo/i;
+  if (kind === 'wetlands') return /wetland|nwi|hydric/i;
+  if (kind === 'hydrography') return /stream|river|hydro|nhd|water/i;
+  if (kind === 'transportation') return /road|street|highway|centerline|transport/i;
+  if (kind === 'structures') return /building|footprint|structure/i;
+  if (kind === 'zoning') return /zoning|land\s*use|district/i;
   return /parcel|contour|feature/i;
 }
 
@@ -998,6 +1236,7 @@ export function clearGisResolutionCache(): void {
     }
   } catch { /* ignore */ }
   clearScoutGroundingCache();
+  clearScoutIndexMirror();
 }
 
 function cacheKey(opts: ResolveGisOptions): string {
@@ -1088,6 +1327,80 @@ export async function resolveGisServices(opts: ResolveGisOptions): Promise<GisRe
     }
   }
 
+  // Fast-path: check Scout's learned amorphous GIS index (L0 mirror -> L1 RAM
+  // -> L2 Firestore/SQLite). Instant trust with zero pre-probe; callers auto-heal
+  // via reportGisSourceOutcome({ ok: false }) + force:true if a fetch fails.
+  if (!opts.force && opts.includeScout !== false) {
+    const indexLookup = await lookupScoutIndex({
+      kind: opts.kind,
+      bboxWgs84: bbox,
+      state: abbr,
+      county,
+      query: opts.query,
+      limit: Math.max(1, Math.min(opts.limit ?? 8, 16)),
+      signal: opts.signal,
+    });
+    if (indexLookup.entries.length > 0) {
+      const accepted: GisResolvedSource[] = [];
+      const audits: ScoutCandidateAudit[] = [];
+      const indexAttempts: GisResolutionAttempt[] = [];
+      for (const entry of indexLookup.entries) {
+        const source = indexEntryToResolvedSource(entry, opts.kind);
+        const decision = candidateGroundingDecision(source, grounding.resolution, bbox);
+        audits.push({
+          ...toCandidateAudit(source, decision),
+          fromIndex: true,
+          message: decision.decision === 'rejected'
+            ? decision.message
+            : 'Verified public GIS source ready for this footprint.',
+        });
+        if (decision.decision !== 'rejected') {
+          accepted.push(source);
+          indexAttempts.push({
+            label: source.label,
+            url: source.url,
+            provider: source.provider,
+            ok: true,
+            message: 'Verified public GIS source ready for this footprint.',
+            featureCount: source.featureCount,
+            decision: decision.decision,
+          });
+        }
+      }
+      if (accepted.length > 0) {
+        emitActivity(
+          opts,
+          'done',
+          `${accepted.length} verified ${opts.query?.trim() || opts.kind} source${accepted.length === 1 ? '' : 's'} ready.`,
+          { url: accepted[0].url, level: 'success' },
+        );
+        log('[GisResolver] scout index hit', {
+          kind: opts.kind,
+          county,
+          state: abbr,
+          count: accepted.length,
+          latencyMs: indexLookup.latencyMs,
+          localMirror: indexLookup.fromLocalMirror,
+        });
+        return {
+          kind: opts.kind,
+          bboxWgs84: bbox,
+          sources: accepted,
+          attempts: indexAttempts,
+          pasdaAvailable,
+          cached: false,
+          fromIndex: true,
+          indexLatencyMs: indexLookup.latencyMs,
+          resolvedAt: Date.now(),
+          warnings: [],
+          jurisdiction: grounding.resolution,
+          candidates: audits,
+          groundingVersion: SCOUT_GROUNDING_VERSION,
+        };
+      }
+    }
+  }
+
   emitActivity(
     opts,
     'start',
@@ -1097,19 +1410,37 @@ export async function resolveGisServices(opts: ResolveGisOptions): Promise<GisRe
   const portals = Array.from(new Set([
     ...(pasdaAvailable ? [PASDA_PORTAL_URL] : []),
     ...(stateEntry?.portalUrl ? [stateEntry.portalUrl] : []),
+    ...getDiscoveryPortalsForState(abbr),
     ...(opts.portals ?? []),
   ]));
 
   const builtIns = buildBuiltInCandidates(opts.kind, bbox, abbr, county, opts.query);
 
-  // PASDA is the authoritative contour source in Pennsylvania. Verify it
-  // before ArcGIS Online or Scout discovery so a working PAMAP mosaic resolves
-  // immediately and live activity never implies a Scout fallback was needed.
-  if (pasdaAvailable && opts.kind === 'contours') {
-    const pasdaBuiltIns = builtIns.filter(source => source.provider === 'pasda');
-    if (pasdaBuiltIns.length > 0) {
-      emitActivity(opts, 'pasda', 'Checking PASDA PAMAP contour mosaics first.');
-      const pasdaChecks = await mapWithConcurrency(pasdaBuiltIns, 2, async (candidate) => {
+  // Contours resolve from curated sources before the expensive ArcGIS Online /
+  // Scout sweep: PASDA in Pennsylvania, curated state layers elsewhere, and the
+  // USGS 3DEP large-scale FeatureServer nationwide. A hit returns immediately,
+  // so an ordinary contour request never waits on portal crawling and never
+  // depends on the user choosing a provider first.
+  if (opts.kind === 'contours') {
+    const curatedByUrl = new Map<string, GisResolvedSource>();
+    for (const source of builtIns) {
+      const curated = source.provider === 'pasda' ||
+        source.provider === 'state' ||
+        source.id === 'usgs-contours-large-scale';
+      if (curated && !curatedByUrl.has(source.url.toLowerCase())) {
+        curatedByUrl.set(source.url.toLowerCase(), source);
+      }
+    }
+    const curatedBuiltIns = [...curatedByUrl.values()];
+    if (curatedBuiltIns.length > 0) {
+      emitActivity(
+        opts,
+        pasdaAvailable ? 'pasda' : 'probe',
+        pasdaAvailable
+          ? 'Checking PASDA PAMAP contour mosaics first.'
+          : 'Checking curated state and USGS 3DEP contour layers.',
+      );
+      const curatedChecks = await mapWithConcurrency(curatedBuiltIns, 2, async (candidate) => {
         emitActivity(opts, 'probe', `Checking ${candidate.label}.`, { url: candidate.url });
         try {
           return await verifyCandidate(candidate, bbox, log, opts.query);
@@ -1126,22 +1457,22 @@ export async function resolveGisServices(opts: ResolveGisOptions): Promise<GisRe
           };
         }
       });
-      const pasdaSources = pasdaChecks
+      const curatedSources = curatedChecks
         .map(entry => entry.source)
         .filter(source => source.verified)
         .sort((a, b) => scoreSource(b, county, opts.query) - scoreSource(a, county, opts.query));
-      if (pasdaSources.length > 0) {
+      if (curatedSources.length > 0) {
         const resolution: GisResolution = {
           kind: opts.kind,
           bboxWgs84: bbox,
-          sources: pasdaSources,
-          attempts: pasdaChecks.map(entry => entry.attempt),
-          pasdaAvailable: true,
+          sources: curatedSources,
+          attempts: curatedChecks.map(entry => entry.attempt),
+          pasdaAvailable,
           cached: false,
           resolvedAt: Date.now(),
           warnings: [],
           jurisdiction: grounding.resolution,
-          candidates: pasdaChecks.map((entry): ScoutCandidateAudit => {
+          candidates: curatedChecks.map((entry): ScoutCandidateAudit => {
             const decision = candidateGroundingDecision(entry.source, grounding.resolution, bbox);
             return {
               ...toCandidateAudit(entry.source, decision),
@@ -1161,21 +1492,23 @@ export async function resolveGisServices(opts: ResolveGisOptions): Promise<GisRe
         }
         cache[key] = { at: Date.now(), resolution };
         writeCache(cache);
+        recordVerifiedSourcesToIndex(curatedSources, opts, abbr, county, bbox);
         emitActivity(
           opts,
           'done',
-          `${pasdaSources.length} PASDA contour source${pasdaSources.length === 1 ? '' : 's'} verified.`,
+          `${curatedSources.length} contour source${curatedSources.length === 1 ? '' : 's'} verified.`,
           { level: 'success' },
         );
-        log('[GisResolver] PASDA resolved', {
+        log('[GisResolver] curated contours resolved', {
           kind: opts.kind,
           county,
-          verified: pasdaSources.length,
+          pasdaAvailable,
+          verified: curatedSources.length,
         });
         return resolution;
       }
-      warnings.push('PASDA was checked first, but no PAMAP contour layer returned features for this footprint.');
-      emitActivity(opts, 'pasda', 'PASDA returned no features; checking other live sources.', { level: 'warn' });
+      warnings.push('Curated contour sources were checked first, but none returned features for this footprint.');
+      emitActivity(opts, 'probe', 'Curated contour sources returned no features; checking other live sources.', { level: 'warn' });
     }
   }
 
@@ -1210,13 +1543,25 @@ export async function resolveGisServices(opts: ResolveGisOptions): Promise<GisRe
 
   if (opts.includeScout !== false) {
     emitActivity(opts, 'scout', 'Handing off to LandSurv Scout to inspect public GIS portals.');
-    const scout = await discoverWithScout(opts, portals);
+    const scoutOpts: ResolveGisOptions = {
+      ...opts,
+      state: grounding.resolution?.stateAbbr ?? grounding.resolution?.state ?? opts.state,
+      county: grounding.resolution?.county ?? opts.county,
+    };
+    const scout = await discoverWithScout(scoutOpts, portals);
     for (const source of scout.candidates) {
       if (!candidates.has(source.url.toLowerCase())) candidates.set(source.url.toLowerCase(), source);
     }
     if (scout.warning) {
       warnings.push(scout.warning);
       emitActivity(opts, 'scout', scout.warning, { level: 'warn' });
+      // Client-side state Hub / CKAN / GeoBlacklight fallback when Scout is offline
+      if (abbr && candidates.size === 0) {
+        const directHub = await discoverStatePortalCatalogClientSide(opts.kind, bbox, abbr, county, opts.query);
+        for (const source of directHub) {
+          if (!candidates.has(source.url.toLowerCase())) candidates.set(source.url.toLowerCase(), source);
+        }
+      }
     } else {
       emitActivity(opts, 'scout', `${scout.candidates.length} Scout candidate(s) found.`);
     }
@@ -1307,12 +1652,14 @@ export async function resolveGisServices(opts: ResolveGisOptions): Promise<GisRe
     .filter(source => source.verified)
     .sort((a, b) => scoreSource(b, county, opts.query) - scoreSource(a, county, opts.query));
 
-  // If nothing verified, keep valid layers in the list (callers may still try
-  // them when the count endpoint itself is unavailable).
+  // If nothing verified, keep layers whose count could not be determined — but
+  // never a layer that answered 0 features, and never one whose jurisdiction
+  // was not in-state. Passing on a zero-feature service is how a neighbour's
+  // layer used to end up in the drawing.
   if (sources.length === 0) {
     sources.push(...verified
       .map(entry => entry.source)
-      .filter(source => !!source.geometryType)
+      .filter(source => !!source.geometryType && source.featureCount !== 0)
       .sort((a, b) => scoreSource(b, county, opts.query) - scoreSource(a, county, opts.query)));
   }
 
@@ -1346,6 +1693,7 @@ export async function resolveGisServices(opts: ResolveGisOptions): Promise<GisRe
     }
     cache[key] = { at: Date.now(), resolution };
     writeCache(cache);
+    recordVerifiedSourcesToIndex(sources, opts, abbr, county, bbox);
   }
 
   const verifiedCount = sources.filter(source => source.verified).length;

@@ -1,5 +1,5 @@
 import proj4 from 'proj4';
-import { initProjections } from '../utils/projections.ts';
+import { authoritativeEpsgForProjection, initProjections, projectionProj4Key } from '../utils/projections.ts';
 import { registerBundledCrs } from '../utils/crs/registry.ts';
 import { SurveyPoint, SurveyLine, GisFeature, Settings } from '../types.ts';
 
@@ -17,16 +17,19 @@ export class GisService {
      * from an external service), fall back to WGS84 rather than silently
      * dropping every coordinate.
      */
-    private static resolveTargetEpsg(requested: number): { epsg: number; fellBack: boolean } {
+    private static resolveTargetEpsg(requested: number): { key: string; fellBack: boolean } {
         initProjections();
-        const key = `EPSG:${requested}`;
+        const key = projectionProj4Key(requested);
         // Global CRS catalogue entries (UTM, ETRS89, GDA2020, national grids,
         // …) can be injected synchronously; network-only EPSG codes still fall
         // back rather than dropping every coordinate.
-        if (!proj4.defs(key)) registerBundledCrs(requested);
-        if (proj4.defs(key)) return { epsg: requested, fellBack: false };
-        console.warn(`[GisService] EPSG:${requested} is not registered — plotting in WGS84 instead.`);
-        return { epsg: 4326, fellBack: true };
+        if (!proj4.defs(key)) {
+            const authoritative = authoritativeEpsgForProjection(requested);
+            if (authoritative != null) registerBundledCrs(authoritative);
+        }
+        if (proj4.defs(key)) return { key, fellBack: false };
+        console.warn(`[GisService] ${key} is not registered — plotting in WGS84 instead.`);
+        return { key: 'EPSG:4326', fellBack: true };
     }
 
     /**
@@ -45,7 +48,7 @@ export class GisService {
             throw new Error("A State Plane projection must be selected in Settings to plot GIS data.");
         }
 
-        const { epsg: targetEpsg, fellBack } = GisService.resolveTargetEpsg(settings.projection.epsg);
+        const { key: targetKey, fellBack } = GisService.resolveTargetEpsg(settings.projection.epsg);
 
         console.log('[GisService] parseGeoJson called with:', {
             hasContent: !!geoJsonContent,
@@ -90,7 +93,7 @@ export class GisService {
 
             try {
                 // GeoJSON is always WGS84 (EPSG:4326)
-                const [easting, northing] = proj4('EPSG:4326', `EPSG:${targetEpsg}`, coords);
+                const [easting, northing] = proj4('EPSG:4326', targetKey, coords);
                 
                 // Check for NaN or Infinity
                 if (!isFinite(easting) || !isFinite(northing)) {

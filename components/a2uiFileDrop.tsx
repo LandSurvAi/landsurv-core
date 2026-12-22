@@ -5,6 +5,7 @@ import {
   type SessionFile,
   type SurveyPoint,
 } from '../types.ts';
+import { parsePointFile } from '../utils/pointFile.ts';
 
 /**
  * Upload widgets that can share the generic card-level drop target. Deed and
@@ -44,35 +45,7 @@ const isPointFile = (file: File) =>
 const CAD_STANDARDS_FILE_RE =
   /\.(?:lay|dsc|lin|json|md|markdown|csv|txt|xml|fxl|fcl)$/i;
 
-export function parsePointFileContent(content: string): SurveyPoint[] {
-  const points: SurveyPoint[] = [];
-  const lines = content.trim().split(/\r?\n/);
-
-  for (const line of lines) {
-    const cleanedLine = line.trim();
-    if (!cleanedLine || /^[a-zA-Z#]/.test(cleanedLine)) continue;
-
-    const parts = cleanedLine.split(/[,\s]+/).filter(Boolean);
-    if (parts.length < 3) continue;
-
-    const pn = parts[0];
-    const n = parseFloat(parts[1]);
-    const e = parseFloat(parts[2]);
-    const z = parts.length > 3 ? parseFloat(parts[3]) : 0;
-    const d = parts.length > 4 ? parts.slice(4).join(' ') : '';
-
-    if (pn && !isNaN(n) && !isNaN(e)) {
-      points.push({
-        pointNumber: pn,
-        northing: n,
-        easting: e,
-        elevation: isNaN(z) ? 0 : z,
-        description: d,
-      });
-    }
-  }
-  return points;
-}
+export const parsePointFileContent = parsePointFile;
 
 function readFileAsText(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -326,7 +299,11 @@ export async function routeA2UIFileDrop(
       return;
     }
     case 'gis-upload': {
-      if (!/\.(?:geojson|json)$/i.test(file.name)) return;
+      if (!/\.(?:geojson|json|zip|shp|kml|kmz|gpx|tiff?)$/i.test(file.name)) return;
+      if (host.onUniversalGisFileDropped && !/\.geojson$/i.test(file.name)) {
+        await host.onUniversalGisFileDropped(file);
+        return;
+      }
       host.onGisUploaded?.(await readFileAsText(file), file.name, 'file');
       return;
     }
@@ -343,6 +320,29 @@ export async function routeA2UIFileDrop(
 function dragContainsFiles(event: React.DragEvent): boolean {
   const types = event.dataTransfer?.types;
   return Boolean(types && Array.from(types).includes('Files'));
+}
+
+/**
+ * MIME types a DXF can arrive as. Windows and macOS often report DXF files
+ * with no type at all, so an empty type must stay acceptable; PDFs, images and
+ * other documents are rejected before the drop overlay is shown.
+ */
+const DXF_DRAG_TYPES = new Set([
+  '',
+  'application/dxf',
+  'image/vnd.dxf',
+  'application/x-dxf',
+  'text/plain',
+]);
+
+/** Whether the dragged payload can be accepted by this upload widget. */
+function dragMatchesWidget(event: React.DragEvent, widgetType: A2UIWidgetType): boolean {
+  if (widgetType !== 'dxf-upload') return true;
+  const items = event.dataTransfer?.items;
+  if (!items || items.length === 0) return true;
+  return Array.from(items).some(
+    item => item.kind === 'file' && DXF_DRAG_TYPES.has((item.type || '').toLowerCase()),
+  );
 }
 
 export interface A2UIFileDropOptions {
@@ -389,6 +389,12 @@ export function useA2UIFileDrop({ host, widgetType, enabled }: A2UIFileDropOptio
         if (!dragContainsFiles(event)) return;
         event.preventDefault();
         event.stopPropagation();
+        // Only offer the DXF card for something that could be a DXF. Still
+        // swallow the event so a stray document drop cannot navigate away.
+        if (!dragMatchesWidget(event, widgetType)) {
+          setIsDragging(false);
+          return;
+        }
         dragDepthRef.current += 1;
         setIsDragging(true);
       },
@@ -396,8 +402,8 @@ export function useA2UIFileDrop({ host, widgetType, enabled }: A2UIFileDropOptio
         if (!dragContainsFiles(event)) return;
         event.preventDefault();
         event.stopPropagation();
-        event.dataTransfer.dropEffect = 'copy';
-        setIsDragging(true);
+        event.dataTransfer.dropEffect = dragMatchesWidget(event, widgetType) ? 'copy' : 'none';
+        setIsDragging(dragMatchesWidget(event, widgetType));
       },
       onDragLeave: event => {
         if (dragDepthRef.current === 0) return;

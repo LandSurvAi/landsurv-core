@@ -1,4 +1,4 @@
-// Public-facing concierge chat service for the splash & lock screens.
+// Public-facing LSAI chat service for the splash & lock screens.
 // Requests now go through the backend so server-side screening and Model
 // Armor can be applied before Google AI traffic is sent upstream.
 
@@ -29,7 +29,7 @@ export async function askPublicConcierge(history: PublicChatMessage[]): Promise<
 
   if (!response.ok) {
     const errText = await response.text().catch(() => `${response.status} ${response.statusText}`);
-    throw new Error(`Public concierge proxy error (${response.status}): ${errText}`);
+    throw new Error(`Public LSAI proxy error (${response.status}): ${errText}`);
   }
 
   const data = await response.json();

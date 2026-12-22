@@ -25,7 +25,7 @@ export const generateOrganizationSchema = () => {
     url: 'https://landsurv.ai',
     logo: 'https://landsurv.ai/favicon-512.png',
     sameAs: [
-      'https://github.com/msersen/LandSurv.ai-Refactored',
+      'https://github.com/LandSurvAi/landsurv-core',
     ],
     contactPoint: {
       '@type': 'ContactPoint',

@@ -240,7 +240,7 @@ export const AnnotateManagerPanel: React.FC<AnnotateManagerPanelProps> = ({
         <button
           type="button"
           onClick={onFetchStreetNames}
-          disabled={isFetchingStreetLabels || !hasInclusionBoundary || !onFetchStreetNames}
+          disabled={isFetchingStreetLabels || !onFetchStreetNames}
           className="w-full py-1.5 px-3 text-xs font-semibold text-white bg-blue-700 rounded-md hover:bg-blue-600 transition-colors disabled:bg-gray-700 disabled:text-gray-500 disabled:cursor-not-allowed"
         >
           {isFetchingStreetLabels ? 'Fetching…' : '🗺️ Fetch Street Names'}

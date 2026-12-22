@@ -11,6 +11,7 @@
 
 import proj4 from 'proj4';
 import { SurveyPoint, ProjectionSetting, Settings } from '../types';
+import { initProjections, projectionDisplayCode, projectionProj4Key } from '../utils/projections.ts';
 
 /**
  * Initialize projection with a new setting
@@ -18,9 +19,7 @@ import { SurveyPoint, ProjectionSetting, Settings } from '../types';
 export const initializeProjection = (newProjection: ProjectionSetting): void => {
   try {
     if (newProjection.epsg && newProjection.state) {
-      const fromProj = `EPSG:4326`; // WGS84
-      const toProj = `EPSG:${newProjection.epsg}`;
-      proj4.defs([fromProj, toProj]);
+      initProjections();
     }
   } catch (err) {
     console.error('Failed to initialize projection:', err);
@@ -36,8 +35,8 @@ export const transformPoint = (
   toEpsg: number
 ): SurveyPoint => {
   try {
-    const fromProj = `EPSG:${fromEpsg}`;
-    const toProj = `EPSG:${toEpsg}`;
+    const fromProj = projectionProj4Key(fromEpsg);
+    const toProj = projectionProj4Key(toEpsg);
 
     const transformed = proj4(fromProj, toProj, [point.easting, point.northing]);
 
@@ -78,7 +77,7 @@ export const getProjectionDescription = (projection: ProjectionSetting): string 
     return 'No projection set';
   }
 
-  return `${projection.state} - ${projection.zoneName} (EPSG:${projection.epsg || 'Unknown'})`;
+  return `${projection.state} - ${projection.zoneName} (${projectionDisplayCode(projection.epsg)})`;
 };
 
 /**
@@ -91,7 +90,7 @@ export const convertFromWGS84 = (
 ): [number, number] => {
   try {
     const fromProj = 'EPSG:4326'; // WGS84
-    const toProj = `EPSG:${toEpsg}`;
+    const toProj = projectionProj4Key(toEpsg);
     const result = proj4(fromProj, toProj, [lon, lat]);
     return [result[0], result[1]];
   } catch (err) {
@@ -109,7 +108,7 @@ export const convertToWGS84 = (
   fromEpsg: number
 ): [number, number] => {
   try {
-    const fromProj = `EPSG:${fromEpsg}`;
+    const fromProj = projectionProj4Key(fromEpsg);
     const toProj = 'EPSG:4326'; // WGS84
     const result = proj4(fromProj, toProj, [easting, northing]);
     return [result[1], result[0]]; // Return as [lat, lon]

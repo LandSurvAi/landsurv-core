@@ -14,6 +14,7 @@ import { ContourAgentContent, ProfileAgentContent } from './ContourAgentContent'
 import { CogoAgentContent } from './CogoAgentContent';
 import { GpxAgentContent } from './GpxAgentContent';
 import { AgentsPageContent } from './AgentsPageContent';
+import { PlanimetricLandingContent } from './PlanimetricLandingContent';
 
 vi.mock('../../utils/globalSettings', () => ({
   useGlobalSettings: () => ({ retiredAgents: ['RAW_CRAWLER', 'IMAGE_ANALYZER'] }),
@@ -211,7 +212,7 @@ describe('Landing Page Components', () => {
       expect(screen.getByRole('heading', { name: /LandSurv\.ai Agents/i })).toBeInTheDocument();
     });
 
-    it('displays all 16 active agents', () => {
+    it('displays all 19 active agents', () => {
       render(<AgentsPageContent />);
       expect(screen.getByText('Civil Drafter Agent')).toBeInTheDocument();
       expect(screen.getByText(/Boundary Agent/i)).toBeInTheDocument();
@@ -229,9 +230,22 @@ describe('Landing Page Components', () => {
       expect(screen.getByText('Zoning Agent')).toBeInTheDocument();
       expect(screen.getByText('Title Search Agent')).toBeInTheDocument();
       expect(screen.getByText('CAD Manager')).toBeInTheDocument();
+      expect(screen.getByText('Roading Agent')).toBeInTheDocument();
+      expect(screen.getByText('Stormwater Agent')).toBeInTheDocument();
+      expect(screen.getByText('Earth Volume Agent')).toBeInTheDocument();
       expect(screen.queryByText('RAW Crawler Agent')).not.toBeInTheDocument();
       expect(screen.queryByText('Image Analyzer Agent')).not.toBeInTheDocument();
-      expect(screen.getAllByRole('heading', { level: 3 })).toHaveLength(16);
+      expect(screen.getAllByRole('heading', { level: 3 })).toHaveLength(19);
+    });
+
+    it('surfaces Planimetric as an in-development capability', () => {
+      render(<AgentsPageContent />);
+      expect(screen.getByRole('heading', { name: 'Planimetric' })).toBeInTheDocument();
+      expect(screen.getByText('In development')).toBeInTheDocument();
+      expect(screen.getByRole('link', { name: /Explore Planimetric/i })).toHaveAttribute(
+        'href',
+        'https://planimetric.landsurv.ai',
+      );
     });
 
     it('displays key capabilities section', () => {
@@ -263,6 +277,26 @@ describe('Landing Page Components', () => {
     it('has proper grid layout for agents', () => {
       const { container } = render(<AgentsPageContent />);
       expect(container.querySelector('.grid')).toBeInTheDocument();
+    });
+  });
+
+  describe('PlanimetricLandingContent', () => {
+    it('renders the Planimetric page', () => {
+      render(<PlanimetricLandingContent />);
+      expect(screen.getByText('Planimetric')).toBeInTheDocument();
+      expect(screen.getByText(/Aerial imagery in/)).toBeInTheDocument();
+    });
+
+    it('describes the planned feature classes', () => {
+      render(<PlanimetricLandingContent />);
+      expect(
+        screen.getByText(/are extracted separately/i),
+      ).toBeInTheDocument();
+    });
+
+    it('uses the cyan theme', () => {
+      const { container } = render(<PlanimetricLandingContent />);
+      expect(container.querySelector('.text-cyan-400')).toBeInTheDocument();
     });
   });
 

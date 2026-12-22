@@ -1,3 +1,5 @@
+import { projectionProj4Key } from '../utils/projections.ts';
+
 /**
  * osmBuildingsService (v26.05.31) — OpenStreetMap building footprint fetcher.
  *
@@ -152,7 +154,7 @@ out tags geom;
   if (targetEpsg && targetEpsg !== 4326) {
     try {
       const proj4mod = (await import('proj4')).default;
-      convert = (lon, lat) => proj4mod('EPSG:4326', `EPSG:${targetEpsg}`, [lon, lat]) as [number, number];
+      convert = (lon, lat) => proj4mod('EPSG:4326', projectionProj4Key(targetEpsg), [lon, lat]) as [number, number];
     } catch { /* fall back to lon/lat */ }
   }
   const toProj = (lon: number, lat: number): { x: number; y: number } => {

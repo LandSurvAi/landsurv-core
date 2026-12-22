@@ -22,6 +22,12 @@ import {
   isVersionCompatible,
 } from '../utils/sessionDefaults';
 import { normalizeLoadedSession } from '../utils/sessionMigration';
+import {
+  isSceneContextDocument,
+  isSceneContextRef,
+  SCENE_CONTEXT_PATH,
+  verifySceneContextEntry,
+} from '../utils/sceneContext';
 
 /**
  * Compatible versions for session file loading
@@ -126,6 +132,8 @@ export const extractFilesFromZip = async (arrayBuffer: ArrayBuffer): Promise<{
   files: Map<string, string>;
   /** Raw `training/**` entries, kept separate so they are never project files. */
   training: Map<string, Blob>;
+  /** Non-fatal load notices (missing/corrupt embedded context, etc.). */
+  warnings: string[];
 }> => {
   const zip = await JSZip.loadAsync(arrayBuffer);
   const manifestFile = zip.file('manifest.json');
@@ -141,14 +149,42 @@ export const extractFilesFromZip = async (arrayBuffer: ArrayBuffer): Promise<{
   validateSessionFile(parsedSessionState as SessionState);
 
   const sessionState = normalizeLoadedSession(parsedSessionState);
+  const warnings: string[] = [];
+
+  // Resolve an embedded 3D context ref before project files are collected.
+  // A missing or corrupt entry clears the context but never fails the open.
+  if (isSceneContextRef(sessionState.sceneContext)) {
+    const ref = sessionState.sceneContext;
+    sessionState.sceneContext = null;
+    const contextEntry = zip.file(SCENE_CONTEXT_PATH);
+    if (!contextEntry) {
+      warnings.push('Embedded context is missing; reload the context.');
+    } else {
+      try {
+        const entryText = await contextEntry.async('string');
+        const verified = await verifySceneContextEntry(ref, entryText);
+        if (verified.document) {
+          sessionState.sceneContext = verified.document;
+        } else {
+          warnings.push(verified.warning ?? 'Embedded context failed verification.');
+        }
+      } catch (error) {
+        warnings.push(`Embedded context could not be read: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+  } else if (sessionState.sceneContext && !isSceneContextDocument(sessionState.sceneContext)) {
+    sessionState.sceneContext = null;
+    warnings.push('Embedded context failed validation and was ignored.');
+  }
 
   // Extract files from both legacy files/ directory and canonical root layout.
   // Training assets are returned separately and never treated as project files.
+  // `scene-context.json` is a reserved sibling entry, not a project file.
   const files = new Map<string, string>();
   const training = new Map<string, Blob>();
 
   for (const [filePath, file] of Object.entries(zip.files)) {
-    if (file.dir || filePath === 'manifest.json') continue;
+    if (file.dir || filePath === 'manifest.json' || filePath === SCENE_CONTEXT_PATH) continue;
 
     if (filePath.startsWith('training/')) {
       training.set(filePath, await file.async('blob'));
@@ -166,7 +202,7 @@ export const extractFilesFromZip = async (arrayBuffer: ArrayBuffer): Promise<{
     }
   }
 
-  return { sessionState, files, training };
+  return { sessionState, files, training, warnings };
 };
 
 /**

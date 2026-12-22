@@ -13,6 +13,7 @@ import type {
   RawUnit,
 } from './types';
 import { analyseRawHeights } from './heights';
+import { analyzeStackedShots, formatStackedShotWarning } from './stackedShots';
 
 /**
  * Raw survey parser.
@@ -855,6 +856,8 @@ const parseRw5 = (fileName: string, content: string, format: RawFormat): RawSurv
     observations.forEach(obs => {
       if (obs.elevation == null) return;
       if (Math.abs(obs.elevation) <= 1e-4 && Math.abs(medianZ) > 35) {
+        obs.rawElevation = obs.elevation;
+        obs.surfaceOutlier = true;
         obs.elevation = undefined;
         zeroElevationCleared += 1;
       } else if (nonZeroElevations.length >= 10 && Math.abs(obs.elevation - medianZ) > maxPlausibleDelta) {
@@ -862,8 +865,10 @@ const parseRw5 = (fileName: string, content: string, format: RawFormat): RawSurv
           code: 'elevation-outlier',
           severity: 'warning',
           recordIndex: obs.sourceRecordIndex,
-          message: `Point ${obs.pointNumber ?? obs.sequence} has outlier elevation ${obs.elevation.toFixed(2)} (site median ${medianZ.toFixed(2)}); held at datum to preserve 3D relief.`,
+          message: `Point ${obs.pointNumber ?? obs.sequence} has outlier elevation ${obs.elevation.toFixed(2)} (site median ${medianZ.toFixed(2)}); omitted from the default surface until you include it.`,
         });
+        obs.rawElevation = obs.elevation;
+        obs.surfaceOutlier = true;
         obs.elevation = undefined;
         blunderElevationCleared += 1;
       }
@@ -1183,6 +1188,19 @@ export const detectRawFormat = (fileName: string, content: string): RawFormat =>
   return 'generic';
 };
 
+const appendStackedShotWarnings = (survey: RawSurvey): RawSurvey => {
+  const report = analyzeStackedShots(survey.observations, survey.job.units, survey.setups);
+  report.clusters.forEach(cluster => {
+    survey.warnings.push({
+      code: 'stacked-shots',
+      severity: 'warning',
+      recordIndex: cluster.firstSourceRecordIndex,
+      message: formatStackedShotWarning(cluster),
+    });
+  });
+  return survey;
+};
+
 export const parseRawSurvey = (fileName: string, content: string): RawSurvey => {
   if (!content || !content.trim()) {
     return {
@@ -1202,11 +1220,14 @@ export const parseRawSurvey = (fileName: string, content: string): RawSurvey => 
   }
 
   const format = detectRawFormat(fileName, content);
-  if (format === 'gsi') return parseGsi(fileName, content);
-  if (format === 'legacy-raw' && !/(^|\n)\s*(JB|MO|SP|OC|BK|LS|SS|TR|GPS|BP|G0)\s*,/m.test(content.toUpperCase())) {
-    return parseLegacyPointDump(fileName, content);
+  let survey: RawSurvey;
+  if (format === 'gsi') survey = parseGsi(fileName, content);
+  else if (format === 'legacy-raw' && !/(^|\n)\s*(JB|MO|SP|OC|BK|LS|SS|TR|GPS|BP|G0)\s*,/m.test(content.toUpperCase())) {
+    survey = parseLegacyPointDump(fileName, content);
+  } else {
+    survey = parseRw5(fileName, content, format);
   }
-  return parseRw5(fileName, content, format);
+  return appendStackedShotWarnings(survey);
 };
 
 export const rawReplayUnitLabel = (unit: RawUnit): string => (

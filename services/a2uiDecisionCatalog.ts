@@ -269,6 +269,23 @@ export const A2UI_DECISION_CATALOG: readonly A2UIDecisionCatalogEntry[] = [
     regexSurface: 'data:text-editor',
   },
   {
+    id: 'surface:data:parcel-data',
+    label: 'Parcel Data',
+    family: 'data',
+    riskTier: 'safe',
+    description:
+      'Open the dedicated parcel-record dialog to review, edit, and export ownership, legal, value, tax, and sale data.',
+    examples: [
+      'show the parcel data',
+      'open the parcel records',
+      'edit this parcel',
+      'export the parcels',
+      'show the landowner list',
+    ],
+    keywords: ['parcel data', 'parcel records', 'landowner', 'tax roll', 'assessor', 'owner list'],
+    regexSurface: 'data:parcel-data',
+  },
+  {
     id: 'surface:data:spreadsheet',
     label: 'Spreadsheet',
     family: 'data',
@@ -408,6 +425,8 @@ export function regexIntentToCatalogId(
       return intent.chip ? `contour:${intent.chip}` : null;
     case 'point-list':
       return 'data:point-list';
+    case 'parcel-data':
+      return 'data:parcel-data';
     case 'point-editor':
       return 'data:point-editor';
     case 'text-editor':

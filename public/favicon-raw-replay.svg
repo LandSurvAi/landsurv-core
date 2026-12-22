@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Raw Replay">
+  <rect width="64" height="64" rx="14" fill="#07131d" />
+  <rect x="1" y="1" width="62" height="62" rx="13" fill="none" stroke="#22d3ee" stroke-opacity="0.28" stroke-width="1.5" />
+  <g transform="translate(8 8) scale(2)" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" color="#22d3ee">
+    <polygon points="9,0.4 15,0.4 12,2.9" fill="currentColor" stroke="none" />
+    <polygon points="1.1,7.1 1.1,12.7 5.1,9.9" fill="currentColor" stroke="none" />
+    <polygon points="22.9,7.1 22.9,12.7 18.9,9.9" fill="currentColor" stroke="none" />
+    <circle cx="12" cy="9.2" r="6.1" stroke-width="1.55" fill="currentColor" fill-opacity="0.11" />
+    <circle cx="12" cy="9.2" r="4.65" stroke-width="0.75" opacity="0.62" />
+    <path d="M7.4 5.5A6.1 6.1 0 0 1 12 3.1" stroke-width="0.65" opacity="0.5" />
+    <path d="M9.8 5.7L16.2 9.2L9.8 12.7V5.7Z" fill="currentColor" stroke="none" />
+    <path d="M8.7 14.4L10.4 16.3H13.6L15.3 14.4" stroke-width="1.05" />
+    <line x1="9.4" y1="16.35" x2="14.6" y2="16.35" stroke-width="1.2" />
+    <circle cx="12" cy="15.15" r="0.42" fill="currentColor" stroke="none" />
+    <line x1="10.8" y1="16.35" x2="10.8" y2="23.3" stroke-width="1.15" />
+    <line x1="13.2" y1="16.35" x2="13.2" y2="23.3" stroke-width="1.15" />
+    <path d="M10.85 17L13.15 17.55M10.85 17.7L13.15 18.25M10.85 18.4L13.15 18.95M10.85 20.5L13.15 21.05M10.85 21.2L13.15 21.75" stroke-width="0.6" opacity="0.72" />
+    <rect x="9.75" y="19" width="4.5" height="1" rx="0.18" fill="currentColor" stroke="none" fill-opacity="0.92" />
+    <line x1="9.9" y1="23.3" x2="14.1" y2="23.3" stroke-width="1.1" />
+  </g>
+</svg>

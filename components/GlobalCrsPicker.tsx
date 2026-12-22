@@ -8,6 +8,7 @@ import {
   suggestCrsForLocation,
   suggestCrsLocal,
 } from '../utils/crs/registry.ts';
+import { projectionCodeLabel } from '../utils/projectionHealth.ts';
 
 export interface GlobalCrsPickerProps {
   onSelect: (projection: ProjectionSetting, definition: CrsDefinition) => void;
@@ -172,7 +173,7 @@ const GlobalCrsPicker: React.FC<GlobalCrsPickerProps> = ({
       <div className="flex items-center justify-between gap-2 mb-2">
         <span className="text-xs font-semibold uppercase tracking-wider text-teal-400">Worldwide / EPSG</span>
         {currentEpsg ? (
-          <span className="text-[10px] font-mono text-gray-400 light-theme:text-gray-500">Current: EPSG:{currentEpsg}</span>
+          <span className="text-[10px] font-mono text-gray-400 light-theme:text-gray-500">Current: {projectionCodeLabel(currentEpsg)}</span>
         ) : null}
       </div>
 

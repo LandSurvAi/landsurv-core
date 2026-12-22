@@ -51,30 +51,29 @@ export const FolderIcon: React.FC<React.SVGProps<SVGSVGElement>> = (props) => (
     </svg>
 );
 
-// RAW File Crawler Agent Glyph — Robotic Total Station Theodolite on Tripod Emitting EDM Laser Vectors to a Survey Prism
+// Raw Replay Agent Glyph — Survey prism target on a threaded pole, with three inward arrowheads, a machined yoke and a plinth base
 export const BrainCircuitIcon: React.FC<React.SVGProps<SVGSVGElement>> = (props) => (
     <svg {...props} xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor">
-        {/* Total station alidade yoke & leveling tribrach base */}
-        <polyline points="4.5,14 4.5,6.5 11.5,6.5 11.5,14" strokeWidth="1.4" strokeLinejoin="miter" />
-        <rect x="3.5" y="14" width="9" height="1.8" strokeWidth="1.4" fill="currentColor" fillOpacity="0.2" />
-        {/* Optical EDM telescope barrel & objective lens */}
-        <rect x="5.8" y="8.2" width="4.4" height="3.6" strokeWidth="1.4" fill="currentColor" fillOpacity="0.15" />
-        <circle cx="8" cy="10" r="1" fill="currentColor" stroke="none" />
-        {/* Top GPS/radio telemetry handle */}
-        <polyline points="6,6.5 6,4.5 10,4.5 10,6.5" strokeWidth="1.2" strokeLinejoin="miter" />
-        {/* Heavy survey tripod legs */}
-        <line x1="5.2" y1="15.8" x2="2.5" y2="21.5" strokeWidth="1.5" strokeLinecap="square" />
-        <line x1="8" y1="15.8" x2="8" y2="21.5" strokeWidth="1.4" strokeLinecap="square" />
-        <line x1="10.8" y1="15.8" x2="13.5" y2="21.5" strokeWidth="1.5" strokeLinecap="square" />
-        {/* EDM laser measurement fan rays to target prism */}
-        <line x1="10.2" y1="9.2" x2="18.2" y2="5.2" strokeWidth="1.15" strokeDasharray="1.8 1.2" />
-        <line x1="10.2" y1="10" x2="18.2" y2="10" strokeWidth="1.2" />
-        <line x1="10.2" y1="10.8" x2="18.2" y2="15.5" strokeWidth="1.15" strokeDasharray="1.8 1.2" />
-        {/* Retro-reflective target prism & raw data nodes on right */}
-        <polygon points="19.5,2.5 22,5 19.5,7.5 17,5" strokeWidth="1.4" fill="currentColor" fillOpacity="0.22" strokeLinejoin="miter" />
-        <rect x="18.3" y="8.8" width="2.4" height="2.4" strokeWidth="1.3" />
-        <polygon points="19.5,13.5 21.8,17.2 17.2,17.2" strokeWidth="1.3" strokeLinejoin="miter" />
-        <line x1="19.5" y1="17.2" x2="19.5" y2="21.5" strokeWidth="1.2" />
+        {/* Prism-target arrowheads closing in from the top, left and right */}
+        <polygon points="9,0.4 15,0.4 12,2.9" fill="currentColor" stroke="none" />
+        <polygon points="1.1,7.1 1.1,12.7 5.1,9.9" fill="currentColor" stroke="none" />
+        <polygon points="22.9,7.1 22.9,12.7 18.9,9.9" fill="currentColor" stroke="none" />
+        {/* Prism housing with an inner bezel and fine cardinal index marks */}
+        <circle cx="12" cy="9.2" r="6.1" strokeWidth="1.55" fill="currentColor" fillOpacity="0.11" />
+        <circle cx="12" cy="9.2" r="4.65" strokeWidth="0.75" opacity="0.62" />
+        <path d="M7.4 5.5A6.1 6.1 0 0 1 12 3.1" strokeWidth="0.65" opacity="0.5" strokeLinecap="round" />
+        {/* Oversized play target */}
+        <path d="M9.8 5.7L16.2 9.2L9.8 12.7V5.7Z" fill="currentColor" stroke="none" strokeLinejoin="round" />
+        {/* Machined mounting yoke and collar */}
+        <path d="M8.7 14.4L10.4 16.3H13.6L15.3 14.4" strokeWidth="1.05" strokeLinejoin="miter" />
+        <line x1="9.4" y1="16.35" x2="14.6" y2="16.35" strokeWidth="1.2" strokeLinecap="square" />
+        <circle cx="12" cy="15.15" r="0.42" fill="currentColor" stroke="none" />
+        {/* Two-line pole with threaded shaft, a thin nut and a plinth foot */}
+        <line x1="10.8" y1="16.35" x2="10.8" y2="23.3" strokeWidth="1.15" strokeLinecap="square" />
+        <line x1="13.2" y1="16.35" x2="13.2" y2="23.3" strokeWidth="1.15" strokeLinecap="square" />
+        <path d="M10.85 17L13.15 17.55M10.85 17.7L13.15 18.25M10.85 18.4L13.15 18.95M10.85 20.5L13.15 21.05M10.85 21.2L13.15 21.75" strokeWidth="0.6" opacity="0.72" strokeLinecap="square" />
+        <rect x="9.75" y="19" width="4.5" height="1" rx="0.18" fill="currentColor" stroke="none" fillOpacity="0.92" />
+        <line x1="9.9" y1="23.3" x2="14.1" y2="23.3" strokeWidth="1.1" strokeLinecap="square" />
     </svg>
 );
 
@@ -113,6 +112,16 @@ export const DownloadIcon: React.FC<React.SVGProps<SVGSVGElement>> = (props) => 
     <path d="M12 2.8v11.6" strokeWidth="2.2" strokeLinecap="round" />
     <path d="M7.4 9.9L12 14.6l4.6-4.7" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
     <line x1="6" y1="18.4" x2="18" y2="18.4" strokeWidth="0.9" strokeLinecap="round" opacity="0.35" />
+  </svg>
+);
+
+// Precision Report Print Glyph — paper sheet feeding through a printer chassis
+export const PrinterIcon: React.FC<React.SVGProps<SVGSVGElement>> = (props) => (
+  <svg {...props} xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={2} stroke="currentColor">
+    <path d="M7 9.2V3.6h10v5.6" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" />
+    <rect x="3" y="9.2" width="18" height="7.2" rx="1.2" strokeWidth={2} strokeLinejoin="round" />
+    <path d="M7 14.4h10v6H7z" strokeWidth={2} strokeLinejoin="round" />
+    <circle cx="17.4" cy="11.7" r="0.9" fill="currentColor" stroke="none" />
   </svg>
 );
 

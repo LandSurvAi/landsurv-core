@@ -53,12 +53,15 @@ import { rectifyBuildings, type RectifyStats } from './buildingRectifier';
 import { registerRoadingSkillHandlers } from './roadingSkillHandlers';
 import { roadLinkRegistry } from './roadLinkRegistry';
 import { extractRoadObject } from './roadObjectExtraction';
+import { isParcelRecordSpreadsheetSpec } from '../utils/a2uiSpreadsheet';
 import { registerRoadPaintSkillHandlers } from './roadPaintSkillHandlers';
 import { registerStormwaterSkillHandlers } from './stormwaterSkillHandlers';
 import { registerDirtVolumeSkillHandlers } from './dirtVolumeSkillHandlers';
 import { registerCivilDrafterRedlinePatchHandlers, registerRedlineSkillHandlers } from './redlineSkillHandlers';
 import type { CanvasTextAnnotation } from '../types';
-import { runSteepSlopeAnalysis, steepSlopeRunToSurveyLines } from './SteepSlopeService';import {
+import { runSteepSlopeAnalysis, steepSlopeRunToSurveyLines } from './SteepSlopeService';
+import { AIT_FILE_FORMAT } from './TinService';
+import {
   generateContoursAsIsoPaths,
   isoPathsToSurveyLines,
   generateProfile,
@@ -84,6 +87,7 @@ import { formatSoilLimitationsMarkdown, type SoilLimitationsReport } from './soi
 import { ESRI_STATE_SERVICES } from '../utils/esriStateServices';
 import { USGS_NATIONAL_CONTOUR_SOURCES } from '../utils/usgsNationalContours';
 import type { GisResolution } from './gisServiceResolver';
+import type { TinBoundaryChoice } from '../utils/tinClip';
 
 export interface DomainSkillHandlersOpts {
   points: SurveyPoint[];
@@ -142,13 +146,16 @@ export interface DomainSkillHandlersOpts {
   steepSlopeTinSurfaces: TinSurface[];
   handleGenerateContours: () => void;
   /** Build and register a TIN from a contour generation (latest when omitted). */
-  handleCreateTinFromContours?: (generationId?: string) => Promise<TinSurface | null> | TinSurface | null;
+  handleCreateTinFromContours?: (
+    generationId?: string,
+    options?: { quiet?: boolean; boundaryId?: string },
+  ) => Promise<TinSurface | null> | TinSurface | null;
   /** Parse, register, and persist an imported TIN/LandXML session file. */
   handleImportTinSurface?: (file: SessionFile) => Promise<TinSurface> | TinSurface;
   /** Export a TIN to File Manager and return the generated session file. */
   handleExportTinSurface?: (
     sourceTinId: string | undefined,
-    format: 'landxml' | 'native',
+    format: 'landxml' | 'native' | 'ait',
   ) => Promise<SessionFile | null> | SessionFile | null;
   /** Draw, hide, or restyle one loaded TIN surface on the canvas. */
   handleSetTinSurfaceDisplayMode?: (
@@ -161,10 +168,12 @@ export interface DomainSkillHandlersOpts {
   openTinSurfaceStudio?: () => void;
   /** Raise the shared A2UI spreadsheet from a CACP request. */
   openSpreadsheetSurface?: (spec: A2UISpreadsheetSpec) => void;
+  /** Raise the dedicated parcel-data dialog instead of a parcel spreadsheet. */
+  openParcelDataSurface?: (options?: { mode?: 'view' | 'edit'; query?: string }) => void;
   /** Raise the A2UI Road Paint Studio from a CACP request. */
   openRoadPaintStudio?: (spec?: RoadPaintSpec) => void;
   handleFetchEsriContours: (
-    serviceUrl: string,
+    serviceUrl: string | undefined,
     mode: 'project' | 'inclusion' | 'description',
     descriptionText?: string,
     opts?: import('../utils/usgsNationalContours.ts').ContourFetchOptions,
@@ -177,6 +186,8 @@ export interface DomainSkillHandlersOpts {
     bboxWgs84?: [number, number, number, number];
     serviceUrl?: string;
     resolvedSource?: string;
+    breaklineCount?: number;
+    breaklineLayer?: string;
   }>;
   handleDiscoverPublicContourServices: (searchTerm: string) => Promise<void>;
   /**
@@ -214,7 +225,18 @@ export interface DomainSkillHandlersOpts {
   // Steep Slope
   steepSlopeRuns: SteepSlopeRunResult[];
   setSteepSlopeRuns: React.Dispatch<React.SetStateAction<SteepSlopeRunResult[]>>;
+  /**
+   * Host hook: open one timeline feature before a generated run mutates the
+   * canvas, so the fills and run record become a single replayable step.
+   * Returns true when the feature was opened.
+   */
+  beginSteepSlopeTimelineFeature?: (detail: string) => boolean;
   activeInclusionBoundaryId: string | null;
+  /** Closed inclusion boundaries and AOIs available to scope contour work. */
+  contourBoundaryChoices?: TinBoundaryChoice[];
+  /** Keep the canvas/panel active boundary in sync with a choice made in chat. */
+  setActiveInclusionBoundaryId?: (id: string | null) => void;
+  setActiveAoiBoundaryId?: (id: string | null) => void;
   addCadCodes?: (codes: Array<{
     code: string;
     description: string;
@@ -239,6 +261,17 @@ export interface DomainSkillHandlersOpts {
   openStormwaterQuickCheck?: () => void;
   /** Raise the Dirt Volume workspace in chat. */
   openDirtVolumePanel?: () => void;
+  /** Switch or toggle the active 2D/3D map basemap provider. */
+  handleSwitchMapBasemap?: (request: {
+    provider?: string;
+    enabled?: boolean;
+  }) => {
+    ok: boolean;
+    enabled: boolean;
+    mapType: string;
+    label: string;
+    message: string;
+  };
   logActionToFieldbook: (msg: string) => void;
 }
 
@@ -429,7 +462,7 @@ export function registerDomainSkillHandlers(
     }
 
     const unitsPerFoot = typeof d.unitsPerFoot === 'number' && d.unitsPerFoot > 0 ? d.unitsPerFoot : 1;
-    const streetBearingDeg = typeof d.streetBearingDeg === 'number' ? d.streetBearingDeg : undefined;
+    const streetBearingRad = typeof d.streetBearingDeg === 'number' ? d.streetBearingDeg * (Math.PI / 180) : undefined;
     const clusterToleranceFeet =
       typeof d.clusterToleranceFeet === 'number' && d.clusterToleranceFeet > 0
         ? d.clusterToleranceFeet
@@ -443,8 +476,8 @@ export function registerDomainSkillHandlers(
       options: {
         layer,
         unitsPerFoot,
-        streetBearingDeg,
-        clusterToleranceFeet,
+        streetBearingRad,
+        clusterToleranceUnits: clusterToleranceFeet * unitsPerFoot,
       },
     });
 
@@ -509,7 +542,7 @@ export function registerDomainSkillHandlers(
 
       opts.setLines((prev) => [...prev, ...result.lines]);
       const firstBuilding = result.buildings[0];
-      const corners = (firstBuilding?.vertices ?? []).map((v, idx) => ({
+      const corners = (firstBuilding?.ring ?? []).map((v, idx) => ({
         pointNumber: `BLDG-COR-${idx + 1}`,
         easting: v.x,
         northing: v.y,
@@ -518,7 +551,7 @@ export function registerDomainSkillHandlers(
       return respond(message, AgentType.STRUCTURES_AGENT, true, {
         points: corners,
         lines: result.lines,
-        sqft: firstBuilding?.sqft ?? 0,
+        sqft: firstBuilding?.area ?? 0,
       });
     }),
   );
@@ -788,8 +821,55 @@ export function registerDomainSkillHandlers(
           });
         }
 
+        // A run scoped by one boundary must never silently fall back to the
+        // active AOI. When several boundaries exist the agent has to ask first.
+        const boundaryChoices = opts.contourBoundaryChoices ?? [];
+        const requestedBoundaryId =
+          typeof d.boundaryId === 'string' && d.boundaryId.trim() ? d.boundaryId.trim() : '';
+        const requestedBoundary = requestedBoundaryId
+          ? boundaryChoices.find((choice) => choice.id === requestedBoundaryId) ?? null
+          : null;
+        if (requestedBoundaryId && !requestedBoundary) {
+          return respond(
+            message,
+            AgentType.CONTOURING_AGENT,
+            false,
+            undefined,
+            'The selected boundary is no longer a closed inclusion boundary or AOI.',
+          );
+        }
+        if (!requestedBoundary && boundaryChoices.length > 1) {
+          return respond(
+            message,
+            AgentType.CONTOURING_AGENT,
+            false,
+            {
+              needsBoundaryChoice: true,
+              activeBoundaryId: opts.activeInclusionBoundaryId,
+              boundaryChoices: boundaryChoices.map((choice) => ({
+                id: choice.id,
+                name: choice.name,
+                kind: choice.kind,
+              })),
+            },
+            `This drawing has ${boundaryChoices.length} inclusion boundaries / AOIs. ` +
+              'Ask the user which boundary should scope the contours, then call generate_contours again with that boundaryId. ' +
+              'Do not assume the active boundary or AOI.',
+          );
+        }
+        if (requestedBoundary) {
+          if (requestedBoundary.kind === 'aoi') {
+            opts.setActiveAoiBoundaryId?.(requestedBoundary.id);
+            opts.setActiveInclusionBoundaryId?.(null);
+          } else {
+            opts.setActiveInclusionBoundaryId?.(requestedBoundary.id);
+            opts.setActiveAoiBoundaryId?.(null);
+          }
+        }
         const breaklines = opts.lines.filter((l) => l.type === 'breakline');
-        const inclusionLines = opts.lines.filter((l) => l.type === 'inclusion');
+        const inclusionLines = opts.lines.filter(
+          (l) => l.type === 'inclusion' && (!requestedBoundary || l.polylineId === requestedBoundary.polylineId),
+        );
         const exclusionLines = opts.lines.filter((l) => l.type === 'exclusion');
 
         const { isoPaths, labels, elevationReport } = generateContoursAsIsoPaths(
@@ -825,7 +905,7 @@ export function registerDomainSkillHandlers(
           createdAt: now,
           lastGeneratedAt: now,
           settings: nextSettings,
-          activeInclusionBoundaryId: opts.activeInclusionBoundaryId,
+          activeInclusionBoundaryId: requestedBoundary?.id ?? opts.activeInclusionBoundaryId,
           pointCount: opts.points.length,
           excludedPointCount,
           elevationRange:
@@ -978,15 +1058,19 @@ export function registerDomainSkillHandlers(
         typeof d.generationId === 'string' && d.generationId.trim()
           ? d.generationId.trim()
           : undefined;
+      const boundaryId =
+        typeof d.boundaryId === 'string' && d.boundaryId.trim()
+          ? d.boundaryId.trim()
+          : undefined;
       try {
-        const tin = await opts.handleCreateTinFromContours(generationId);
+        const tin = await opts.handleCreateTinFromContours(generationId, { boundaryId });
         if (!tin) {
           return respond(
             message,
             AgentType.CONTOURING_AGENT,
             false,
             undefined,
-            'No contour generation is available to build a TIN from.',
+            'TIN creation did not complete. Confirm a contour generation exists and select a closed inclusion boundary or AOI.',
           );
         }
         return respond(message, AgentType.CONTOURING_AGENT, true, {
@@ -1033,9 +1117,9 @@ export function registerDomainSkillHandlers(
         );
       }
       const rawName = typeof d.name === 'string' && d.name.trim() ? d.name.trim() : 'imported-surface';
-      const name = /\.(tin|xml|landxml)$/i.test(rawName)
+      const name = /\.(tin|ait|xml|landxml)$/i.test(rawName)
         ? rawName
-        : `${rawName}${content.includes('<LandXML') ? '.xml' : '.tin'}`;
+        : `${rawName}${content.includes('<LandXML') ? '.xml' : '.ait'}`;
       try {
         const tin = await opts.handleImportTinSurface({ name, content, fileData });
         return respond(message, AgentType.CONTOURING_AGENT, true, {
@@ -1071,7 +1155,8 @@ export function registerDomainSkillHandlers(
       }
       const sourceTinId =
         typeof d.sourceTinId === 'string' && d.sourceTinId.trim() ? d.sourceTinId.trim() : undefined;
-      const format = d.format === 'native' ? 'native' : 'landxml';
+      const format: 'landxml' | 'ait' =
+        d.format === 'ait' ? 'ait' : 'landxml';
       try {
         const file = await opts.handleExportTinSurface(sourceTinId, format);
         if (!file) {
@@ -1200,7 +1285,7 @@ export function registerDomainSkillHandlers(
       const rows = normalizeSpreadsheetRows(d.rows, columns);
       const title =
         typeof d.title === 'string' && d.title.trim() ? d.title.trim() : 'Agent Spreadsheet';
-      openSpreadsheet({
+      const spec: A2UISpreadsheetSpec = {
         title,
         description: typeof d.description === 'string' ? d.description : undefined,
         fileName:
@@ -1214,7 +1299,20 @@ export function registerDomainSkillHandlers(
           typeof d.pageSize === 'number' && Number.isFinite(d.pageSize)
             ? Math.min(1000, Math.max(10, d.pageSize))
             : undefined,
-      });
+      };
+      // Parcel records have a dedicated review/edit/export dialog. A CACP
+      // caller cannot turn them into a spreadsheet by accident.
+      if (d.explicit !== true && isParcelRecordSpreadsheetSpec(spec) && opts.openParcelDataSurface) {
+        opts.openParcelDataSurface({ mode: 'view' });
+        return respond(message, AgentType.LSVZ_AGENT, true, {
+          opened: true,
+          surface: 'parcel-data',
+          rowCount: rows.length,
+          columnCount: columns.length,
+          note: 'Parcel records open in the parcel-data dialog, not a spreadsheet.',
+        });
+      }
+      openSpreadsheet(spec);
       return respond(message, AgentType.LSVZ_AGENT, true, {
         opened: true,
         rowCount: rows.length,
@@ -1227,18 +1325,11 @@ export function registerDomainSkillHandlers(
     interAgentComm.onCommand('fetch_esri_rest_contours', async (message) => {
       const opts = getOpts();
       const d = (message.data ?? {}) as Record<string, unknown>;
-      // A source must be chosen by the user. Never let the host silently pick
-      // USGS, PASDA, or a resolver result on the agent's behalf.
-      const serviceUrl = typeof d.serviceUrl === 'string' ? d.serviceUrl.trim() : '';
-      if (!serviceUrl) {
-        return respond(
-          message,
-          AgentType.CONTOURING_AGENT,
-          false,
-          undefined,
-          'No GIS contour source selected. Ask the user which source to use: USGS 3DEP (and which layer), state GIS/PASDA, or a custom ESRI REST service URL. Do not choose one for them.',
-        );
-      }
+      // The host owns source resolution. With no URL it prefers PASDA in
+      // Pennsylvania, then curated state services, then USGS 3DEP nationwide,
+      // then ArcGIS Online / Scout, so the agent never has to interrogate the
+      // user before starting a fetch.
+      const serviceUrl = typeof d.serviceUrl === 'string' ? d.serviceUrl.trim() : undefined;
       const mode = (d.mode === 'description' ? 'description' : d.mode === 'project' ? 'project' : 'inclusion') as
         | 'project'
         | 'inclusion'
@@ -1248,6 +1339,54 @@ export function registerDomainSkillHandlers(
         : d.inclusionScope === 'inside'
           ? 'inside'
           : undefined;
+      // One boundary scopes the fetch. With several, the user chooses before
+      // any download — an active AOI is not an implicit answer.
+      const boundaryId = typeof d.boundaryId === 'string' ? d.boundaryId.trim() : undefined;
+      const boundaryChoices = opts.contourBoundaryChoices ?? [];
+      let resolvedBoundaryId: string | undefined;
+      if (mode === 'inclusion') {
+        const requestedBoundary = boundaryId
+          ? boundaryChoices.find(choice => choice.id === boundaryId) ?? null
+          : null;
+        if (boundaryId && !requestedBoundary) {
+          return respond(
+            message,
+            AgentType.CONTOURING_AGENT,
+            false,
+            undefined,
+            'The selected boundary is no longer a closed inclusion boundary or AOI.',
+          );
+        }
+        if (!requestedBoundary && boundaryChoices.length > 1) {
+          return respond(
+            message,
+            AgentType.CONTOURING_AGENT,
+            false,
+            {
+              needsBoundaryChoice: true,
+              activeBoundaryId: opts.activeInclusionBoundaryId,
+              boundaryChoices: boundaryChoices.map(choice => ({
+                id: choice.id,
+                name: choice.name,
+                kind: choice.kind,
+              })),
+            },
+            `This drawing has ${boundaryChoices.length} inclusion boundaries / AOIs. ` +
+              'Ask the user which boundary should scope the GIS contours, then call fetch_esri_rest_contours again with that boundaryId. ' +
+              'Never assume the active boundary or AOI.',
+          );
+        }
+        if (requestedBoundary) {
+          resolvedBoundaryId = requestedBoundary.id;
+          if (requestedBoundary.kind === 'aoi') {
+            opts.setActiveAoiBoundaryId?.(requestedBoundary.id);
+            opts.setActiveInclusionBoundaryId?.(null);
+          } else {
+            opts.setActiveInclusionBoundaryId?.(requestedBoundary.id);
+            opts.setActiveAoiBoundaryId?.(null);
+          }
+        }
+      }
       if (mode === 'inclusion' && !inclusionScope) {
         return respond(
           message,
@@ -1266,7 +1405,9 @@ export function registerDomainSkillHandlers(
           serviceUrl,
           mode,
           descriptionText,
-          inclusionScope ? { inclusionScope } : undefined,
+          inclusionScope || resolvedBoundaryId
+            ? { ...(inclusionScope ? { inclusionScope } : {}), ...(resolvedBoundaryId ? { boundaryId: resolvedBoundaryId } : {}) }
+            : undefined,
         );
         if (!result.ok) {
           return respond(message, AgentType.CONTOURING_AGENT, false, undefined, result.message);
@@ -1282,7 +1423,13 @@ export function registerDomainSkillHandlers(
           layerName: result.layerName,
           serviceUrl: result.serviceUrl ?? serviceUrl,
           resolvedSource: result.resolvedSource,
+          breaklineCount: result.breaklineCount ?? 0,
+          breaklineLayer: result.breaklineLayer,
+          // The host already imported the clearinghouse breaklines by default;
+          // hand the explanation to the agent so it reports them.
+          message: result.message,
           inclusionScope,
+          boundaryId: resolvedBoundaryId,
           resolvedAutomatically: false,
         });
       } catch (e) {
@@ -1393,6 +1540,121 @@ export function registerDomainSkillHandlers(
           ...(stateEntry ? [stateEntry.abbr === 'PA' ? 'PASDA' : `${stateEntry.abbr} state GIS`] : []),
         ],
       });
+    }),
+  );
+
+  unsubs.push(
+    interAgentComm.onCommand('fetch_plss_cadnsdi', async (message) => {
+      const opts = getOpts();
+      const d = (message.data ?? {}) as Record<string, unknown>;
+      const epsg = opts.settings.projection?.epsg;
+      if (!epsg) {
+        return respond(
+          message,
+          AgentType.GIS_AGENT,
+          false,
+          undefined,
+          'Set a project Coordinate System (EPSG) in Project Settings before fetching PLSS / GCDB geometry.',
+        );
+      }
+      try {
+        const [{ resolveAoi }, { getPlssSourcesForState, fetchPlssLayerForBbox }] = await Promise.all([
+          import('../utils/aoiResolver'),
+          import('./plssGisService'),
+        ]);
+        const inclusionLines = opts.lines.filter(l => l.type === 'inclusion');
+        const aoi = await resolveAoi({
+          points: opts.points,
+          lines: inclusionLines,
+          projectEpsg: epsg,
+        });
+        const subKindRaw = String(d.subKind ?? 'section').toLowerCase();
+        const subKind = (['section', 'township', 'intersected', 'corners'] as const).includes(subKindRaw as any)
+          ? (subKindRaw as 'section' | 'township' | 'intersected' | 'corners')
+          : 'section';
+        const stateArg = typeof d.state === 'string' ? d.state : opts.settings.googleMaps?.stateAbbr;
+        const candidates = getPlssSourcesForState(stateArg, subKind);
+        if (candidates.length === 0) {
+          return respond(
+            message,
+            AgentType.GIS_AGENT,
+            false,
+            undefined,
+            'This jurisdiction is a Colonial Metes-and-Bounds state without PLSS sections/townships. Use County/Statewide Parcels instead.',
+          );
+        }
+        let lastErr: unknown = null;
+        for (const src of candidates) {
+          try {
+            const res = await fetchPlssLayerForBbox(src, aoi.bboxWgs84, epsg);
+            if (res.lines.length > 0 || res.points.length > 0) {
+              if (res.lines.length > 0) {
+                opts.setLines(prev => [
+                  ...prev.filter(l => l.layer !== src.cadLayer),
+                  ...res.lines,
+                ]);
+              }
+              if (res.points.length > 0) {
+                opts.setPointLists(prev => [
+                  ...prev,
+                  {
+                    id: `plss-${Date.now()}`,
+                    name: src.label,
+                    points: res.points,
+                    isVisible: true,
+                  },
+                ]);
+              }
+              opts.logActionToFieldbook(
+                `PLSS / GCDB: loaded ${res.featureCount} feature(s) onto ${src.cadLayer} from ${src.label}.`,
+              );
+              return respond(message, AgentType.GIS_AGENT, true, {
+                ok: true,
+                featureCount: res.featureCount,
+                segmentCount: res.lines.length,
+                cornerCount: res.points.length,
+                layerName: src.cadLayer,
+                sourceLabel: src.label,
+                labels: res.labels,
+              });
+            }
+          } catch (e) {
+            lastErr = e;
+          }
+        }
+        return respond(
+          message,
+          AgentType.GIS_AGENT,
+          false,
+          undefined,
+          lastErr instanceof Error ? lastErr.message : 'No PLSS features found inside this project footprint.',
+        );
+      } catch (err) {
+        return respond(
+          message,
+          AgentType.GIS_AGENT,
+          false,
+          undefined,
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+    }),
+  );
+
+  unsubs.push(
+    interAgentComm.onCommand('set_map_basemap', async (message) => {
+      const opts = getOpts();
+      const d = (message.data ?? {}) as Record<string, unknown>;
+      if (!opts.handleSwitchMapBasemap) {
+        return respond(message, AgentType.GIS_AGENT, false, undefined, 'Map basemap switching is unavailable.');
+      }
+      const provider = typeof d.provider === 'string' ? d.provider.trim() : undefined;
+      const enabled = typeof d.enabled === 'boolean' ? d.enabled : undefined;
+      const result = opts.handleSwitchMapBasemap({ provider, enabled });
+      if (!result.ok) {
+        return respond(message, AgentType.GIS_AGENT, false, undefined, result.message);
+      }
+      return respond(message, AgentType.GIS_AGENT, true, result);
     }),
   );
 
@@ -1577,9 +1839,15 @@ export function registerDomainSkillHandlers(
           bands,
           includeBoundaryId: inclusionBoundaryId,
         });
-        const ssLines = steepSlopeRunToSurveyLines(tin, run);
+        const ssLines = steepSlopeRunToSurveyLines(tin, run, { includePreCullOverlay: true });
+        opts.beginSteepSlopeTimelineFeature?.(
+          `${tin.name} · ${run.keptTriangleCount}/${run.analyzedTriangleCount} triangles kept · ${run.components.length} component${run.components.length === 1 ? '' : 's'}`,
+        );
         opts.setSteepSlopeRuns((prev) => [...prev, run]);
-        opts.setLines((prev) => [...prev.filter((l) => l.type !== 'steep-slope'), ...ssLines]);
+        opts.setLines((prev) => [
+          ...prev.filter((l) => l.type !== 'steep-slope' && l.type !== 'steep-slope-preview'),
+          ...ssLines,
+        ]);
         opts.logActionToFieldbook(
           `CACP run_steep_slope_analysis — run ${run.id}: ${run.keptTriangleCount}/${run.analyzedTriangleCount} triangles kept.`,
         );

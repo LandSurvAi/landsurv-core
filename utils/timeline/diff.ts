@@ -11,7 +11,14 @@
 // replay moving while making the limitation visible instead of silently
 // rewriting upstream work.
 
-import type { PointList, SurveyLine, Centerline, ContourLabel, BoundaryFile } from '../../types';
+import type {
+  PointList,
+  SurveyLine,
+  Centerline,
+  ContourLabel,
+  BoundaryFile,
+  SteepSlopeRunResult,
+} from '../../types';
 import type {
   TimelineDelta,
   TimelineFeatureError,
@@ -47,7 +54,10 @@ export function entityDigest(value: unknown): string {
 }
 
 export function cloneTimelineSnapshot(snapshot: TimelineSnapshot): TimelineSnapshot {
-  return JSON.parse(JSON.stringify(snapshot)) as TimelineSnapshot;
+  const cloned = JSON.parse(JSON.stringify(snapshot)) as TimelineSnapshot;
+  // Older saved documents predate steep-slope runs in the snapshot.
+  if (!Array.isArray(cloned.steepSlopeRuns)) cloned.steepSlopeRuns = [];
+  return cloned;
 }
 
 export function snapshotFromCanvas(
@@ -56,8 +66,9 @@ export function snapshotFromCanvas(
   centerlines: Centerline[],
   contourLabels: ContourLabel[],
   boundaryFiles: BoundaryFile[] = [],
+  steepSlopeRuns: SteepSlopeRunResult[] = [],
 ): TimelineSnapshot {
-  return { pointLists, lines, centerlines, contourLabels, boundaryFiles };
+  return { pointLists, lines, centerlines, contourLabels, boundaryFiles, steepSlopeRuns };
 }
 
 /** Stable key for a line, including anonymous lines without an id. */
@@ -333,6 +344,44 @@ export function diffSnapshots(before: TimelineSnapshot, after: TimelineSnapshot)
     }
   });
 
+  // --- steep-slope runs ------------------------------------------------------
+  // Runs are large (every analyzed triangle), so an unchanged reference is
+  // skipped before any digesting happens.
+  const beforeRuns = new Map(
+    (before.steepSlopeRuns ?? []).map((run, index) => [run.id, { run, index }]),
+  );
+  const afterRuns = after.steepSlopeRuns ?? [];
+  const afterRunIds = new Set(afterRuns.map(run => run.id));
+  afterRuns.forEach((run, index) => {
+    const prior = beforeRuns.get(run.id);
+    if (!prior) {
+      deltas.push({ kind: 'steep-slope-run', action: 'add', id: run.id, index, value: run });
+      return;
+    }
+    if (prior.run === run) return;
+    if (stableStringify(prior.run) !== stableStringify(run)) {
+      deltas.push({
+        kind: 'steep-slope-run',
+        action: 'update',
+        id: run.id,
+        index,
+        value: run,
+        beforeDigest: entityDigest(prior.run),
+      });
+    }
+  });
+  (before.steepSlopeRuns ?? []).forEach(run => {
+    if (!afterRunIds.has(run.id)) {
+      deltas.push({
+        kind: 'steep-slope-run',
+        action: 'remove',
+        id: run.id,
+        value: run,
+        beforeDigest: entityDigest(run),
+      });
+    }
+  });
+
   return deltas;
 }
 
@@ -585,6 +634,38 @@ export function applyDeltas(
         diverged = true;
       }
       snapshot.contourLabels[labelIndex] = value;
+      continue;
+    }
+
+    if (delta.kind === 'steep-slope-run') {
+      const runIndex = snapshot.steepSlopeRuns.findIndex(run => run.id === delta.id);
+      if (delta.action === 'add') {
+        const value = delta.value as SteepSlopeRunResult | undefined;
+        if (!value || typeof value !== 'object') {
+          return invalidDelta(`Steep-slope run add "${delta.id}" has no valid value.`, deltaIndex, snapshot);
+        }
+        if (runIndex >= 0) {
+          snapshot.steepSlopeRuns[runIndex] = value;
+        } else {
+          insertAt(snapshot.steepSlopeRuns, delta.index, value);
+        }
+        continue;
+      }
+      if (runIndex < 0) {
+        return missingEntity(`Steep-slope run "${delta.id}" does not exist.`, deltaIndex, snapshot);
+      }
+      if (delta.action === 'remove') {
+        snapshot.steepSlopeRuns.splice(runIndex, 1);
+        continue;
+      }
+      const value = delta.value as SteepSlopeRunResult | undefined;
+      if (!value || typeof value !== 'object') {
+        return invalidDelta(`Steep-slope run update "${delta.id}" has no valid value.`, deltaIndex, snapshot);
+      }
+      if (delta.beforeDigest && entityDigest(snapshot.steepSlopeRuns[runIndex]) !== delta.beforeDigest) {
+        diverged = true;
+      }
+      snapshot.steepSlopeRuns[runIndex] = value;
       continue;
     }
 

@@ -20,6 +20,7 @@ import type {
 } from '../types.ts';
 import { areaSquareUnits } from '../utils/areaGeometry.ts';
 import { extractBoundaryFileLoop } from '../utils/hatchBoundaryTracer.ts';
+import { buildInclusionRings, resolveInclusionSegments } from '../utils/inclusionBoundary.ts';
 import type { SoilReportRow } from './femaReportPdf.ts';
 import {
   SOIL_LIMITATION_RESOLUTIONS,
@@ -139,82 +140,16 @@ function multiPolygonArea(polygons: number[][][][]): number {
   return total;
 }
 
-function pointsCoincide(
-  a: { x: number; y: number },
-  b: { x: number; y: number },
-): boolean {
-  return Math.hypot(a.x - b.x, a.y - b.y) <= CLOSE_TOLERANCE;
-}
-
 /** Stitch inclusion line segments into closed boundary loops. */
 export function buildInclusionBoundaryLoops(
   lines: SurveyLine[],
   points: SurveyPoint[],
   polylineId?: string | null,
 ): HatchBoundaryLoop[] {
-  const pointMap = new Map(points.map(point => [point.pointNumber, point]));
-  const segments: Array<{
-    a: { x: number; y: number };
-    b: { x: number; y: number };
-  }> = [];
-
-  for (const line of lines) {
-    if (line.type !== 'inclusion') continue;
-    if (polylineId && line.polylineId !== polylineId) continue;
-    const pointA = line.fromPt
-      ? { x: line.fromPt.x, y: line.fromPt.y }
-      : pointMap.has(line.from)
-        ? { x: pointMap.get(line.from)!.easting, y: pointMap.get(line.from)!.northing }
-        : null;
-    const pointB = line.toPt
-      ? { x: line.toPt.x, y: line.toPt.y }
-      : pointMap.has(line.to)
-        ? { x: pointMap.get(line.to)!.easting, y: pointMap.get(line.to)!.northing }
-        : null;
-    if (pointA && pointB && Number.isFinite(pointA.x) && Number.isFinite(pointA.y)
-      && Number.isFinite(pointB.x) && Number.isFinite(pointB.y)) {
-      segments.push({ a: pointA, b: pointB });
-    }
-  }
-
-  const used = new Set<number>();
-  const loops: HatchBoundaryLoop[] = [];
-  for (let start = 0; start < segments.length; start++) {
-    if (used.has(start)) continue;
-    const first = segments[start];
-    used.add(start);
-    const vertices = [first.a, first.b];
-
-    for (let guard = 0; guard < segments.length + 2; guard++) {
-      const tail = vertices[vertices.length - 1];
-      if (vertices.length >= 3 && pointsCoincide(tail, vertices[0])) {
-        vertices.pop();
-        break;
-      }
-      let nextIndex = -1;
-      let nextPoint: { x: number; y: number } | null = null;
-      for (let index = 0; index < segments.length; index++) {
-        if (used.has(index)) continue;
-        const segment = segments[index];
-        if (pointsCoincide(segment.a, tail)) {
-          nextIndex = index;
-          nextPoint = segment.b;
-          break;
-        }
-        if (pointsCoincide(segment.b, tail)) {
-          nextIndex = index;
-          nextPoint = segment.a;
-          break;
-        }
-      }
-      if (nextIndex < 0 || !nextPoint) break;
-      used.add(nextIndex);
-      vertices.push(nextPoint);
-    }
-
-    if (vertices.length >= 3) loops.push({ vertices });
-  }
-  return loops;
+  const segments = resolveInclusionSegments(lines, points, polylineId);
+  return buildInclusionRings(segments, CLOSE_TOLERANCE).map(ring => ({
+    vertices: ring.vertices.map(vertex => ({ x: vertex.x, y: vertex.y })),
+  }));
 }
 
 /**

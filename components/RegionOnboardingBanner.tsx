@@ -11,17 +11,12 @@ import { trackGrowthEvent } from '../utils/analytics.ts';
 
 const DISMISS_KEY = 'landsurv_region_banner_dismissed_v1';
 
-interface RegionOnboardingBannerProps {
-  /** Opens the bundled UAE student sample with metric units and EPSG:3997. */
-  onOpenUaeSample?: () => void;
-}
-
 /**
- * First-run offer for Gulf visitors. It is deliberately opt-in: this component
+ * First-run offer for Saudi visitors. It is deliberately opt-in: this component
  * never mutates settings until the user clicks, and it only appears while the
  * project has no projection yet. Applying is reversible from the same card.
  */
-const RegionOnboardingBanner: React.FC<RegionOnboardingBannerProps> = ({ onOpenUaeSample }) => {
+const RegionOnboardingBanner: React.FC = () => {
   const { settings, setSettings } = useSettings();
   const detection = useMemo(() => detectBrowserRegion(), []);
   const config = getRegionConfig(detection.region);
@@ -123,13 +118,6 @@ const RegionOnboardingBanner: React.FC<RegionOnboardingBannerProps> = ({ onOpenU
     trackGrowthEvent('region_preset_undone', { region: detection.region });
   };
 
-  const openSample = () => {
-    trackGrowthEvent('region_sample_opened', { region: detection.region });
-    onOpenUaeSample?.();
-  };
-
-  const isUae = detection.region === 'AE';
-
   if (applied) {
     return (
       <div
@@ -148,15 +136,6 @@ const RegionOnboardingBanner: React.FC<RegionOnboardingBannerProps> = ({ onOpenU
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            {isUae && onOpenUaeSample && (
-              <button
-                type="button"
-                onClick={openSample}
-                className="rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-emerald-500"
-              >
-                Open UAE sample project
-              </button>
-            )}
             {!applied.epsg && preset && (
               <button
                 type="button"
@@ -200,11 +179,10 @@ const RegionOnboardingBanner: React.FC<RegionOnboardingBannerProps> = ({ onOpenU
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div className="min-w-0">
           <p className="text-sm font-semibold text-emerald-300 light-theme:text-emerald-800">
-            {isUae ? 'Working in the UAE?' : 'Working in Saudi Arabia?'}
+            Working in Saudi Arabia?
           </p>
           <p className="mt-0.5 text-xs leading-relaxed text-gray-400 light-theme:text-gray-600">
-            Start new projects in metres{isUae ? ' with prices in AED' : ''}. Existing projects are never changed.
-            {isUae ? ' AED prices include 5% VAT.' : ''}
+            Start new projects in metres. Existing projects are never changed.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -224,15 +202,6 @@ const RegionOnboardingBanner: React.FC<RegionOnboardingBannerProps> = ({ onOpenU
           >
             Choose local CRS
           </button>
-          {isUae && onOpenUaeSample && (
-            <button
-              type="button"
-              onClick={openSample}
-              className="rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-emerald-500"
-            >
-              Open UAE sample
-            </button>
-          )}
           <button
             type="button"
             onClick={dismiss}
@@ -262,9 +231,7 @@ const RegionOnboardingBanner: React.FC<RegionOnboardingBannerProps> = ({ onOpenU
             </button>
           ))}
           <p className="sm:col-span-3 text-[10px] leading-relaxed text-gray-500 light-theme:text-gray-500">
-            Dubai submissions use Dubai Local TM (EPSG:3997). Abu Dhabi and most UAE
-            datasets use WGS 84 / UTM 40N. Confirm the grid required by your authority
-            before submission.
+            Confirm the grid required by your authority before submission.
           </p>
         </div>
       )}

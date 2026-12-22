@@ -31,6 +31,10 @@ export interface ProxyDef {
  */
 export const PROXIES: ProxyDef[] = [
   {
+    id: 'landsurv-gis-proxy',
+    wrap: (u) => `/api/proxy-fetch/gis?url=${encodeURIComponent(u)}`,
+  },
+  {
     id: 'codetabs',
     wrap: (u) => `https://api.codetabs.com/v1/proxy/?quest=${encodeURIComponent(u)}`,
   },

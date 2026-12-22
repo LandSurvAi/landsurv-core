@@ -20,7 +20,7 @@
     <meta name="msapplication-TileColor" content="#111827" />
     <meta name="msapplication-TileImage" content="/favicon-192.png" />
     
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="theme-color" content="#111827" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
@@ -30,6 +30,9 @@
          doesn't apply a white UA stylesheet before our CSS loads. -->
     <meta name="color-scheme" content="dark" />
     <meta name="description" content="__LANDSURV_META_DESCRIPTION__" />
+    <!-- Per-host indexing posture. Staging is excluded by nginx and by the
+         build-time shell; production stays indexable. -->
+    <meta name="robots" content="__LANDSURV_META_ROBOTS__" />
     <meta name="keywords" content="surveying, civil engineering, AI agents, geospatial analysis, survey tools" />
     <meta property="og:title" content="__LANDSURV_META_TITLE__" />
     <meta property="og:description" content="__LANDSURV_META_DESCRIPTION__" />
@@ -56,10 +59,13 @@
       "@context": "https://schema.org",
       "@type": "Organization",
       "name": "LandSurv.ai",
+      "legalName": "LSAI, Inc.",
+      "identifier": "10855447",
+      "foundingDate": "2026-11-30",
       "url": "__LANDSURV_META_URL__",
       "logo": "https://landsurv.ai/favicon-512.png",
       "description": "__LANDSURV_META_DESCRIPTION__",
-      "sameAs": ["https://github.com/msersen/LandSurv.ai-Refactored"],
+      "sameAs": ["https://github.com/LandSurvAi/landsurv-core"],
       "contactPoint": {
         "@type": "ContactPoint",
         "@language": "en",
@@ -86,26 +92,11 @@
     }
     </script>
     
-    <!-- Google Analytics - Only load in production -->
-    <script>
-      if (window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1') {
-        window.addEventListener('load', function() {
-          const script = document.createElement('script');
-          script.async = true;
-          script.src = 'https://www.googletagmanager.com/gtag/js?id=G-467H2YZ5E4';
-          document.head.appendChild(script);
-          
-          window.dataLayer = window.dataLayer || [];
-          window.gtag = window.gtag || function(){window.dataLayer.push(arguments);};
-          window.gtag('js', new Date());
-          window.gtag('config', 'G-467H2YZ5E4', {
-            'cookie_domain': 'auto',
-            'cookie_flags': 'SameSite=None;Secure',
-            'send_page_view': true
-          });
-        });
-      }
-    </script>
+    <!-- Boot (analytics, PWA prompt, reduced motion, zoom, sitemap loader) —
+         external file so CSP can run without inline script allowances. -->
+    <script src="/boot.js"></script>
+    <!-- Plumb-bob boot intro controller (per-tab gate, load-synced timeline). -->
+    <script src="/boot-intro.js"></script>
   
   <!--
     FUTURE GEMINI: This import map is critical for loading all external dependencies.
@@ -130,25 +121,6 @@
     "docx": "https://esm.sh/docx@8.5.0"
   }
 }
-</script>
-<script>
-  // Capture PWA beforeinstallprompt early before any React components mount
-  window.addEventListener('beforeinstallprompt', (e) => {
-    e.preventDefault();
-    window.deferredInstallPrompt = e;
-  });
-</script>
-<script>
-  // Apply reduced-motion preference as early as possible so initial paint matches the
-  // user's choice. Animations are ON by default: only the explicit Settings toggle
-  // (localStorage 'landsurv_reduced_motion' === 'true') disables them. OS-level
-  // prefers-reduced-motion is intentionally ignored so animations don't silently
-  // get turned off for users who never asked for it inside LandSurv.
-  try {
-    if (localStorage.getItem('landsurv_reduced_motion') === 'true') {
-      document.documentElement.setAttribute('data-reduced-motion', 'true');
-    }
-  } catch (e) { /* ignore */ }
 </script>
 <style>
   /* Reduce-motion override: kills all infinite/looping animations app-wide.
@@ -318,50 +290,209 @@
   .light-theme .hover\:border-blue-500:hover { border-color: #3b82f6; }
   .light-theme .hover\:bg-gray-800:hover { background-color: #f3f4f6; }
 
-  /* 
-    FUTURE GEMINI: This is the initial loading spinner shown before the React app mounts.
-    Do not remove it. Its visibility is controlled by a small script in App.tsx's useEffect.
+/*
+    Boot: the plumb-bob intro is the only boot loading screen.
+    public/boot-intro.js drives the timeline; utils/bootIntro.ts reports
+    readiness. It plays on every load. The root attribute data-landsurv-intro
+    is set in <head> before body paint: "play" shows the intro, "off" hides it
+    (sitemap/XML crawler paths only).
   */
-    #initial-loader {
+  html.plumb-boot-locked,
+  html.plumb-boot-locked body {
+    overflow: hidden !important;
+    overscroll-behavior: none;
+  }
+  html.plumb-boot-locked #root {
+    pointer-events: none !important;
+  }
+  #plumb-intro {
+    --plumb-bg: #0B0F14;
+    --plumb-ink: #E8E3D8;
+    --plumb-graphite: #9AA0A6;
+    --plumb-muted: #5F666D;
+    --plumb-brass: #B58A4A;
+    --plumb-brass-hi: #D8B06A;
+    --plumb-brass-lo: #6F5228;
     position: fixed;
     inset: 0;
-    background-color: #111827; /* bg-gray-900 */
-    background-image:
-      linear-gradient(rgba(56, 224, 255, 0.14) 1px, transparent 1px),
-      linear-gradient(90deg, rgba(56, 224, 255, 0.14) 1px, transparent 1px),
-      linear-gradient(rgba(56, 224, 255, 0.07) 1px, transparent 1px),
-      linear-gradient(90deg, rgba(56, 224, 255, 0.07) 1px, transparent 1px);
-    background-size: 128px 128px, 128px 128px, 32px 32px, 32px 32px;
-    background-position: center center;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    z-index: 9999;
+    z-index: 30000;
+    overflow: hidden;
+    background-color: #0B0F14;
+    background-image: radial-gradient(120% 92% at 48% 40%, #131a22 0%, #0d131a 42%, #0B0F14 68%, #070A0D 100%);
+    color: var(--plumb-ink);
+    font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
     opacity: 1;
-    transition: opacity 0.6s ease-out;
+    isolation: isolate;
     contain: layout style paint;
+    -webkit-user-select: none;
+    user-select: none;
   }
-  #initial-loader.hidden {
+  #plumb-intro *, #plumb-intro *::before, #plumb-intro *::after { box-sizing: border-box; }
+  /* Static paper/stone grain over the charcoal field. */
+  #plumb-intro::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    opacity: 0.55;
+    background-image:
+      repeating-linear-gradient(0deg, rgba(232, 227, 216, 0.022) 0 1px, transparent 1px 3px),
+      repeating-linear-gradient(90deg, rgba(232, 227, 216, 0.018) 0 1px, transparent 1px 4px);
+    mix-blend-mode: screen;
+    z-index: 0;
+  }
+  /* Edge vignette. */
+  #plumb-intro::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background: radial-gradient(120% 100% at 50% 46%, transparent 55%, rgba(3, 5, 8, 0.55) 100%);
+    z-index: 3;
+  }
+  html[data-landsurv-intro="off"] #plumb-intro { display: none !important; }
+
+  /*
+    One square 1200x1200 stage scaled to cover the viewport. In landscape the
+    visible band is full width with the bob at 36.7% and the ground line at
+    about 67% from the top. In portrait the same stage is positioned so the
+    bob stays at 37vw and the ground line sits at 71.5vh.
+  */
+  .plumb-svg {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 100vw;
+    height: 100vh;
+    display: block;
+    z-index: 1;
+    overflow: hidden;
+  }
+  .plumb-wordmark-wrap {
+    position: absolute;
+    left: 50%;
+    top: 52%;
+    max-width: 46vw;
+    transform: translateY(-50%);
+    z-index: 4;
+  }
+  .plumb-wordmark {
+    display: block;
+    margin: 0;
+    font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    font-size: clamp(2.5rem, 4.8vw, 5.5rem);
+    font-weight: 800;
+    line-height: 1;
+    letter-spacing: -0.045em;
+    white-space: nowrap;
+    color: #F3F4F6;
     opacity: 0;
+    clip-path: inset(0 100% 0 0);
+    -webkit-clip-path: inset(0 100% 0 0);
+    transform: translate3d(0, 6px, 0);
+    will-change: clip-path, opacity, transform;
+  }
+  .plumb-wordmark .plumb-wm-surv { color: #22D3EE; }
+  .plumb-wordmark .plumb-wm-ai { color: #34D399; }
+  .plumb-wordmark .plumb-wm-tm {
+    display: inline-block;
+    margin-left: 0.08em;
+    vertical-align: top;
+    font-size: 0.3em;
+    line-height: 1;
+    font-weight: 700;
+    letter-spacing: 0;
+    color: #9AA0A6;
+    transform: translateY(0.18em);
+  }
+  .plumb-rule {
+    display: block;
+    width: 82%;
+    height: 2px;
+    margin-top: 0.34em;
+    border-radius: 2px;
+    background: linear-gradient(90deg, var(--plumb-brass) 0%, #E8E3D8 38%, rgba(232, 227, 216, 0.45) 78%, rgba(232, 227, 216, 0) 100%);
+    transform: scaleX(0);
+    transform-origin: left center;
+    will-change: transform;
+  }
+  .plumb-footer {
+    position: absolute;
+    left: 50%;
+    bottom: max(20px, 3.8vh);
+    transform: translateX(-50%);
+    z-index: 4;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 9px;
+    padding: 6px 18px;
     pointer-events: none;
   }
-  .loader-spinner {
-    width: 48px;
-    height: 48px;
-    flex-shrink: 0;
-    border: 5px solid #4b5563; /* border-gray-600 */
-    border-bottom-color: #22d3ee; /* border-cyan-400 */
-    border-radius: 50%;
-    display: inline-block;
-    box-sizing: border-box;
-    animation: rotation 1s linear infinite;
-    contain: layout style paint;
+  .plumb-footer::before {
+    content: "";
+    position: absolute;
+    inset: -16px -34px;
+    z-index: -1;
+    background: radial-gradient(closest-side, rgba(7, 10, 13, 0.88) 0%, rgba(7, 10, 13, 0.56) 55%, rgba(7, 10, 13, 0) 100%);
   }
-  @keyframes rotation {
-    0% { transform: rotate(0deg); }
-    100% { transform: rotate(360deg); }
+  .plumb-status-text {
+    margin: 0;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+    font-size: 10.5px;
+    line-height: 1;
+    letter-spacing: 0.16em;
+    color: rgba(214, 209, 199, 0.86);
+    text-shadow: 0 1px 4px rgba(0, 0, 0, 0.85);
+    white-space: nowrap;
   }
-
+  .plumb-track {
+    position: relative;
+    width: 124px;
+    height: 1px;
+    background: rgba(232, 227, 216, 0.26);
+  }
+  .plumb-tick {
+    position: absolute;
+    left: 0;
+    top: 50%;
+    width: 2px;
+    height: 9px;
+    background: var(--plumb-brass-hi);
+    box-shadow: 0 0 6px rgba(216, 176, 106, 0.55);
+    transform: translate(0px, -50%);
+    will-change: transform;
+  }
+  @media (max-aspect-ratio: 1/1) {
+    .plumb-svg {
+      left: calc(37vw - 44vh);
+      top: 0;
+      width: 120vh;
+      height: 120vh;
+    }
+    .plumb-wordmark-wrap {
+      left: 43%;
+      top: 52%;
+      width: 53vw;
+      max-width: 53vw;
+      transform: translateY(-50%);
+    }
+    .plumb-wordmark {
+      font-size: clamp(1.375rem, 6.3vw, 2.5rem);
+    }
+    .plumb-rule {
+      width: 100%;
+      height: 1.5px;
+      margin-top: 0.36em;
+    }
+    .plumb-footer {
+      bottom: max(14px, 2.4vh);
+    }
+    .plumb-status-text {
+      font-size: 10px;
+      letter-spacing: 0.14em;
+    }
+  }
   @keyframes pulse-border {
     0%, 100% { box-shadow: 0 0 0 0 rgba(var(--pulse-color), 0.7); }
     50% { box-shadow: 0 0 0 4px rgba(var(--pulse-color), 0); }
@@ -673,41 +804,172 @@
   }
 
 </style>
-<script>
-  // Keep browser-native page zoom disabled while the app manages its own viewport.
-  (() => {
-    const preventDefault = event => event.preventDefault();
-    const preventCtrlZoom = event => {
-      if (event.ctrlKey) {
-        event.preventDefault();
-      }
-    };
-
-    document.addEventListener('gesturestart', preventDefault, { passive: false });
-    document.addEventListener('gesturechange', preventDefault, { passive: false });
-    document.addEventListener('wheel', preventCtrlZoom, { passive: false });
-  })();
-</script>
 </head>
   <body class="bg-gray-900 text-gray-100">
-    <div id="initial-loader">
-      <div style="text-align: center;">
-        <h1 style="font-size: 3.75rem; font-weight: 800; letter-spacing: -0.05em; color: #e5e7eb; margin-bottom: 2rem; font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, 'Noto Sans', sans-serif, 'Apple Color Emoji', 'Segoe UI Emoji', 'Segoe UI Symbol', 'Noto Color Emoji';">
-          Land<span style="color: #22d3ee;">Surv</span><span style="color: #34d399;">.ai</span><sup style="font-size: 0.5em; vertical-align: super; margin-left: 2px;">™</sup>
-        </h1>
-        <div class="loader-spinner"></div>
+    <div id="plumb-intro" role="status" aria-live="polite" aria-label="LandSurv.ai is loading">
+      <svg class="plumb-svg" viewBox="0 0 1200 1200" preserveAspectRatio="xMidYMid slice" aria-hidden="true" focusable="false">
+        <defs>
+          <linearGradient id="plumb-brass-grad" x1="0" y1="0" x2="1" y2="0">
+            <stop offset="0" stop-color="#4a3619"/>
+            <stop offset="0.18" stop-color="#8a6733"/>
+            <stop offset="0.36" stop-color="#D8B06A"/>
+            <stop offset="0.55" stop-color="#B58A4A"/>
+            <stop offset="0.82" stop-color="#7A5A2B"/>
+            <stop offset="1" stop-color="#4a3619"/>
+          </linearGradient>
+          <linearGradient id="plumb-steel-grad" x1="0" y1="0" x2="1" y2="0">
+            <stop offset="0" stop-color="#7b8288"/>
+            <stop offset="0.42" stop-color="#E6EAEE"/>
+            <stop offset="1" stop-color="#8b9299"/>
+          </linearGradient>
+          <linearGradient id="plumb-cap-grad" x1="0" y1="0" x2="1" y2="0">
+            <stop offset="0" stop-color="#6F5228"/>
+            <stop offset="0.4" stop-color="#D8B06A"/>
+            <stop offset="1" stop-color="#6F5228"/>
+          </linearGradient>
+        </defs>
+
+        <!-- Field-book earth cross-section: grade line, strata, hatching, stones, turf, monument -->
+        <g id="plumb-ground" fill="none" stroke-linecap="round" stroke-linejoin="round">
+          <path id="plumb-grade" d="M -30 728 C 60 726 140 720 220 717 C 290 714 360 712 400 714 C 418 715 430 715 440 715 C 460 715 480 716 520 718 C 580 720 620 718 690 718 C 770 718 840 722 920 724 C 1010 726 1110 728 1230 726" stroke="#E8E3D8" stroke-width="2.5" opacity="0.9"/>
+          <g id="plumb-strata" opacity="0">
+            <path d="M -30 783 C 110 773 240 788 380 781 C 520 774 650 790 790 782 C 930 774 1070 788 1230 779" stroke="#9AA0A6" stroke-width="1.7" opacity="0.62"/>
+            <path d="M -30 873 C 140 862 290 881 450 871 C 610 861 770 883 930 872 C 1050 864 1150 875 1230 870" stroke="#9AA0A6" stroke-width="1.5" opacity="0.5"/>
+            <path d="M -30 980 C 200 968 360 992 560 984 C 760 976 960 994 1230 982" stroke="#5F666D" stroke-width="1.2" opacity="0.4"/>
+          </g>
+          <g id="plumb-hatch-upper" stroke="#9AA0A6" stroke-width="1" opacity="0">
+            <path d="M51.2 731.1l8.3 21.3M75.3 727.7l7 14.6M98.8 729.7l7 17.7M187.4 730.3l5.8 13.2M213.7 727.2l7.4 17.6M289.4 723.9l7.7 16.9M316.9 726.5l9 16.1M344.2 723.6l12.8 21.7M400.5 725.7l6.9 14.5M557 722l7 17.4M584.8 725.6l6 14.9M616.1 730l8 17.7M645.3 730.4l12.7 21.5M676.8 726.4l7 13.7M739.1 727.6l5.8 15.1M794.7 728.5l10 21.3M849 733.6l6.5 16.1M872.5 730.8l5.3 14.8M908 727l12.4 20.9M974.1 732l9.6 19.6M1008 730.4l7.2 16.8M1040.4 733.3l10.9 19.1" opacity="0.6"/>
+            <path d="M131.3 726.2l7 18.4M159.9 729.1l8.2 21.4M236.4 727.3l8.2 20.6M264.9 724.4l5.8 14.3M373.3 722.9l7.7 20.9M486.2 726.4l10.9 21.4M522.1 724.5l6.9 18.3M707.4 724.2l11.7 20.9M765.9 730l8.1 14.9M818.5 726.1l8.1 16.9M943.8 732.7l6.9 15.2M1070.2 736.5l10.2 19.2M1102.8 736.7l6.7 15.9M1137.7 734.6l8.8 16.7M1161 737.1l6.2 14" opacity="0.46"/>
+            <path d="M-6 730.5l7.4 20.7M19.5 727.4l7 13M1183.4 735l4.7 13.4M1208 737l10.5 21.8" opacity="0.32"/>
+          </g>
+          <g id="plumb-hatch-lower" stroke="#9AA0A6" stroke-width="0.95" opacity="0">
+            <path d="M67.6 794.7l7 14M92.5 801.7l8.4 16.9M141.1 799l10 20M165.9 792.3l11.8 23.6M190.4 802.5l8.6 17.2M217.1 798.2l9.5 19.1M240.2 797.3l7.5 15M262.9 794.7l8.4 16.8M284.3 805.1l10.1 20.3M304.7 792.7l10.7 21.4M356.8 796.9l9.6 19.2M383.4 805.3l9.6 19.3M514.9 795.1l10.2 20.4M631.3 801.4l8.4 16.8M684.2 803.3l7.9 15.8M737.7 793.8l10.3 20.6M764.2 800.9l8.8 17.6M815.4 801.4l10 20.1M869.6 793.8l10.8 21.6M897.8 792.4l11.1 22.1M953.6 796.9l7.8 15.6M1001.8 793l10.2 20.4M1054.5 792.1l11.8 23.5" opacity="0.54"/>
+            <path d="M75.6 836.2l-7.1 14.1M107.5 842l-6.8 13.6M114.7 792.2l11.7 23.4M123.5 837.6l-7.4 14.7M156.8 867.5l-5.5 11.1M179.4 823.3l-7.7 15.4M203.8 833.3l-6.6 13.1M246.4 840.2l-7 14.1M275 826.9l-6.1 12.1M318.8 862.5l-7.6 15.3M327.6 804.6l7.2 14.5M343.1 849.2l-5.7 11.4M365 836.4l-8.3 16.7M394.6 828.5l-8 16M489 792.4l7.7 15.5M497.7 861.7l-6.6 13.3M522.5 841.1l-7.4 14.9M538.7 798.3l9.9 19.8M570.1 803l10.8 21.7M581.4 830.9l-6.2 12.4M599.4 795.2l8.4 16.7M638.2 830.7l-6 12M656.3 794.5l9.6 19.3M708.6 799.6l8.4 16.7M723 847.1l-5.9 11.8M747.9 831.9l-8.3 16.5M773 835.3l-8.5 16.9M787.5 801.2l8.4 16.8M803.2 858.1l-5.9 11.7M828.4 830.8l-6.9 13.8M842.5 803.6l9.4 18.8M858.1 866.2l-7.5 15M927.8 799.3l7.3 14.6M935.4 856.1l-6.2 12.4M981.7 795.6l10.7 21.3M1010.1 839.8l-5.6 11.2M1024.9 797.1l7.9 15.8M1060.9 845.7l-7 14M1083.1 793.7l7.9 15.8M1112.4 794.4l10.6 21.2" opacity="0.42"/>
+            <path d="M-10 805.9l10.9 21.8M10 794.5l11 22M21.9 833.1l-6.9 13.7M38.3 804.6l9.5 18.9M1136.2 799.8l10.2 20.4M1158.9 803.1l11.8 23.6M1167.9 836.5l-5.8 11.7M1179.3 795.5l7 14.1M1187.4 842.8l-7.6 15.1M1199.9 801.8l7.8 15.6M1207.7 833.8l-6.8 13.5" opacity="0.3"/>
+          </g>
+          <g id="plumb-details" opacity="0">
+            <path d="M7.1 884.4l5.7 10.4M41.1 885.7l7.7 14.1M100.4 882.3l6.1 11.1M159.9 882.8l8.1 14.8M209.3 885.1l4.8 8.8M246 882.4l7.5 13.7M280.6 883.5l6.3 11.5M370 887.9l8 14.6M418.1 888.3l6.2 11.3M455.8 885.1l6 10.9M558.1 887.9l6.6 12M596 882.9l6.3 11.5M633.3 889l4.6 8.3M685.4 885l5.9 10.6M724.6 886.5l6.4 11.7M760.6 883l8.1 14.7M866.5 883.7l4.7 8.5M1002.9 885.3l5 9.1M1048.6 884.9l5.6 10.3M1092.3 886.5l5.3 9.6M1129.5 887.5l7.2 13.2M1172.3 888l6.7 12.1M29.5 924.6l6.1 11M119.7 924.6l7.5 13.7M157.3 923.5l7.1 12.9M352.3 925.8l6.2 11.2M394.6 920.4l5.9 10.8M593.7 926.1l8.2 15M747.3 921.8l7.2 13.1M799.6 921.9l6.3 11.5M834.2 923l4.8 8.8M886.4 920.3l7.5 13.7M1001.4 920.1l4.9 8.9M1053.4 924.9l6.3 11.5M1106.3 926.1l6.7 12.1M1156.4 924.1l5 9.1M1190.6 924.7l7.3 13.3M24.5 952.6l6.9 12.5M68.1 952.1l7.5 13.7M145.4 950.6l6.7 12.2M279.9 951.4l7.1 13M338.5 952.3l7.1 13M375.8 951.4l8 14.6M434.9 954.6l6.5 11.8M486.7 950.5l6.9 12.5M532.5 949l5 9.1M576.3 955.3l4.7 8.5M611.3 949.4l7.7 14M719.6 955.3l7.4 13.5M755.6 954.7l6.2 11.3M790.6 955.8l5 9.1M836.7 952.6l4.4 8M875.7 950.1l5.5 10.1M989.6 950.7l6.4 11.7M1040.2 952.7l6.1 11.1M1145.8 948.9l6.5 11.8M21.5 980.6l4.3 7.8M80.6 975.8l4.3 7.7M140.6 981.8l6.8 12.4M255.2 978.4l7.6 13.8M317 979.8l5.2 9.5M508.6 977.3l7.2 13M561.7 979l4.2 7.6M611.7 982.4l5.3 9.6M656.7 980.2l6.1 11.2M754.7 978.9l4.9 9M847.6 980.5l4.5 8.3M929.9 977.5l6.7 12.2M1036.2 982.5l6.6 12.1M1133.8 978.6l6 10.9M1172.9 980.6l6.6 12.1M57.1 1019.8l6.6 11.9M93.8 1017.1l6.6 12.1M150.4 1019.9l5.8 10.6M212.4 1015.6l7 12.7M266.7 1013l4.1 7.4M319.4 1019.8l6 10.9M370.7 1018.1l4.8 8.8M413.8 1014.8l6.3 11.4M502.2 1014.6l4.3 7.8M549.6 1018.9l6.3 11.5M704.1 1013.4l6.7 12.2M793.2 1015.3l6.1 11.1M839.4 1019.8l5.6 10.3M897.4 1016.6l5.7 10.3M991.3 1019.1l6.3 11.4M1034.4 1015.3l4.9 8.9M1077.6 1017.7l4.4 7.9M71.5 1046.7l6 10.9M133.2 1048.9l6.1 11.1M178.3 1046.1l4.7 8.5M213.8 1043.5l5.8 10.5M252.3 1048l4.3 7.8M363 1049l4.6 8.4M421 1049.4l4.4 8M501.3 1047.3l4.9 8.9M559.9 1044.5l3.9 7.1M620.1 1049.5l4.6 8.4M710.1 1050l4.2 7.6M765.6 1050.3l4.2 7.5M821.4 1050.6l5.7 10.4M871.6 1048l6 10.9M910.3 1045l4.3 7.9M962.4 1048.3l4.1 7.5M1009.2 1044.6l6 10.9M1054.8 1046.7l6.4 11.6M1148.9 1047.4l5.9 10.6M4.2 1080.3l5.6 10.1M42.8 1073.5l4.9 9M133.6 1074.7l4.2 7.7M183.2 1080.2l4.3 7.9M232.6 1076.5l5.9 10.7M267.8 1080.6l3.7 6.7M356.3 1081.2l5.8 10.6M405.1 1081.4l6 10.9M460.4 1079.5l5.9 10.8M515.7 1078.3l3.8 6.9M621.3 1079.6l3.9 7.1M676.1 1077.1l4 7.2M711.6 1077.4l4.6 8.3M765 1077.9l4.3 7.9M809.9 1077.4l4.7 8.5M991.5 1075.5l4.8 8.7M1041.9 1076l5.3 9.6M1199.9 1076.8l4 7.3M27.3 1116.5l4.5 8.1M70.5 1116.7l3.9 7.1M114.8 1113.7l5.2 9.5M156.9 1117l3.7 6.8M199.9 1116.7l5 9.2M242.8 1112.7l3.9 7.1M285.8 1115.8l4.4 8M362.6 1119.1l3.6 6.5M409.4 1117.9l4.4 8.1M453.4 1116l3 5.5M489.8 1118.6l5.1 9.3M543.4 1115.2l3.1 5.6M601.2 1119l4.7 8.6M650.2 1115.6l4.3 7.9M706.4 1111.6l4.1 7.5M806.8 1112.8l4.8 8.7M860.8 1111.8l4.2 7.6M908.4 1116.2l4.5 8.2M1007.3 1119l4.5 8.2M1054.7 1114.6l3 5.4M1158 1112.7l3.8 7M1194.4 1118.1l4.5 8.1M54.1 1142.5l4 7.3M111.2 1141.7l5 9.1M172.5 1143.7l3.7 6.8M291 1142.7l3.8 7M340.8 1147.5l2.8 5.1M379.5 1141.2l3.3 6M474.9 1143.7l3.8 6.9M517.3 1143l2.8 5.2M574.2 1146.8l3.4 6.3M632 1139.9l3.2 5.8M680.6 1140.7l4.3 7.8M717.2 1144.2l4.9 8.8M772.9 1145.9l2.8 5M824.1 1142.4l4.2 7.6M936.2 1143.9l3.1 5.7M975.2 1143.2l4.6 8.3M1085.8 1146.7l3.5 6.4M1130.6 1144.7l4.9 8.9M1176.2 1140.1l3 5.4M5.6 1177.6l2.6 4.7M63.1 1175.4l3.6 6.5M105.5 1170.3l3.6 6.5M142.4 1174.9l3.8 7M201.9 1171.4l3.1 5.6M250.9 1174.5l4 7.3M308.9 1171.9l3.4 6.1M352.3 1170.4l3.1 5.7M396.8 1176.5l3.3 6M448.8 1174.9l2.5 4.5M535.4 1170.5l4 7.2M577.1 1172.1l2.7 4.9M622.1 1177.2l4.5 8.1M702.1 1173.1l4.5 8.2M754.9 1171.8l3.1 5.6M803.6 1170.4l3.9 7.2M857.2 1175l3.5 6.3M894.5 1177.2l2.7 4.9M1002.2 1174.3l3.7 6.7M1094.6 1176.8l2.8 5.2M1189 1176l2.8 5.1M105.6 1209.1l3.4 6.3M159.4 1205.8l2.4 4.4M203.4 1206.8l3 5.5M260 1208.5l3.6 6.6M308.9 1207.6l2.8 5.2M349.6 1206.5l2.2 4M408.8 1205.6l3.6 6.5M456.1 1205.6l2.5 4.6M574.8 1209.3l2.6 4.7M634 1207.2l2.3 4.2M680.8 1207.8l2.3 4.2M723.6 1208.3l2.5 4.5M826.3 1204.3l3.6 6.6M884 1203.3l2.4 4.4M979.6 1205.7l2.9 5.3M1020.7 1204.2l3.8 6.9M1111.2 1208l3 5.4M1196.3 1208.7l3.3 6" stroke="#5F666D" stroke-width="0.9" opacity="0.34"/>
+            <!-- grade tick marks -->
+            <path d="M118 724 l-1 6 M232 719 l1 6 M342 716 l-1 6 M560 721 l1 6 M656 721 l-1 6 M786 720 l1 6 M900 725 l-1 6 M1028 727 l1 6 M1140 728 l-1 6" stroke="#9AA0A6" stroke-width="1.2" opacity="0.55"/>
+            <!-- grass tufts -->
+            <g stroke="#E8E3D8" stroke-width="1.5" opacity="0.78">
+              <path d="M64 725 C 60 716 57 711 52 706 M66 725 C 67 714 70 708 76 703 M69 726 C 72 718 77 714 83 712"/>
+              <path d="M292 717 C 289 709 286 704 281 700 M295 717 C 296 708 299 703 304 699 M298 718 C 301 712 306 709 312 707"/>
+              <path d="M536 719 C 533 712 530 708 525 705 M539 719 C 540 711 543 707 548 704 M542 720 C 546 715 550 713 556 712"/>
+              <path d="M742 720 C 739 713 736 709 731 706 M745 720 C 746 712 749 708 754 705 M748 721 C 752 716 756 714 762 713"/>
+              <path d="M974 725 C 971 718 968 714 963 711 M977 725 C 978 717 981 713 986 710 M980 726 C 984 721 988 719 994 718"/>
+              <path d="M1162 727 C 1159 721 1157 718 1152 715 M1165 727 C 1166 720 1169 717 1174 715"/>
+            </g>
+            <g stroke="#9AA0A6" stroke-width="1.35" opacity="0.75">
+              <path d="M170 721 C 166 714 163 710 158 706 M172 721 C 173 712 176 707 181 703 M175 722 C 179 716 183 713 189 712"/>
+              <path d="M366 714 C 363 707 360 703 355 700 M369 714 C 370 706 373 702 378 698 M372 715 C 376 710 380 708 386 707"/>
+              <path d="M628 719 C 625 712 622 708 617 705 M631 719 C 632 711 635 707 640 704 M634 720 C 638 715 642 713 648 712"/>
+              <path d="M858 723 C 855 716 852 712 847 709 M861 723 C 862 715 865 711 870 708 M864 724 C 868 719 872 717 878 716"/>
+              <path d="M1092 727 C 1089 720 1086 716 1081 713 M1095 727 C 1096 719 1099 715 1104 712 M1098 728 C 1102 723 1106 721 1112 720"/>
+            </g>
+            <!-- roots -->
+            <g stroke="#5F666D" stroke-width="1.25" opacity="0.6">
+              <path d="M204 736 C 208 744 200 750 206 758 C 209 762 205 766 203 770"/>
+              <path d="M650 733 C 646 741 654 747 648 755 C 645 759 649 763 652 766"/>
+              <path d="M936 737 C 940 745 932 751 938 759"/>
+              <path d="M1130 738 C 1126 745 1134 750 1129 758"/>
+            </g>
+            <!-- stones -->
+            <g stroke="#B9BEC3" stroke-width="1.5" opacity="0.82">
+              <path d="M112 757 C 114 751 122 748 131 750 C 138 752 142 757 140 762 C 135 766 124 767 116 764 Z"/>
+              <path d="M248 812 C 251 805 260 802 270 805 C 277 808 280 814 276 819 C 268 823 256 822 250 818 Z"/>
+              <path d="M578 757 C 581 751 590 749 599 752 C 606 755 608 760 603 764 C 594 767 584 765 578 757 Z"/>
+              <path d="M672 838 C 676 830 688 827 700 831 C 708 834 711 841 705 846 C 694 850 680 848 672 838 Z"/>
+              <path d="M826 795 C 829 789 837 787 845 790 C 851 793 852 798 848 801 C 841 804 831 802 826 795 Z"/>
+              <path d="M992 758 C 995 752 1004 749 1014 752 C 1021 755 1024 761 1019 765 C 1010 768 999 766 992 758 Z"/>
+              <path d="M1090 841 C 1093 833 1103 830 1113 834 C 1120 837 1122 844 1117 849 C 1108 853 1096 850 1090 841 Z"/>
+              <path d="M338 911 C 341 903 352 900 362 904 C 369 908 371 915 365 920 C 356 924 344 921 338 911 Z"/>
+              <path d="M756 935 C 760 927 771 924 781 928 C 788 932 790 939 784 943 C 775 947 762 945 756 935 Z"/>
+              <path d="M104 902 C 108 894 118 891 128 895 C 135 899 137 906 131 911 C 122 915 110 912 104 902 Z"/>
+            </g>
+            <!-- stone shading -->
+            <g stroke="#5F666D" stroke-width="1.15" opacity="0.7">
+              <path d="M116 761 C 122 764 132 764 138 760 M254 815 C 261 819 270 819 275 815 M584 761 C 591 764 599 763 602 760 M678 841 C 688 846 699 844 704 840 M830 797 C 836 800 843 800 847 797 M997 761 C 1005 764 1014 763 1018 760 M1096 844 C 1104 848 1113 846 1116 843 M344 914 C 352 919 361 918 365 915 M762 938 C 770 942 780 940 784 937 M110 905 C 117 909 126 908 131 905"/>
+            </g>
+            <!-- survey monument: small steel pin with a brass head on the grade line -->
+            <path d="M431 714 L 449 714" stroke="#D8B06A" stroke-width="2.6"/>
+            <path d="M440 714 L 440 742" stroke="#C8CDD2" stroke-width="2.2"/>
+            <path d="M438.5 717 L 438.5 738" stroke="#F2F4F6" stroke-width="0.8" opacity="0.6"/>
+            <path d="M434 723 L 446 723 M428 728 L 424 733 M452 728 L 456 733" stroke="#9AA0A6" stroke-width="1.2"/>
+          </g>
+        </g>
+
+        <!-- Impact ticks: straight strokes only, fired once on contact -->
+        <g id="plumb-ticks" fill="none" stroke="#E8E3D8" stroke-width="1.9" stroke-linecap="round" opacity="0">
+          <path d="M 418 708 L 400 701"/>
+          <path d="M 462 707 L 480 699"/>
+          <path d="M 426 692 L 413 677"/>
+          <path d="M 455 691 L 468 675"/>
+          <path d="M 411 720 L 392 723"/>
+          <path d="M 469 721 L 488 724"/>
+        </g>
+
+        <!-- Cord + ghost sketch line -->
+        <g id="plumb-cord-g" fill="none" stroke-linecap="round">
+          <path id="plumb-cord-ghost" d="M 440 -14 Q 440 13 440 40" stroke="#9AA0A6" stroke-width="1.2" opacity="0.38"/>
+          <path id="plumb-cord" d="M 440 -14 Q 440 13 440 40" stroke="#E8E3D8" stroke-width="2.3" opacity="0.9"/>
+        </g>
+
+        <!-- Brass plumb bob (local origin = cord eye, tip at y = 142). The cord
+             ends at the same eye point; the controller always moves the bob's
+             translate point and the cord endpoint together. -->
+        <g id="plumb-bob" transform="translate(440.00 40.00) rotate(0.000)">
+          <path d="M 0 -4 C -5 -2 -6 5 -2 9 C 3 12 7 8 5 3 C 4 0 2 -2 0 -4 Z" fill="none" stroke="#E8E3D8" stroke-width="1.7" stroke-linejoin="round"/>
+          <path d="M -4 7 L 4 9 M -4.5 10 L 4.5 12" fill="none" stroke="#C8B48E" stroke-width="1.3" stroke-linecap="round"/>
+          <path d="M -9 12 L 9 12 L 11 19 L -11 19 Z" fill="url(#plumb-cap-grad)" stroke="#E8E3D8" stroke-width="1.6" stroke-linejoin="round"/>
+          <path d="M -11 19 L 11 19 L 22 32 L -22 32 Z" fill="url(#plumb-brass-grad)" stroke="#E8E3D8" stroke-width="1.8" stroke-linejoin="round"/>
+          <path d="M -22 32 L 22 32 L 19 54 L 16 86 L 10 112 L 5 124 L -5 124 L -10 112 L -16 86 L -19 54 Z" fill="url(#plumb-brass-grad)" stroke="#E8E3D8" stroke-width="1.9" stroke-linejoin="round"/>
+          <path d="M -23 33 L -19.5 55 L -16.5 86 L -10.5 112" fill="none" stroke="#9AA0A6" stroke-width="1" opacity="0.45" stroke-linecap="round"/>
+          <path d="M 23 33 L 19.5 54" fill="none" stroke="#9AA0A6" stroke-width="1" opacity="0.35" stroke-linecap="round"/>
+          <path d="M -20.5 46 Q 0 49.5 20.5 46" fill="none" stroke="#4a3619" stroke-width="1.7" opacity="0.8"/>
+          <path d="M -20 48.6 Q 0 52 20 48.6" fill="none" stroke="#EBCB8E" stroke-width="0.9" opacity="0.5"/>
+          <path d="M -18.6 62 Q 0 65 18.6 62" fill="none" stroke="#4a3619" stroke-width="1.6" opacity="0.75"/>
+          <path d="M -18 64.4 Q 0 67.4 18 64.4" fill="none" stroke="#EBCB8E" stroke-width="0.8" opacity="0.45"/>
+          <path d="M -16.6 80 Q 0 82.6 16.6 80" fill="none" stroke="#4a3619" stroke-width="1.5" opacity="0.7"/>
+          <path d="M -14.4 96 Q 0 98.2 14.4 96" fill="none" stroke="#4a3619" stroke-width="1.4" opacity="0.65"/>
+          <path d="M -8 34 L -7 86 L -2 112" fill="none" stroke="#F0D49A" stroke-width="1.5" opacity="0.42"/>
+          <path d="M 8 34 L 7 86 L 2 112" fill="none" stroke="#3b2c16" stroke-width="1.2" opacity="0.5"/>
+          <path d="M -14 35 L -12 84 L -7 106" fill="none" stroke="#F6E0B0" stroke-width="2.1" opacity="0.4" stroke-linecap="round"/>
+          <path d="M -5 124 L 5 124 L 1.6 137 L 0 142 L -1.6 137 Z" fill="url(#plumb-steel-grad)" stroke="#E8E3D8" stroke-width="1.5" stroke-linejoin="round"/>
+          <path d="M -1 126 L -0.2 139" fill="none" stroke="#FFFFFF" stroke-width="0.9" opacity="0.55"/>
+        </g>
+      </svg>
+
+      <div class="plumb-wordmark-wrap">
+        <div class="plumb-wordmark" id="plumb-wordmark"><span class="plumb-wm-land">Land</span><span class="plumb-wm-surv">Surv</span><span class="plumb-wm-ai">.ai</span><sup class="plumb-wm-tm">™</sup></div>
+        <span class="plumb-rule" id="plumb-rule" aria-hidden="true"></span>
+      </div>
+
+      <div class="plumb-footer">
+        <p class="plumb-status-text">Preparing survey workspace…</p>
+        <div class="plumb-track" aria-hidden="true"><span class="plumb-tick" id="plumb-tick"></span></div>
       </div>
     </div>
-    <div id="root"></div>
-    <!-- Hide loader immediately for sitemap/XML paths to prevent blocking crawlers -->
-    <script>
-      if (window.location.pathname === '/sitemap' || window.location.pathname === '/sitemap.xml') {
-        const loader = document.getElementById('initial-loader');
-        if (loader) {
-          loader.style.display = 'none';
-        }
-      }
-    </script>
+    <div id="root">
+      <!-- Pre-rendered crawlable content. The build replaces this block with a
+           host-specific H1, description, and links (seo/shell.ts); React clears
+           it when the app mounts. Keeping it in the HTML gives crawlers real
+           content on the first HTTP response instead of an empty SPA div. -->
+      <main id="seo-prerender" style="box-sizing:border-box;max-width:72rem;margin:0 auto;padding:6rem 1.5rem 3rem;background:#111827;color:#e5e7eb;font-family:ui-sans-serif,system-ui,-apple-system,'Segoe UI',Roboto,Arial,sans-serif">
+        <h1 style="margin:0 0 1rem;font-size:2rem;line-height:1.2;color:#f9fafb">LandSurv.ai - AI for Surveying and Civil Engineering</h1>
+        <p style="max-width:60rem;margin:0 0 0.75rem;font-size:1.05rem;line-height:1.7;color:#d1d5db">Modern AI tools for surveyors and civil engineers: analyze plans and geospatial data, automate calculations, and move field work forward.</p>
+        <nav aria-label="LandSurv.ai network" style="margin-top:2rem">
+          <h2 style="margin:0 0 0.5rem;font-size:1.15rem;color:#f9fafb">LandSurv.ai network</h2>
+          <ul style="display:grid;grid-template-columns:repeat(auto-fit,minmax(18rem,1fr));gap:0 1.5rem;margin:0;padding:0;list-style:none">
+            <li style="margin:0.35rem 0"><a href="https://agents.landsurv.ai" style="color:#22d3ee;text-decoration:none">Surveying and Civil Engineering AI Agents</a></li>
+            <li style="margin:0.35rem 0"><a href="https://sitemap.landsurv.ai" style="color:#22d3ee;text-decoration:none">LandSurv.ai Sitemap</a></li>
+            <li style="margin:0.35rem 0"><a href="https://station.landsurv.ai" style="color:#22d3ee;text-decoration:none">Stationing and Centerline Agent</a></li>
+            <li style="margin:0.35rem 0"><a href="https://gateway.landsurv.ai" style="color:#22d3ee;text-decoration:none">LandSurv.ai AI Gateway and REST API</a></li>
+            <li style="margin:0.35rem 0"><a href="https://documentation.landsurv.ai" style="color:#22d3ee;text-decoration:none">LandSurv.ai Documentation</a></li>
+          </ul>
+        </nav>
+      </main>
+    </div>
     <script type="module" src="/index.tsx"></script>
   </body>
 </html>

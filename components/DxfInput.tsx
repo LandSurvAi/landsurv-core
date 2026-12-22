@@ -17,6 +17,12 @@ interface DxfInputProps {
   backButtonTitle?: string;
 }
 
+/** DXF files often arrive with an empty or generic MIME type, so the name is the reliable signal. */
+const isDxfFile = (file: File): boolean =>
+  file.name.toLowerCase().endsWith('.dxf') ||
+  file.type === 'application/dxf' ||
+  file.type === 'image/vnd.dxf';
+
 const DxfInput: React.FC<DxfInputProps> = ({ onDxfUploaded, onGoBack, backButtonTitle = 'Go to Home Screen' }) => {
   const [isDragging, setIsDragging] = useState(false);
   const [smoothSplines, setSmoothSplines] = useState(false);
@@ -25,26 +31,50 @@ const DxfInput: React.FC<DxfInputProps> = ({ onDxfUploaded, onGoBack, backButton
   const [pending, setPending] = useState<{ name: string; content: string; layers: { name: string; entityCount: number }[] } | null>(null);
   const [selectedLayers, setSelectedLayers] = useState<Set<string>>(new Set());
   const [layerSearch, setLayerSearch] = useState('');
+  const [readingName, setReadingName] = useState<string | null>(null);
   const { reportError } = useErrorReporter();
 
   const handleFile = useCallback((file: File) => {
-    if (file && (file.name.toLowerCase().endsWith('.dxf') || file.type === 'application/dxf' || file.type === 'image/vnd.dxf' || file.type === 'text/plain')) {
-      const reader = new FileReader();
-      reader.onload = (e) => {
-        const content = e.target?.result as string;
-        if (smoothSplines) {
-          const layers = parseDxfLayers(content).layers.map(l => ({ name: l.name, entityCount: l.entityCount }));
-          setPending({ name: file.name, content, layers });
-          setSelectedLayers(new Set());
-          setLayerSearch('');
-          return;
-        }
-        onDxfUploaded(content, file.name, { smoothSplines, quantizationBits });
-      };
-      reader.readAsText(file);
-    } else {
+    if (!file) return;
+    if (!isDxfFile(file)) {
       reportError({ title: 'Invalid file', message: 'Please upload a valid .dxf file.' });
+      return;
     }
+
+    setReadingName(file.name);
+    const reader = new FileReader();
+    reader.onload = (e) => {
+      setReadingName(null);
+      const content = typeof e.target?.result === 'string' ? e.target.result : '';
+      if (!content.trim()) {
+        reportError({
+          title: 'Could not read DXF',
+          message: `"${file.name}" is empty or is not an ASCII DXF. Save it as DXF 2013 ASCII in CAD and upload it again.`,
+        });
+        return;
+      }
+      if (smoothSplines) {
+        let layers: { name: string; entityCount: number }[] = [];
+        try {
+          layers = parseDxfLayers(content).layers.map(l => ({ name: l.name, entityCount: l.entityCount }));
+        } catch (err) {
+          console.warn('[DXF Agent] Layer scan failed:', err);
+        }
+        setPending({ name: file.name, content, layers });
+        setSelectedLayers(new Set());
+        setLayerSearch('');
+        return;
+      }
+      onDxfUploaded(content, file.name, { smoothSplines, quantizationBits });
+    };
+    reader.onerror = () => {
+      setReadingName(null);
+      reportError({
+        title: 'Could not read DXF',
+        message: `"${file.name}" could not be read. Save it as an ASCII DXF and try again.`,
+      });
+    };
+    reader.readAsText(file);
   }, [onDxfUploaded, reportError, smoothSplines, quantizationBits]);
 
   const confirmLoad = useCallback(() => {
@@ -102,7 +132,7 @@ const DxfInput: React.FC<DxfInputProps> = ({ onDxfUploaded, onGoBack, backButton
       <UploadPanel>
         <UploadDropzone
           id="dxf-file-input"
-          accept=".dxf,application/dxf,image/vnd.dxf,text/plain"
+          accept=".dxf,application/dxf,image/vnd.dxf"
           onFiles={(selected) => {
             const file = selected?.[0];
             if (file) handleFile(file);
@@ -111,7 +141,7 @@ const DxfInput: React.FC<DxfInputProps> = ({ onDxfUploaded, onGoBack, backButton
           onDragEnter={handleDragEnter}
           onDragLeave={handleDragLeave}
           isDragging={isDragging}
-          title="Drop your .dxf file here"
+          title={readingName ? `Reading ${readingName}…` : 'Drop your .dxf file here'}
           hint="or click to browse local files"
           icon={DxfIcon}
         />

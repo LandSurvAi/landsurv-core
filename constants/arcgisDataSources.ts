@@ -47,9 +47,19 @@ export const ARCGIS_DATA_CATALOG: GisDataSourceCategory[] = [
         description: 'USGS topographic basemap and imagery services.',
       },
       {
+        name: 'USGS — 3DEP Dynamic LiDAR Elevation (ImageServer)',
+        url: 'https://elevation.nationalmap.gov/arcgis/rest/services/3DEPElevation/ImageServer',
+        description: 'Nationwide 1m LiDAR / 3DEP bare-earth DEM and multidirectional hillshade service.',
+      },
+      {
         name: 'FEMA — National Flood Hazard Layer',
         url: 'https://hazards.fema.gov/arcgis/rest/services/public/NFHL/MapServer',
         description: 'Flood zones (SFHA), floodways, BFEs, and cross sections from the NFHL.',
+      },
+      {
+        name: 'BLM — National PLSS CadNSDI',
+        url: 'https://gis.blm.gov/arcgis/rest/services/Cadastral/BLM_Natl_PLSS_CadNSDI/MapServer',
+        description: 'Authoritative Public Land Survey System (PLSS) townships, sections, aliquots, and GCDB metadata.',
       },
       {
         name: 'BLM — Geocommunicator',
@@ -89,7 +99,67 @@ export const ARCGIS_DATA_CATALOG: GisDataSourceCategory[] = [
       {
         name: 'State of Oregon — GEOHub Navigator',
         url: 'https://navigator.state.or.us/arcgis/rest/services',
-        description: 'Statewide framework data: boundaries, transportation, hydrography, elevation.',
+        description: 'Statewide framework data: boundaries, transportation, hydrography, elevation, ORMAP taxlots.',
+      },
+      {
+        name: 'Pennsylvania — PASDA REST Services',
+        url: 'https://services.pasda.psu.edu/arcgis/rest/services',
+        description: 'PAMAP 2ft LiDAR contours, PennDOT, PA DEP, municipal boundaries, and county GIS layers.',
+      },
+      {
+        name: 'Indiana — IndianaMap Enterprise REST',
+        url: 'https://gisdata.in.gov/server/rest/services',
+        description: 'Standardized statewide parcels, QL2 LiDAR DEMs, orthoimagery, address points, and PLSS.',
+      },
+      {
+        name: 'Maryland — MD iMAP REST Services',
+        url: 'https://mdgeodata.md.gov/imap/rest/services',
+        description: 'MDProperty View parcels, 2ft contours, 6-inch orthoimagery, and watershed layers.',
+      },
+      {
+        name: 'Massachusetts — MassGIS REST Services',
+        url: 'https://arcgisserver.digital.mass.gov/arcgisserver/rest/services',
+        description: 'Standardized tax parcels, 1ft LiDAR contours, building footprints, zoning, and utilities.',
+      },
+      {
+        name: 'New Jersey — NJGIN / Office of GIS',
+        url: 'https://maps.nj.gov/arcgis/rest/services',
+        description: 'MOD-IV parcels, 2ft LiDAR contours, wetlands, and flood hazard layers.',
+      },
+      {
+        name: 'North Carolina — NC OneMap REST',
+        url: 'https://services.nconemap.gov/secure/rest/services',
+        description: 'Statewide parcels, QL1/QL2 LiDAR DEMs, 6-inch orthoimagery, and floodplains.',
+      },
+      {
+        name: 'Arkansas — GeoStor Enterprise REST',
+        url: 'https://gis.arkansas.gov/arcgis/rest/services',
+        description: 'Standardized parcels, PLSS/GCDB, LiDAR DEMs, orthoimagery, and NG911.',
+      },
+      {
+        name: 'Montana — MSDI Framework & Cadastral',
+        url: 'https://gisservicemt.gov/arcgis/rest/services',
+        description: 'Montana Cadastral parcels, GCDB PLSS corners, LiDAR elevation, and hydrography.',
+      },
+      {
+        name: 'Texas — TxGIO (TNRIS) StratMap Services',
+        url: 'https://feature.tnris.org/arcgis/rest/services',
+        description: 'StratMap statewide land parcels, Original Texas Land Survey abstracts, and hydrography.',
+      },
+      {
+        name: 'Vermont — VCGI Enterprise REST',
+        url: 'https://maps.vcgi.vermont.gov/arcgis/rest/services',
+        description: 'Standardized parcels, 2ft LiDAR contours, hydro-enforced DEMs, E911, and wetlands.',
+      },
+      {
+        name: 'West Virginia — WVGISTC / MapWV REST',
+        url: 'https://services.wvgis.wvu.edu/arcgis/rest/services',
+        description: 'Statewide parcels, 1m FEMA/3DEP LiDAR DEM, leaf-off imagery, and flood hazard.',
+      },
+      {
+        name: 'District of Columbia — Open Data DC REST',
+        url: 'https://maps2.dcgis.dc.gov/dcgis/rest/services',
+        description: 'SSL parcels, 2ft LiDAR contours, building footprints, utilities, and zoning.',
       },
       {
         name: 'City of Chicago, IL — GIS',

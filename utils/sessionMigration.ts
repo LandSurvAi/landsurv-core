@@ -10,6 +10,8 @@ import {
   type VisualPanel,
   DEFAULT_PARCEL_LABEL_FORMATTER,
 } from '../types';
+import { sanitizeMarkupPenState } from './markupPen';
+import { normalizeSceneContext, normalizeSceneEnvironment } from './sceneContext';
 
 type LegacyPointLayerFlags = {
   pointNumber?: boolean;
@@ -133,7 +135,7 @@ export const normalizeLoadedSession = (rawSession: Partial<SessionState>): Sessi
   const baseScale = rawUiState.attributeScale ?? 1;
   const mergedUiState: SessionState['uiState'] = {
     activeAgent: rawUiState.activeAgent || AgentType.LSVZ_AGENT,
-    activeModel: rawUiState.activeModel || 'gemini-4-hydrogen',
+    activeModel: rawUiState.activeModel || 'gemini-4-neon',
     activeVisualPanel: resolvedPanel,
     isPdfViewerFullscreen: rawUiState.isPdfViewerFullscreen ?? false,
     isVisualPanelFullscreen: rawUiState.isVisualPanelFullscreen ?? false,
@@ -149,7 +151,11 @@ export const normalizeLoadedSession = (rawSession: Partial<SessionState>): Sessi
     linesVisible: rawUiState.linesVisible ?? true,
     centerlinesVisible: rawUiState.centerlinesVisible ?? true,
     activeBoundaryFileId: rawUiState.activeBoundaryFileId,
-    showRotatedBearings: rawUiState.showRotatedBearings,
+    bearingLabelMode: rawUiState.bearingLabelMode
+      ?? (rawUiState.showRotatedBearings ? 'rotated' : undefined),
+    lsaiAwareness: (rawUiState as SessionState['uiState']).lsaiAwareness?.muted
+      ? { muted: true }
+      : undefined,
     parcelLabelFormatter: {
       ...DEFAULT_PARCEL_LABEL_FORMATTER,
       ...(rawUiState.parcelLabelFormatter || {}),
@@ -186,8 +192,10 @@ export const normalizeLoadedSession = (rawSession: Partial<SessionState>): Sessi
     roadCorridors: rawSession.roadCorridors || [],
     roadObjects: rawSession.roadObjects || [],
     redlineRuns: rawSession.redlineRuns || [],
+    markupPen: sanitizeMarkupPenState(rawSession.markupPen),
     streetLabels: rawSession.streetLabels,
     parcelLabels: rawSession.parcelLabels,
+    parcels: rawSession.parcels || [],
     annotationCategories: rawSession.annotationCategories,
     annotationTextStyles: rawSession.annotationTextStyles,
     activeAnnotationTextStyle: rawSession.activeAnnotationTextStyle,
@@ -242,6 +250,10 @@ export const normalizeLoadedSession = (rawSession: Partial<SessionState>): Sessi
     knowledgeFacts: rawSession.knowledgeFacts || [],
     draftingStyleLibrary: rawSession.draftingStyleLibrary || [],
     cadManagerState: rawSession.cadManagerState,
+    // Embedded 3D context is optional and additive: a valid document or ref is
+    // preserved, anything else defaults to null without failing the load.
+    sceneContext: normalizeSceneContext(rawSession.sceneContext),
+    sceneEnvironment: normalizeSceneEnvironment(rawSession.sceneEnvironment),
     // Embedded training is additive and must survive a load/save round-trip.
     training: rawSession.training,
     soilMapUnits: rawSession.soilMapUnits || [],

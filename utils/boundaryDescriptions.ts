@@ -11,6 +11,7 @@ export interface DescriptionsFoundItem {
   reason?: string;
   snippet?: string;
   textSnippet?: string;
+  description?: string;
 }
 
 export interface BuildDescriptionsSummaryOptions {
@@ -21,6 +22,24 @@ export interface BuildDescriptionsSummaryOptions {
 function clean(value: string | undefined): string | undefined {
   const trimmed = value?.trim();
   return trimmed ? trimmed : undefined;
+}
+
+/**
+ * The human-readable line shown for a tract. Uses the model-written plain
+ * description when present and otherwise assembles one from known facts, so
+ * the card never falls back to quoting raw, truncated metes-and-bounds text.
+ * The text may be imperfect — callers must show the AI disclaimer with it.
+ */
+export function readableTractDescription(tract: DeedTractSummary): string {
+  const written = clean(tract.description);
+  if (written) return written;
+  const page = tract.sourcePage != null ? ` on page ${tract.sourcePage} of the deed` : '';
+  const facts = [tract.acreage, tract.parcelId ? `parcel ${tract.parcelId}` : undefined]
+    .filter(Boolean)
+    .join(', ');
+  if (facts) return `Boundary description of ${facts}${page}. Open the text view for the full legal description.`;
+  if (tract.tractName) return `Boundary description for ${tract.tractName}${page}. Open the text view for the full legal description.`;
+  return `Boundary description${page}. Open the text view for the full legal description.`;
 }
 
 /**
@@ -48,6 +67,7 @@ export function buildDeedSummaryFromDescriptions(
       tractName: clean(item.label) || clean(item.tractName) || prior?.tractName,
       sourcePage: item.page ?? item.sourcePage ?? prior?.sourcePage,
       snippet: clean(item.snippet) || clean(item.textSnippet) || prior?.snippet,
+      description: clean(item.description) || prior?.description,
       grantor: prior?.grantor,
       grantee: prior?.grantee,
       parcelId: prior?.parcelId,

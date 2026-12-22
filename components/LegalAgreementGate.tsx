@@ -194,7 +194,7 @@ export const LegalAgreementGate: React.FC<LegalAgreementGateProps> = ({ onSigned
                       <li className="flex gap-2.5">
                         <span className="text-emerald-400 font-bold shrink-0">✓</span>
                         <span>
-                          <strong className="text-white">Pennsylvania &amp; Multi-State Compliance:</strong> Operated from Pennsylvania in compliance with 63 Pa. C.S. &sect; 501 et seq., state licensing statutes, and international RICS standards disclosures.
+                          <strong className="text-white">Pennsylvania &amp; Multi-State Compliance:</strong> Supports compliance with Pennsylvania&apos;s Engineer, Land Surveyor and Geologist Registration Law (63 Pa. C.S. &sect; 501 et seq.), parallel state licensing statutes, and international RICS standards disclosures. LandSurv.ai™ is a product of LSAI, Inc., a Delaware corporation.
                         </span>
                       </li>
                       <li className="flex gap-2.5">
@@ -313,7 +313,7 @@ export const LegalAgreementGate: React.FC<LegalAgreementGateProps> = ({ onSigned
               {/* Clean Footer Metadata Line */}
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400 px-0.5">
                 <span>
-                  <strong className="text-slate-200 font-semibold">One-time device record:</strong> Your electronic signature, name, and email are stored as proof of acceptance.
+                  <strong className="text-slate-200 font-semibold">One-time device record:</strong> Free CAD stays free forever (<a href="https://github.com/LandSurvAi/landsurv-core" target="_blank" rel="noopener noreferrer" className="text-emerald-400/90 hover:underline">landsurv-core · Apache-2.0</a>); only AI inference carries a compute cost.
                 </span>
                 <span className="space-x-2">
                   <a href="https://tos.landsurv.ai" target="_blank" rel="noopener noreferrer" className="text-cyan-400 hover:text-cyan-300 hover:underline">

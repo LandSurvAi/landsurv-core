@@ -16,6 +16,7 @@ import React, {
 } from 'react';
 import { useCanvasState } from './CanvasStateContext.tsx';
 import { useCanvasHistory } from './CanvasHistoryContext.tsx';
+import { calcStore } from '../services/calcStore.ts';
 import {
   appendEventFeature,
   appendFeature,
@@ -70,6 +71,7 @@ function flushPendingTimelineEvents(
         parentFeatureId,
         ...(event.icon ? { icon: event.icon } : {}),
         ...(event.detail ? { detail: event.detail } : {}),
+        ...(event.calcId ? { calcId: event.calcId } : {}),
       },
     );
     if (!mutation.committed) continue;
@@ -92,6 +94,7 @@ export function TimelineProvider({ children }: TimelineProviderProps) {
     centerlines,
     contourLabels,
     boundaryFiles,
+    steepSlopeRuns,
   } = useCanvasState();
   const canvasHistory = useCanvasHistory();
 
@@ -101,7 +104,8 @@ export function TimelineProvider({ children }: TimelineProviderProps) {
     centerlines,
     contourLabels,
     boundaryFiles,
-  }), [pointLists, lines, centerlines, contourLabels, boundaryFiles]);
+    steepSlopeRuns,
+  }), [pointLists, lines, centerlines, contourLabels, boundaryFiles, steepSlopeRuns]);
 
   const snapshotRef = useRef(currentSnapshot);
   snapshotRef.current = currentSnapshot;
@@ -387,6 +391,7 @@ export function TimelineProvider({ children }: TimelineProviderProps) {
       kind,
       ...(event.icon ? { icon: event.icon } : {}),
       ...(event.detail ? { detail: event.detail } : {}),
+      ...(event.calcId ? { calcId: event.calcId } : {}),
     };
 
     // Questions and actions raised inside a sketch are held with the sketch so
@@ -421,6 +426,7 @@ export function TimelineProvider({ children }: TimelineProviderProps) {
         parentFeatureId,
         ...(event.icon ? { icon: event.icon } : {}),
         ...(event.detail ? { detail: event.detail } : {}),
+        ...(event.calcId ? { calcId: event.calcId } : {}),
       },
     );
     if (!mutation.committed) return false;
@@ -449,12 +455,23 @@ export function TimelineProvider({ children }: TimelineProviderProps) {
 
   const toggleSuppress = useCallback((featureId: string) => {
     if (activeTransactionRef.current) return;
-    const mutation = toggleFeatureSuppression(documentRef.current, featureId);
+    const previous = documentRef.current;
+    const mutation = toggleFeatureSuppression(previous, featureId);
     if (!mutation.committed) return;
     documentRef.current = mutation.document;
     setDocument(mutation.document);
     applySnapshot(mutation.snapshot, 'Timeline: suppress change');
     setLastReplayError(mutation.error ?? null);
+
+    // A Calc step has no canvas deltas, so the snapshot replay above cannot
+    // hide its take-off. Toggle the Calc itself, including when a suppressed
+    // group takes its child Calc steps with it.
+    for (const feature of mutation.document.features) {
+      if (!feature.calcId) continue;
+      const before = previous.features.find(candidate => candidate.id === feature.id);
+      if (before && before.suppressed === feature.suppressed) continue;
+      calcStore.setVisible(feature.calcId, !feature.suppressed);
+    }
   }, [applySnapshot]);
 
   const deleteFeature = useCallback((featureId: string) => {

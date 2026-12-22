@@ -10,6 +10,8 @@ const TAG_STYLES: Record<string, string> = {
   centerlines: 'bg-blue-900/50 text-blue-300',
   contours: 'bg-emerald-900/50 text-emerald-300',
   boundary: 'bg-orange-900/50 text-orange-300',
+  stationing: 'bg-sky-900/50 text-sky-300',
+  deed: 'bg-amber-900/50 text-amber-300',
 };
 
 function relativeTime(timestamp: number, now: number): string {

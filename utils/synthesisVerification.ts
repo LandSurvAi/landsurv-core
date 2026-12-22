@@ -1,9 +1,9 @@
 /**
  * synthesisVerification.ts
  *
- * GIMBAL VISION — PASS 2: SYNTHESIS VERIFICATION
+ * VISUAL QA — PASS 2: SYNTHESIS VERIFICATION
  * ───────────────────────────────────────────────
- * Pass 1 of Gimbal Vision lets the Civil Drafter *see* the site before it
+ * Pass 1 of Visual QA lets the Civil Drafter *see* the site before it
  * drafts. This module is the second pass: after the model has committed
  * linework, we render the background orthophoto into an evidence raster, build
  * a pavement mask + signed distance field from the actual pixels, and audit the

@@ -19,6 +19,7 @@ type HistoryEntry = { role: 'user' | 'model'; parts: Array<Part | { text: string
 import { isFreeCadMode } from './freeCadPolicy.ts';
 import { getActiveTrialTurnId } from './freeCadTrial.ts';
 import { getDeviceFingerprint } from './deviceFingerprint.ts';
+import { withOptionalUserApiKeyHeaders } from './apiAuth.ts';
 
 interface VertexChatInit {
   model: string;
@@ -26,6 +27,10 @@ interface VertexChatInit {
   generationConfig?: Record<string, unknown>;
   /** Override default `/api/vertex/stream` endpoint (e.g. for local dev). */
   endpoint?: string;
+  /** Model the proxy may retry once on if this turn produces no text. */
+  fallbackModel?: string;
+  /** LandSurv Enabling Key (`lsa_…`) already resolved by the caller. */
+  apiKey?: string;
 }
 
 export interface StreamChunk { text: string }
@@ -56,14 +61,18 @@ export class VertexChat {
   private readonly model: string;
   private readonly systemInstruction?: string;
   private readonly generationConfig?: Record<string, unknown>;
+  private readonly fallbackModel?: string;
   private readonly endpoint: string;
+  private readonly apiKey?: string;
   private readonly history: HistoryEntry[] = [];
 
   constructor(init: VertexChatInit) {
     this.model = init.model;
     this.systemInstruction = init.systemInstruction;
     this.generationConfig = init.generationConfig;
+    this.fallbackModel = init.fallbackModel;
     this.endpoint = init.endpoint || '/api/vertex/stream';
+    this.apiKey = init.apiKey?.trim() || undefined;
   }
 
   /**
@@ -94,13 +103,26 @@ export class VertexChat {
       : {};
     const resp = await fetch(this.endpoint, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...freeCadHeaders },
+      // Hosted AI is gated server-side: paid plans are proven by the billing
+      // user id, and LandSurv Enabling Keys (`lsa_…`) prove access directly.
+      // This path used to send only the user id, so valid key holders without a
+      // subscription were rejected with 402 PAID_PLAN_REQUIRED even though the
+      // same key authenticated on every other route.
+      headers: {
+        ...withOptionalUserApiKeyHeaders({
+          'Content-Type': 'application/json',
+          ...freeCadHeaders,
+        }),
+        // The key the caller resolved wins over a stale stored credential.
+        ...(this.apiKey ? { Authorization: `Bearer ${this.apiKey}` } : {}),
+      },
       body: JSON.stringify({
         model: this.model,
         systemInstruction: this.systemInstruction,
         generationConfig: this.generationConfig,
         history: historySnapshot,
         message: messageParts,
+        ...(this.fallbackModel ? { fallbackModel: this.fallbackModel } : {}),
       }),
     });
 

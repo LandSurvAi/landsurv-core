@@ -1,7 +1,7 @@
 /**
  * gimbalRoadModel.ts
  *
- * GIMBAL VISION — MATHEMATICAL ROAD MODEL FOR MULTI-PASS DRAFTING
+ * VISUAL QA — MATHEMATICAL ROAD MODEL FOR MULTI-PASS DRAFTING
  * ───────────────────────────────────────────────────────────────
  * A road take is not just linework: it is a corridor with a station, a bearing,
  * a width and an opposite edge at every cross-section. Frames are useful for

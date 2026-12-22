@@ -157,6 +157,18 @@ export const ToolbarDimensionIcon: React.FC<IconProps> = (props) => (
   </Base>
 );
 
+/** Two survey points joined by a sight line with a bearing arc — inverse. */
+export const ToolbarInverseIcon: React.FC<IconProps> = (props) => (
+  <Base {...props}>
+    <path d="M5.6 18.2 18.3 6.4" strokeWidth="1.5" strokeLinecap="round" />
+    <path d="M5.6 13.9a4.3 4.3 0 0 0 4.3 4.3" strokeWidth="1.1" strokeDasharray="1.4 1.4" opacity="0.75" />
+    <circle cx="5.6" cy="18.2" r="1.9" fill="currentColor" stroke="none" fillOpacity="0.85" />
+    <circle cx="18.3" cy="6.4" r="1.9" fill="currentColor" stroke="none" fillOpacity="0.85" />
+    <path d="M15.2 4.1h4.9v4.9" strokeWidth="1.2" opacity="0.6" strokeLinecap="round" />
+    <path d="M12.4 9.4h3.4M12.4 9.4v2.2" strokeWidth="1.1" strokeLinecap="round" opacity="0.55" />
+  </Base>
+);
+
 /** Standards sheet: code table grid with a verified check — CAD standards. */
 export const ToolbarStandardsIcon: React.FC<IconProps> = (props) => (
   <Base {...props}>

@@ -21,7 +21,7 @@
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useAppState } from '../contexts/AppStateContext.tsx';
-import type { PointList, SurveyLine, CustomSymbol, StreetLabel, ParcelLabel } from '../types.ts';
+import type { PointList, SurveyLine, Centerline, CustomSymbol, StreetLabel, ParcelLabel } from '../types.ts';
 import {
   C3DSyncCategory,
   C3DSyncDirection,
@@ -61,7 +61,7 @@ export interface C3DSyncCenterProps {
   /** Live React state slices (same ones useC3DStateSync serializes). */
   pointLists: PointList[];
   lines: SurveyLine[];
-  centerlines: SurveyLine[];
+  centerlines: Centerline[];
   customSymbols: CustomSymbol[];
   streetLabels: StreetLabel[];
   parcelLabels: ParcelLabel[];
@@ -142,7 +142,7 @@ export const C3DSyncCenter: React.FC<C3DSyncCenterProps> = ({
       lineType: l.lineType ?? null,
       lineWeight: l.lineWeight ?? null,
     })) satisfies C3DLayerRecord[],
-    linework: buildLsaiLinework(lines, centerlines),
+    linework: buildLsaiLinework(lines, []),
     annotations: buildLsaiAnnotations(streetLabels, parcelLabels),
     symbols: customSymbols.filter(s => !s.hidden).map(s => ({
       name: s.name,
@@ -591,7 +591,9 @@ function SyncGlyph() {
 // ── LSAI-side snapshot builders (mirrors WebappStateMapper on the DLL) ──────
 
 function buildLsaiLinework(lines: SurveyLine[], centerlines: SurveyLine[]): C3DLineRecord[] {
-  const all = [...(lines ?? []), ...(centerlines ?? [])].filter(l => !l.hidden);
+  // The steep-slope pre-cull overlay is a screen-only comparison aid.
+  const all = [...(lines ?? []), ...(centerlines ?? [])]
+    .filter(l => !l.hidden && l.type !== 'steep-slope-preview');
   const groups = new Map<string, SurveyLine[]>();
   let standalone = 0;
   for (const line of all) {

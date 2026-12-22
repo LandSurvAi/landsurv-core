@@ -39,6 +39,7 @@ function baselineFeature(snapshot: TimelineSnapshot, label?: string): TimelineFe
       || snapshot.centerlines.length > 0
       || snapshot.contourLabels.length > 0
       || snapshot.boundaryFiles.length > 0
+      || (snapshot.steepSlopeRuns?.length ?? 0) > 0
       ? 'Imported project'
       : 'Empty project'),
     createdAt: Date.now(),
@@ -254,6 +255,7 @@ export function appendEventFeature(
     ...(parentFeatureId ? { parentFeatureId } : {}),
     ...(options.icon ? { icon: options.icon } : {}),
     ...(options.detail ? { detail: options.detail } : {}),
+    ...(options.calcId ? { calcId: options.calcId } : {}),
   };
 
   const features = document.features.slice();
@@ -396,7 +398,7 @@ export function updateFeatureAndReplay(
 export function rebuildTimeline(document: TimelineDocument): TimelineMutationResult {
   const baseline = document.features[0];
   if (!baseline) {
-    return { document, snapshot: { pointLists: [], lines: [], centerlines: [], contourLabels: [], boundaryFiles: [] }, committed: false };
+    return { document, snapshot: { pointLists: [], lines: [], centerlines: [], contourLabels: [], boundaryFiles: [], steepSlopeRuns: [] }, committed: false };
   }
 
   let working = baseline.snapshot;
@@ -533,7 +535,8 @@ export function renameTimelineFeature(
 }
 
 function baselineFeatureSnapshot(document: TimelineDocument): TimelineSnapshot {
-  return document.features[0]?.snapshot ?? { pointLists: [], lines: [], centerlines: [], contourLabels: [], boundaryFiles: [] };
+  return document.features[0]?.snapshot
+    ?? { pointLists: [], lines: [], centerlines: [], contourLabels: [], boundaryFiles: [], steepSlopeRuns: [] };
 }
 
 /** Compute display statuses without mutating the stored features. */
@@ -577,6 +580,7 @@ export function serializeTimelineDocument(
       isGroup: feature.isGroup,
       ...(feature.icon ? { icon: feature.icon } : {}),
       ...(feature.detail ? { detail: feature.detail } : {}),
+      ...(feature.calcId ? { calcId: feature.calcId } : {}),
       stale: feature.stale,
       error: feature.error,
     }));
@@ -604,6 +608,7 @@ export function deserializeTimelineDocument(
   const baselineSnapshot: TimelineSnapshot = {
     ...serialized.baselineSnapshot,
     boundaryFiles: serialized.baselineSnapshot.boundaryFiles ?? [],
+    steepSlopeRuns: serialized.baselineSnapshot.steepSlopeRuns ?? [],
   };
   const baseline = baselineFeature(baselineSnapshot);
   baseline.id = serialized.baselineFeatureId || baseline.id;

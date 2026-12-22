@@ -250,7 +250,7 @@ const DemoRequestModal: React.FC<DemoRequestModalProps> = ({ isOpen, onClose }) 
             </div>
 
             <div className="rounded-xl p-3.5 bg-gradient-to-br from-amber-500/15 via-orange-500/10 to-yellow-500/15 border-2 border-dashed border-amber-400/60 text-xs text-amber-100 leading-snug shadow-[inset_0_0_30px_-10px_rgba(251,191,36,0.25)]">
-              <span className="font-black uppercase tracking-wider text-amber-300">⚠️ Heads up:</span> LandSurv.ai is <span className="font-bold text-amber-200">experimental software</span>. This Day Pass is a <span className="font-bold text-amber-200">demo</span> for evaluation. Always verify results against your trusted tools.
+              <span className="font-black uppercase tracking-wider text-amber-300">⚠️ Heads up:</span> This Day Pass is for <span className="font-bold text-amber-200">evaluation</span>. LandSurv.ai is under active development, so always verify results against your trusted tools.
             </div>
 
             <div className="rounded-xl bg-gray-950/40 border-2 border-dashed border-emerald-400/40 overflow-hidden">

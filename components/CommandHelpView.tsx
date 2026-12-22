@@ -102,6 +102,11 @@ export const CommandHelpView: React.FC<CommandHelpViewProps> = ({
                     </span>
                     <span style={{ fontSize: px(10.5) }} className="min-w-0 break-words font-mono leading-snug text-slate-100">
                       {entry.description}
+                      {entry.aliases?.length ? (
+                        <span style={{ fontSize: px(9.5) }} className="ml-1.5 font-mono text-slate-400">
+                          alias {entry.aliases.join(' · ').toUpperCase()}
+                        </span>
+                      ) : null}
                       {entry.note ? (
                         <span style={{ fontSize: px(9.5) }} className="ml-1.5 font-mono italic text-slate-400">
                           {entry.note}

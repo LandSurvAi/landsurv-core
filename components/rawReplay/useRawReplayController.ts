@@ -1,8 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import { parseRawSurvey } from '../../services/rawReplay/parser';
+import { analyzeSurfaceElevations, type SurfaceElevationReport } from '../../services/rawReplay/surfaceQuality';
 import { buildRawSummary, buildRawSummaryAt } from '../../services/rawReplay/summary';
 import { resolveBase } from '../../services/rawReplay/baseStations';
 import type { EquipmentKind, RawImportOptions, RawObservation, RawSetup, RawSurvey } from '../../services/rawReplay/types';
+import type { VegetationRenderStats } from './vegetation3d';
+import type { TraceDirectionArrowStyle } from './traceArrows';
+import { RAW_REPLAY_FLY_SPEED_MAX, RAW_REPLAY_FLY_SPEED_MIN } from './freeFlyCamera';
 
 export type EquipmentOverride = 'auto' | 'total-station' | 'gnss-rover';
 export type ReplayTimingMode = 'steady' | 'field-clock' | 'pause-on-setup';
@@ -12,9 +16,7 @@ export type ReplayMotionMode = 'glide' | 'step';
 export type PointLabelMode = 'active' | 'recent' | 'all-past' | 'off';
 export type TraceColorMode = 'equipment' | 'setup' | 'elevation' | 'custom';
 export type SimulationLineType = 'solid' | 'dashed' | 'dotted' | 'dash-dot';
-export type ShotMarkerShape = 'x' | 'plus' | 'dot' | 'square' | 'diamond';
 export const RAW_REPLAY_LINE_TYPES: SimulationLineType[] = ['solid', 'dashed', 'dotted', 'dash-dot'];
-export const RAW_REPLAY_MARKER_SHAPES: ShotMarkerShape[] = ['x', 'plus', 'dot', 'square', 'diamond'];
 
 /** Per-equipment trace appearance used when trace color mode is `equipment`. */
 export interface RawReplayTraceEquipmentStyle {
@@ -64,8 +66,22 @@ export const traceEquipmentStyleFor = (
 });
 
 export type SightRayMode = 'live' | 'off';
-export type Basemap3DType = 'naip' | 'satellite' | 'hybrid' | 'roadmap' | 'terrain';
+/** `sam-geo` is the historical mode id; sampling is local raster analysis. */
+export type VegetationMode = 'sam-geo' | 'survey-points';
+export type Basemap3DType =
+  | 'naip'
+  | 'pasda'
+  | 'state-imagery'
+  | 'usgs-topo'
+  | 'usgs-3dep-hillshade'
+  | 'satellite'
+  | 'hybrid'
+  | 'roadmap'
+  | 'terrain';
 export type Scene3DTool = 'select' | 'orbit' | 'pan' | 'measure' | 'point' | 'polyline';
+
+/** Experimental AI regeneration of the draped ground raster. */
+export type AiGroundUpscaleStatus = 'idle' | 'running' | 'ready' | 'error';
 
 /**
  * Agent-scoped visual style for the Raw Replay scene. This is a simulation
@@ -77,16 +93,18 @@ export interface RawReplayStyleSettings {
   pointSize: number;
   /** Additive glow strength for point markers (0..1). */
   pointGlow: number;
-  /** Marker tint. */
+  /** Marker tint for painted topo Xs. */
   pointColor: string;
-  /** Simulation glyph shape for recorded shots. */
-  pointShape: ShotMarkerShape;
   /** Glyph bar thickness multiplier for recorded shots. */
   pointLineWeight: number;
   /** Seconds a past-shot marker remains visible; 0 keeps all past markers. */
   pointTtl: number;
   /** Draw markers for shots ahead of the playhead. */
   showFuturePoints: boolean;
+  /** Default framing multiplier for the Follow Pole auto-follow camera (1 = auto-fit). */
+  followZoom: number;
+  /** User multiplier for free-fly and ground-walk travel speed (1 = default). */
+  flySpeed: number;
 
   /** Opacity of the live survey trace (0..1). */
   traceGlow: number;
@@ -102,6 +120,16 @@ export interface RawReplayStyleSettings {
   traceTtl: number;
   /** Per-equipment color and line style used by trace color mode `equipment`. */
   traceEquipmentStyles: Partial<Record<EquipmentKind, RawReplayTraceEquipmentStyle>>;
+  /** Draw periodic arrows along the live trace to show walking direction. */
+  traceArrows: boolean;
+  /** Distance between direction arrows in survey/job units. */
+  traceArrowSpacing: number;
+  /** Glyph shape drawn between trace points. */
+  traceArrowStyle: TraceDirectionArrowStyle;
+  /** Multiplier applied to arrow arm length. */
+  traceArrowScale: number;
+  /** Size arrows from the inverse of local shot spacing. */
+  traceArrowAutoScale: boolean;
 
   /** Sight-ray beam color. */
   rayColor: string;
@@ -165,29 +193,51 @@ export interface RawReplayStyleSettings {
   /** Seconds callouts remain visible after the last shot; 0 persists. */
   labelTtl: number;
 
+  /** Show clouds, fog and precipitation; the sky, sun, moon and stars stay visible. */
+  showAtmosphere: boolean;
+  /** Show the historical cloud deck and the precipitation it carries when atmosphere effects are on. */
+  showClouds: boolean;
   /** Sky clock source: the recorded field time or a forced local time. */
   skyTimeMode: 'recorded' | 'fixed';
   /** Local HH:MM clock used when skyTimeMode is fixed. */
   skyTime: string;
+  /** Multiplier for indirect light: sky fill, ground bounce and environment reflections. */
+  globalIllumination: number;
 }
 
+/** Previous shipped defaults; only untouched saves migrate to the new ones. */
+const LEGACY_DEFAULT_TRACE_COLOR = '#22d3ee';
+const LEGACY_DEFAULT_TRACE_GLOW = 0.72;
+const LEGACY_DEFAULT_POINT_COLOR = '#f97316';
+const LEGACY_DEFAULT_TRACE_ARROW_SCALE = 1;
+
 export const RAW_REPLAY_STYLE_STORAGE_KEY = 'landsurv.rawReplay.style.v1';
+
+/** Tightest auto-follow framing (closest to the pole) and furthest supported zoom-out. */
+export const RAW_REPLAY_FOLLOW_ZOOM_MIN = 0.85;
+export const RAW_REPLAY_FOLLOW_ZOOM_MAX = 12;
 
 export const DEFAULT_RAW_REPLAY_STYLE: RawReplayStyleSettings = {
   pointSize: 1,
   pointGlow: 0.9,
-  pointColor: '#ffffff',
-  pointShape: 'x',
+  pointColor: '#ff0000',
   pointLineWeight: 1,
   pointTtl: 0,
   showFuturePoints: true,
-  traceGlow: 0.72,
+  followZoom: 1,
+  flySpeed: 1,
+  traceGlow: 1,
   traceTail: 120,
-  traceColor: '#22d3ee',
+  traceColor: '#ff0000',
   traceLineType: 'solid',
   traceLineWeight: 1,
   traceTtl: 0,
   traceEquipmentStyles: {},
+  traceArrows: true,
+  traceArrowSpacing: 25,
+  traceArrowStyle: 'chevron',
+  traceArrowScale: 0.4,
+  traceArrowAutoScale: false,
   rayColor: '#38bdf8',
   rayLineType: 'solid',
   rayLineWeight: 1,
@@ -216,8 +266,11 @@ export const DEFAULT_RAW_REPLAY_STYLE: RawReplayStyleSettings = {
   labelColor: '#ecfeff',
   labelScale: 1,
   labelTtl: 0,
+  showAtmosphere: true,
+  showClouds: true,
   skyTimeMode: 'recorded',
   skyTime: '12:00',
+  globalIllumination: 1,
 };
 
 export interface SetupPlaybackSummary {
@@ -260,6 +313,10 @@ export interface RawReplayController {
   rawFile: { name: string; content: string } | null;
   survey: RawSurvey | null;
   parseError: string | null;
+  /** Robust zero/bozo elevation QA for the review surface. */
+  surfaceElevationReport: SurfaceElevationReport | null;
+  includeSurfaceOutliers: boolean;
+  setIncludeSurfaceOutliers: (value: boolean) => void;
   loading: boolean;
   playhead: number;
   /** Fractional interpolation progress (0..1) from the previous observation to `playhead`. */
@@ -331,10 +388,41 @@ export interface RawReplayController {
   setGridOpacity: (value: number) => void;
   showBasemap: boolean;
   setShowBasemap: (value: boolean) => void;
+  /** Aerial-imagery-derived 3D grass layer over the drapemap. */
+  showVegetation: boolean;
+  setShowVegetation: (value: boolean) => void;
+  /** Deciduous and pine trees on the aerial vegetation layer (off by default). */
+  showTrees: boolean;
+  setShowTrees: (value: boolean) => void;
+  /** Ambient AI-driven wildlife (diurnal birds & nocturnal bats). */
+  showWildlife: boolean;
+  setShowWildlife: (value: boolean) => void;
+  /** Aerial imagery sampling or surveyed tree/vegetation points. */
+  vegetationMode: VegetationMode;
+  setVegetationMode: (value: VegetationMode) => void;
+  /** Shared vegetation counts so the floating rail and docked panel stay in sync. */
+  vegetationStats: VegetationRenderStats | null;
+  setVegetationStats: (stats: VegetationRenderStats | null) => void;
   basemapType: Basemap3DType;
   setBasemapType: (value: Basemap3DType) => void;
   basemapOpacity: number;
   setBasemapOpacity: (value: number) => void;
+  /** Opacity of the ground disc, TIN terrain, and draped map (0.15..1). */
+  groundOpacity: number;
+  setGroundOpacity: (value: number) => void;
+  /** Experimental AI-regenerated ground texture (visualization only). */
+  aiGroundUpscaleEnabled: boolean;
+  setAiGroundUpscaleEnabled: (value: boolean) => void;
+  aiGroundUpscaleStatus: AiGroundUpscaleStatus;
+  aiGroundUpscaleMessage: string | null;
+  aiGroundUpscaleDataUrl: string | null;
+  aiGroundUpscaleRequestId: number;
+  requestAiGroundUpscale: () => void;
+  completeAiGroundUpscale: (dataUrl: string, message?: string) => void;
+  failAiGroundUpscale: (message: string) => void;
+  /** Opacity of the articulated survey instruments (0.15..1). */
+  instrumentOpacity: number;
+  setInstrumentOpacity: (value: number) => void;
   searchQuery: string;
   setSearchQuery: (value: string) => void;
   selectedSetupFilter: string;
@@ -380,9 +468,6 @@ const asHex = (value: unknown, fallback: string): string =>
 const asLineType = (value: unknown, fallback: SimulationLineType): SimulationLineType =>
   RAW_REPLAY_LINE_TYPES.includes(value as SimulationLineType) ? value as SimulationLineType : fallback;
 
-const asMarkerShape = (value: unknown, fallback: ShotMarkerShape): ShotMarkerShape =>
-  RAW_REPLAY_MARKER_SHAPES.includes(value as ShotMarkerShape) ? value as ShotMarkerShape : fallback;
-
 const asNumber = (value: unknown, fallback: number, min: number, max: number): number => {
   const numeric = Number(value ?? fallback);
   return Number.isFinite(numeric) ? clamp(numeric, min, max) : fallback;
@@ -421,18 +506,44 @@ const loadRawReplayStyle = (): RawReplayStyleSettings => {
     return {
       pointSize: asNumber(parsed.pointSize, d.pointSize, 0.5, 2.5),
       pointGlow: asNumber(parsed.pointGlow, d.pointGlow, 0, 1),
-      pointColor: asHex(parsed.pointColor, d.pointColor),
-      pointShape: asMarkerShape(parsed.pointShape, d.pointShape),
+      pointColor: parsed.pointColor === LEGACY_DEFAULT_POINT_COLOR
+        ? d.pointColor
+        : asHex(parsed.pointColor, d.pointColor),
       pointLineWeight: asNumber(parsed.pointLineWeight, d.pointLineWeight, 0.5, 3),
       pointTtl: asNumber(parsed.pointTtl, d.pointTtl, 0, 120),
       showFuturePoints: parsed.showFuturePoints !== false,
-      traceGlow: asNumber(parsed.traceGlow, d.traceGlow, 0, 1),
+      followZoom: asNumber(
+        parsed.followZoom,
+        d.followZoom,
+        RAW_REPLAY_FOLLOW_ZOOM_MIN,
+        RAW_REPLAY_FOLLOW_ZOOM_MAX,
+      ),
+      flySpeed: asNumber(
+        parsed.flySpeed,
+        d.flySpeed,
+        RAW_REPLAY_FLY_SPEED_MIN,
+        RAW_REPLAY_FLY_SPEED_MAX,
+      ),
+      traceGlow: parsed.traceGlow === LEGACY_DEFAULT_TRACE_GLOW
+        ? d.traceGlow
+        : asNumber(parsed.traceGlow, d.traceGlow, 0, 1),
       traceTail: Math.round(asNumber(parsed.traceTail, d.traceTail, 10, 600)),
-      traceColor: asHex(parsed.traceColor, d.traceColor),
+      traceColor: parsed.traceColor === LEGACY_DEFAULT_TRACE_COLOR
+        ? d.traceColor
+        : asHex(parsed.traceColor, d.traceColor),
       traceLineType: asLineType(parsed.traceLineType, d.traceLineType),
       traceLineWeight: asNumber(parsed.traceLineWeight, d.traceLineWeight, 0.5, 6),
       traceTtl: asNumber(parsed.traceTtl, d.traceTtl, 0, 120),
       traceEquipmentStyles: asTraceEquipmentStyles(parsed.traceEquipmentStyles),
+      traceArrows: parsed.traceArrows !== false,
+      traceArrowSpacing: asNumber(parsed.traceArrowSpacing, d.traceArrowSpacing, 5, 250),
+      traceArrowStyle: parsed.traceArrowStyle === 'arrow' || parsed.traceArrowStyle === 'triangle'
+        ? parsed.traceArrowStyle
+        : d.traceArrowStyle,
+      traceArrowScale: parsed.traceArrowScale === LEGACY_DEFAULT_TRACE_ARROW_SCALE
+        ? d.traceArrowScale
+        : asNumber(parsed.traceArrowScale, d.traceArrowScale, 0.1, 2.5),
+      traceArrowAutoScale: parsed.traceArrowAutoScale === true,
       rayColor: asHex(parsed.rayColor, d.rayColor),
       rayLineType: asLineType(parsed.rayLineType, d.rayLineType),
       rayLineWeight: asNumber(parsed.rayLineWeight, d.rayLineWeight, 0.5, 6),
@@ -461,8 +572,11 @@ const loadRawReplayStyle = (): RawReplayStyleSettings => {
       labelColor: asHex(parsed.labelColor, d.labelColor),
       labelScale: asNumber(parsed.labelScale, d.labelScale, 0.6, 2.5),
       labelTtl: asNumber(parsed.labelTtl, d.labelTtl, 0, 120),
+      showAtmosphere: parsed.showAtmosphere !== false,
+      showClouds: parsed.showClouds !== false,
       skyTimeMode: parsed.skyTimeMode === 'fixed' ? 'fixed' : 'recorded',
       skyTime: asClockTime(parsed.skyTime, d.skyTime),
+      globalIllumination: asNumber(parsed.globalIllumination, d.globalIllumination, 0, 2),
     };
   } catch {
     return DEFAULT_RAW_REPLAY_STYLE;
@@ -501,10 +615,10 @@ export const useRawReplayController = ({
   const [timingMode, setTimingMode] = useState<ReplayTimingMode>('steady');
   const [cameraFollowMode, setCameraFollowMode] = useState<CameraFollowMode>('follow-shot');
   const [verticalExaggeration, setVerticalExaggeration] = useState(1);
-  const [equipmentScaleMode, setEquipmentScaleMode] = useState<EquipmentScaleMode>('auto');
+  const [equipmentScaleMode, setEquipmentScaleMode] = useState<EquipmentScaleMode>('true');
   const [motionMode, setMotionMode] = useState<ReplayMotionMode>('glide');
   const [pointLabelMode, setPointLabelMode] = useState<PointLabelMode>('recent');
-  const [traceColorMode, setTraceColorMode] = useState<TraceColorMode>('equipment');
+  const [traceColorMode, setTraceColorMode] = useState<TraceColorMode>('custom');
   const [styleSettings, setStyleSettings] = useState<RawReplayStyleSettings>(loadRawReplayStyle);
   const [sightRayMode, setSightRayMode] = useState<SightRayMode>('live');
   const [active3DTool, setActive3DTool] = useState<Scene3DTool>('select');
@@ -521,23 +635,54 @@ export const useRawReplayController = ({
   const [gridSpacing, setGridSpacing] = useState(1);
   const [gridOpacity, setGridOpacity] = useState(1);
   const [showBasemap, setShowBasemap] = useState(true);
-  const [basemapType, setBasemapType] = useState<Basemap3DType>('hybrid');
+  const [basemapType, setBasemapType] = useState<Basemap3DType>('naip');
   const [basemapOpacity, setBasemapOpacity] = useState(0.82);
+  const [groundOpacity, setGroundOpacity] = useState(1);
+  const [instrumentOpacity, setInstrumentOpacity] = useState(1);
+  const [aiGroundUpscaleEnabled, setAiGroundUpscaleEnabled] = useState(false);
+  const [aiGroundUpscaleStatus, setAiGroundUpscaleStatus] = useState<AiGroundUpscaleStatus>('idle');
+  const [aiGroundUpscaleMessage, setAiGroundUpscaleMessage] = useState<string | null>(null);
+  const [aiGroundUpscaleDataUrl, setAiGroundUpscaleDataUrl] = useState<string | null>(null);
+  const [aiGroundUpscaleRequestId, setAiGroundUpscaleRequestId] = useState(0);
+  const [showVegetation, setShowVegetation] = useState(true);
+  const [showTrees, setShowTrees] = useState(false);
+  const [showWildlife, setShowWildlife] = useState(true);
+  const [vegetationMode, setVegetationMode] = useState<VegetationMode>('sam-geo');
+  const [vegetationStats, setVegetationStats] = useState<VegetationRenderStats | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedSetupFilter, setSelectedSetupFilter] = useState<string>('all');
   const [importOpen, setImportOpen] = useState(false);
   const [importOptions, setImportOptions] = useState<RawImportOptions>({
     pointList: true,
     traverse: true,
-    tin: false,
+    tin: true,
     attachRaw: true,
   });
+  const [includeSurfaceOutliers, setIncludeSurfaceOutliers] = useState(false);
   const [flash, setFlash] = useState<string | null>(null);
   const [focusShotSignal, setFocusShotSignal] = useState(0);
 
   const requestFocusCurrentShot = useCallback(() => {
     setCameraFollowMode(prev => (prev === 'free' ? 'follow-shot' : prev));
     setFocusShotSignal(prev => prev + 1);
+  }, []);
+
+  const requestAiGroundUpscale = useCallback(() => {
+    setAiGroundUpscaleStatus('running');
+    setAiGroundUpscaleMessage('Upscaling the ground image with AI…');
+    setAiGroundUpscaleRequestId(prev => prev + 1);
+  }, []);
+
+  const completeAiGroundUpscale = useCallback((dataUrl: string, message?: string) => {
+    setAiGroundUpscaleDataUrl(dataUrl);
+    setAiGroundUpscaleEnabled(true);
+    setAiGroundUpscaleStatus('ready');
+    setAiGroundUpscaleMessage(message ?? 'AI ground texture ready. Experimental visualization only.');
+  }, []);
+
+  const failAiGroundUpscale = useCallback((message: string) => {
+    setAiGroundUpscaleStatus('error');
+    setAiGroundUpscaleMessage(message);
   }, []);
 
   const updateStyleSettings = useCallback((patch: Partial<RawReplayStyleSettings>) => {
@@ -604,7 +749,17 @@ export const useRawReplayController = ({
     setEquipmentOverride('auto');
     setSelectedSetupFilter('all');
     setSearchQuery('');
+    setIncludeSurfaceOutliers(false);
   }, [survey]);
+
+  // An AI ground texture is registered to one imagery source and extent. When
+  // either changes, drop it instead of draping a stale raster over new tiles.
+  useEffect(() => {
+    setAiGroundUpscaleEnabled(false);
+    setAiGroundUpscaleStatus('idle');
+    setAiGroundUpscaleMessage(null);
+    setAiGroundUpscaleDataUrl(null);
+  }, [basemapType, survey]);
 
   useEffect(() => {
     if (!flash) return;
@@ -613,6 +768,10 @@ export const useRawReplayController = ({
   }, [flash]);
 
   const observations = useMemo(() => survey?.observations ?? [], [survey]);
+  const surfaceElevationReport = useMemo(
+    () => (survey ? analyzeSurfaceElevations(survey.observations, survey.job.units) : null),
+    [survey],
+  );
   const lastIndex = Math.max(0, observations.length - 1);
   const safePlayhead = Math.min(playhead, lastIndex);
   const current = observations[safePlayhead];
@@ -815,7 +974,10 @@ export const useRawReplayController = ({
 
   // Compute step duration in ms for a given observation transition
   const getStepDurationMs = useCallback((targetIdx: number): number => {
-    const baseMs = 950 / Math.max(0.1, speed);
+    // At true 1:1 the rig travels real site distances, so halve playback speed
+    // to keep the pole motion readable instead of racing between shots.
+    const effectiveSpeed = Math.max(0.1, speed * (equipmentScaleMode === 'true' ? 0.5 : 1));
+    const baseMs = 950 / effectiveSpeed;
     if (timingMode === 'steady') return clamp(baseMs, 28, 6000);
     const currObs = observations[targetIdx];
     const prevObs = observations[targetIdx - 1];
@@ -824,10 +986,10 @@ export const useRawReplayController = ({
     if (timingMode === 'field-clock' && currObs.fieldTimeMs != null && prevObs.fieldTimeMs != null && currObs.fieldTimeMs > prevObs.fieldTimeMs) {
       const fieldGap = clamp(currObs.fieldTimeMs - prevObs.fieldTimeMs, 400, 4800);
       const bonus = setupChanged ? 900 : 0;
-      return clamp((fieldGap + bonus) / Math.max(0.1, speed), 32, 8000);
+      return clamp((fieldGap + bonus) / effectiveSpeed, 32, 8000);
     }
-    return clamp(baseMs + (setupChanged ? 500 / Math.max(0.25, speed) : 0), 28, 6000);
-  }, [observations, speed, timingMode]);
+    return clamp(baseMs + (setupChanged ? 500 / Math.max(0.25, effectiveSpeed) : 0), 28, 6000);
+  }, [equipmentScaleMode, observations, speed, timingMode]);
 
   const stepStartRef = useRef<number>(0);
   const playheadRef = useRef<number>(playhead);
@@ -1031,15 +1193,18 @@ export const useRawReplayController = ({
 
   const confirmImport = useCallback(() => {
     if (!survey) return;
-    onImport(survey, importOptions);
+    onImport(survey, { ...importOptions, includeSurfaceOutliers });
     setImportOpen(false);
     setFlash('Added to the project. The raw file remains attached and read-only.');
-  }, [importOptions, onImport, survey]);
+  }, [importOptions, includeSurfaceOutliers, onImport, survey]);
 
   return {
     rawFile,
     survey,
     parseError,
+    surfaceElevationReport,
+    includeSurfaceOutliers,
+    setIncludeSurfaceOutliers,
     loading,
     playhead: safePlayhead,
     playheadProgress,
@@ -1110,10 +1275,33 @@ export const useRawReplayController = ({
     setGridOpacity,
     showBasemap,
     setShowBasemap,
+    showVegetation,
+    setShowVegetation,
+    showTrees,
+    setShowTrees,
+    showWildlife,
+    setShowWildlife,
+    vegetationMode,
+    setVegetationMode,
+    vegetationStats,
+    setVegetationStats,
     basemapType,
     setBasemapType,
     basemapOpacity,
     setBasemapOpacity,
+    groundOpacity,
+    setGroundOpacity,
+    aiGroundUpscaleEnabled,
+    setAiGroundUpscaleEnabled,
+    aiGroundUpscaleStatus,
+    aiGroundUpscaleMessage,
+    aiGroundUpscaleDataUrl,
+    aiGroundUpscaleRequestId,
+    requestAiGroundUpscale,
+    completeAiGroundUpscale,
+    failAiGroundUpscale,
+    instrumentOpacity,
+    setInstrumentOpacity,
     searchQuery,
     setSearchQuery,
     selectedSetupFilter,

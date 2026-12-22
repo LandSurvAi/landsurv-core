@@ -1888,7 +1888,7 @@ Once you have standards, click the spreadsheet button to edit them.`,
           </div>
           <div className="flex flex-col gap-2">
             <button
-              onClick={handleSendMessage}
+              onClick={() => void handleSendMessage()}
               disabled={!input.trim() || loading}
               className={`px-6 py-2 ${turboMode ? 'bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-600 hover:to-orange-600' : 'bg-cyan-500/90 hover:bg-cyan-400'} text-white rounded-lg font-medium transition-colors disabled:bg-white/[0.09] disabled:cursor-not-allowed`}
             >

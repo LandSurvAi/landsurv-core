@@ -136,10 +136,14 @@ const precipitationFor = (
   return { kind, intensity: Math.max(rainIntensity, snowIntensity, codeIntensity) };
 };
 
-/** Map an Open-Meteo archive payload to the replay weather model. */
+/** Map an Open-Meteo hourly payload to the replay weather model. */
 export const mapHistoricalWeather = (
   payload: OpenMeteoArchiveResponse,
   context: HistoricalWeatherContext,
+  source: { label: string; url: string } = {
+    label: 'Open-Meteo ERA5 historical reanalysis',
+    url: 'https://open-meteo.com/',
+  },
 ): HistoricalWeather | null => {
   const hourly = payload.hourly;
   const times = hourly?.time;
@@ -213,8 +217,8 @@ export const mapHistoricalWeather = (
     windSpeedKph,
     windDirectionDeg,
     temperatureC,
-    sourceLabel: 'Open-Meteo ERA5 historical reanalysis',
-    sourceUrl: 'https://open-meteo.com/',
+    sourceLabel: source.label,
+    sourceUrl: source.url,
     approximateLocation: context.approximateLocation,
     approximateTime: context.approximateTime,
   };
@@ -263,7 +267,23 @@ const writeCachedWeather = (key: string, weather: HistoricalWeather): void => {
   }
 };
 
-/** Fetch the recorded hour's historical weather. Returns null when unavailable. */
+const fetchWeatherPayload = async (
+  url: string,
+  signal?: AbortSignal,
+): Promise<OpenMeteoArchiveResponse | null> => {
+  try {
+    const response = await fetch(url, {
+      signal,
+      headers: { Accept: 'application/json' },
+    });
+    if (!response.ok) return null;
+    return await response.json() as OpenMeteoArchiveResponse;
+  } catch {
+    return null;
+  }
+};
+
+/** Fetch the recorded hour's weather. Returns null when unavailable. */
 export const fetchHistoricalWeather = async (
   context: HistoricalWeatherContext,
   signal?: AbortSignal,
@@ -279,38 +299,72 @@ export const fetchHistoricalWeather = async (
   const cached = readCachedWeather(cacheKey);
   if (cached) return cached;
 
-  const params = new URLSearchParams({
+  const archiveFields = [
+    'cloud_cover',
+    'precipitation',
+    'rain',
+    'snowfall',
+    'weather_code',
+    'visibility',
+    'wind_speed_10m',
+    'wind_direction_10m',
+    'temperature_2m',
+  ].join(',');
+  // Visibility is not offered by every recent forecast model; omitting it keeps
+  // the fallback request valid and the mapper simply reports visibility as null.
+  const recentFields = [
+    'cloud_cover',
+    'precipitation',
+    'rain',
+    'snowfall',
+    'weather_code',
+    'wind_speed_10m',
+    'wind_direction_10m',
+    'temperature_2m',
+  ].join(',');
+  const shared = {
     latitude: context.latitudeDeg.toFixed(4),
     longitude: context.longitudeDeg.toFixed(4),
-    start_date: addDays(dateIso, -1),
-    end_date: addDays(dateIso, 1),
-    hourly: [
-      'cloud_cover',
-      'precipitation',
-      'rain',
-      'snowfall',
-      'weather_code',
-      'visibility',
-      'wind_speed_10m',
-      'wind_direction_10m',
-      'temperature_2m',
-    ].join(','),
     timezone: 'auto',
     wind_speed_unit: 'kmh',
     precipitation_unit: 'mm',
+  };
+  const archiveParams = new URLSearchParams({
+    ...shared,
+    start_date: addDays(dateIso, -1),
+    end_date: addDays(dateIso, 1),
+    hourly: archiveFields,
   });
 
-  try {
-    const response = await fetch(`https://archive-api.open-meteo.com/v1/archive?${params}`, {
-      signal,
-      headers: { Accept: 'application/json' },
+  const archive = await fetchWeatherPayload(
+    `https://archive-api.open-meteo.com/v1/archive?${archiveParams}`,
+    signal,
+  );
+  let weather = archive ? mapHistoricalWeather(archive, context) : null;
+
+  // ERA5 lags real time by several days. For a recent survey, ask the live
+  // recent/forecast endpoint so the deck still follows actual local weather
+  // instead of dropping straight to the fair-weather fallback.
+  const recentWindowMs = 20 * 24 * 60 * 60 * 1000;
+  if (!weather && !signal?.aborted && Math.abs(Date.now() - context.clockMs) <= recentWindowMs) {
+    const recentParams = new URLSearchParams({
+      ...shared,
+      past_days: '14',
+      forecast_days: '16',
+      hourly: recentFields,
     });
-    if (!response.ok) return null;
-    const payload = await response.json() as OpenMeteoArchiveResponse;
-    const weather = mapHistoricalWeather(payload, context);
-    if (weather) writeCachedWeather(cacheKey, weather);
-    return weather;
-  } catch {
-    return null;
+    const recent = await fetchWeatherPayload(
+      `https://api.open-meteo.com/v1/forecast?${recentParams}`,
+      signal,
+    );
+    weather = recent
+      ? mapHistoricalWeather(recent, context, {
+          label: 'Open-Meteo recent weather',
+          url: 'https://open-meteo.com/',
+        })
+      : null;
   }
+
+  if (weather) writeCachedWeather(cacheKey, weather);
+  return weather;
 };

@@ -2,7 +2,7 @@
 // canvas slices. Intentionally free of any model/LLM call: labels are computed
 // synchronously so the toolbar tooltip and history panel are always instant.
 
-import type { PointList, SurveyLine, ContourLabel, Centerline, CanvasHatch } from '../types.ts';
+import type { PointList, SurveyLine, ContourLabel, Centerline, CanvasHatch, CalcObject, MapAreaLabel } from '../types.ts';
 
 export interface TrackedCanvasState {
   pointLists: PointList[];
@@ -11,6 +11,18 @@ export interface TrackedCanvasState {
   contourLabels: ContourLabel[];
   boundaryFiles?: unknown[];
   hatches?: CanvasHatch[];
+  areaLabels?: MapAreaLabel[];
+  calcs?: CalcObject[];
+  /** Ctrl+drag / Shift+click layout of station labels (per baseline). */
+  stationingLabels?: {
+    labelOffsetPxByBaseline: Record<string, number> | null;
+    labelRotationByBaseline: Record<string, number> | null;
+  };
+  /** Deed metadata and owner-name placements dragged on the canvas. */
+  deedLabelOffsets?: {
+    deedMetadataOffset: { x: number; y: number } | null;
+    ownerNameOffset: { x: number; y: number } | null;
+  };
 }
 
 const plural = (n: number, one: string, many = `${one}s`) =>
@@ -109,6 +121,60 @@ function describeBoundary(prev: unknown[], next: unknown[]): string | null {
   return 'Edited boundary';
 }
 
+function describeCalcs(prev: CalcObject[], next: CalcObject[]): string | null {
+  if (next.length > prev.length) {
+    const prevIds = new Set(prev.map(calc => calc.id));
+    const calc = next.find(candidate => !prevIds.has(candidate.id));
+    return calc ? `Created Calc ${calc.name}` : 'Created Calc';
+  }
+  if (next.length < prev.length) return 'Deleted Calc';
+  const prevById = new Map(prev.map(calc => [calc.id, calc]));
+  const changed = next.filter(calc => prevById.get(calc.id) !== calc);
+  if (changed.length === 0) return null;
+  const styleOnly = changed.every(calc => {
+    const before = prevById.get(calc.id);
+    if (!before) return false;
+    return before.name === calc.name
+      && before.category === calc.category
+      && before.notes === calc.notes
+      && before.visible === calc.visible
+      && before.areas === calc.areas
+      && (before.hatchPattern !== calc.hatchPattern
+        || before.hatchScale !== calc.hatchScale
+        || before.hatchAngle !== calc.hatchAngle
+        || before.hatchOpacity !== calc.hatchOpacity
+        || before.color !== calc.color);
+  });
+  return styleOnly ? 'Edited Calc hatch style' : 'Edited Calc';
+}
+
+function describeStationingLabels(
+  prev: TrackedCanvasState['stationingLabels'],
+  next: TrackedCanvasState['stationingLabels'],
+): string | null {
+  if (!next) return null;
+  if (!Object.is(prev?.labelOffsetPxByBaseline ?? null, next.labelOffsetPxByBaseline ?? null)) {
+    return 'Moved station labels';
+  }
+  if (!Object.is(prev?.labelRotationByBaseline ?? null, next.labelRotationByBaseline ?? null)) {
+    return 'Rotated station labels';
+  }
+  return 'Edited station labels';
+}
+
+function describeDeedLabelOffsets(
+  prev: TrackedCanvasState['deedLabelOffsets'],
+  next: TrackedCanvasState['deedLabelOffsets'],
+): string | null {
+  if (!next) return null;
+  const metadataMoved = !Object.is(prev?.deedMetadataOffset ?? null, next.deedMetadataOffset ?? null);
+  const ownerMoved = !Object.is(prev?.ownerNameOffset ?? null, next.ownerNameOffset ?? null);
+  if (metadataMoved && ownerMoved) return 'Moved deed labels';
+  if (metadataMoved) return 'Moved deed label';
+  if (ownerMoved) return 'Moved owner name';
+  return 'Edited deed labels';
+}
+
 function describeHatches(prev: CanvasHatch[], next: CanvasHatch[]): string | null {
   if (next.length > prev.length) {
     const added = next.length - prev.length;
@@ -127,6 +193,25 @@ function describeHatches(prev: CanvasHatch[], next: CanvasHatch[]): string | nul
   const changed = next.filter(h => prevById.get(h.id) !== h);
   if (changed.length === 1) return 'Edited hatch';
   if (changed.length > 1) return `Edited ${plural(changed.length, 'hatch', 'hatches')}`;
+  return null;
+}
+
+function describeAreaLabels(prev: MapAreaLabel[], next: MapAreaLabel[]): string | null {
+  if (next.length > prev.length) {
+    const added = next.length - prev.length;
+    const source = next.find(l => !prev.some(p => p.id === l.id))?.source;
+    const noun = source === 'ssurgo-soils' ? 'soil label' : source === 'fema-flood' ? 'flood label' : 'area label';
+    return `Placed ${plural(added, noun)}`;
+  }
+  if (next.length < prev.length) {
+    const removed = prev.length - next.length;
+    const source = prev.find(l => !next.some(p => p.id === l.id))?.source;
+    const noun = source === 'ssurgo-soils' ? 'soil label' : source === 'fema-flood' ? 'flood label' : 'area label';
+    return `Deleted ${plural(removed, noun)}`;
+  }
+  const prevById = new Map(prev.map(l => [l.id, l]));
+  const changed = next.filter(l => prevById.get(l.id) !== l);
+  if (changed.length > 0) return 'Edited area labels';
   return null;
 }
 
@@ -162,6 +247,18 @@ export function describeCanvasChange(
       case 'hatches':
         part = describeHatches(prev.hatches ?? [], next.hatches ?? []);
         break;
+      case 'areaLabels':
+        part = describeAreaLabels(prev.areaLabels ?? [], next.areaLabels ?? []);
+        break;
+      case 'calcs':
+        part = describeCalcs(prev.calcs ?? [], next.calcs ?? []);
+        break;
+      case 'stationingLabels':
+        part = describeStationingLabels(prev.stationingLabels, next.stationingLabels);
+        break;
+      case 'deedLabelOffsets':
+        part = describeDeedLabelOffsets(prev.deedLabelOffsets, next.deedLabelOffsets);
+        break;
       default:
         part = null;
     }
@@ -190,6 +287,10 @@ export function categorizeCanvasChange(
       case 'contourLabels': tags.add('contours'); break;
       case 'boundaryFiles': tags.add('boundary'); break;
       case 'hatches': tags.add('hatches'); break;
+      case 'areaLabels': tags.add('labels'); break;
+      case 'calcs': tags.add('calc'); break;
+      case 'stationingLabels': tags.add('stationing'); break;
+      case 'deedLabelOffsets': tags.add('deed'); break;
       default: break;
     }
   }

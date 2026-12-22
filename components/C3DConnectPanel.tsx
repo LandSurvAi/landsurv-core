@@ -63,13 +63,23 @@ interface SessionData {
   instructions: string[];
 }
 
-// Backend URL - always use production Cloud Run URL for C3D session API
-// Local frontend dev server can use production backend
-const API_BASE = (import.meta as any)?.env?.VITE_API_URL || 
-  'https://beta-landsurv-ai-y55gmt77ga-uw.a.run.app';
+// Resolve the API origin the same way the rest of the app does: an explicit
+// VITE_API_URL when the build sets one, otherwise this app's own origin. The
+// old fallback pointed at a beta Cloud Run service, so any build without
+// VITE_API_URL silently created Civil 3D sessions against beta.
+const resolveApiBase = (): string => {
+  const configured = (import.meta as any)?.env?.VITE_API_URL as string | undefined;
+  if (configured) return configured.replace(/\/api\/?$/, '').replace(/\/+$/, '');
+  if (typeof window !== 'undefined' && window.location?.origin) return window.location.origin;
+  return '';
+};
+const API_BASE = resolveApiBase();
 
-// Debug logging helper - outputs to console in format easy to copy
+// Development-only diagnostics. Response headers carry the session token, so
+// this never runs in a production build.
+const C3D_DEBUG = Boolean((import.meta as any)?.env?.DEV);
 const debugLog = (category: string, message: string, data?: any) => {
+  if (!C3D_DEBUG) return;
   const timestamp = new Date().toISOString();
   const prefix = `[C3D-Debug ${timestamp}] [${category}]`;
   

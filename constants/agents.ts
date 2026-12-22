@@ -82,7 +82,7 @@ export const agentConfig: { [key in AgentType]?: AgentConfig } = {
   [AgentType.SOILS_AGENT]: { icon: SoilsIcon, label: 'Soils Agent', color: 'stone' },
   [AgentType.ROADING_AGENT]: { icon: RoadIcon, label: 'Roading Agent', color: 'amber' },
   [AgentType.STORMWATER_AGENT]: { icon: StormwaterIcon, label: 'Stormwater Agent', color: 'sky' },
-  [AgentType.DIRT_VOLUME_AGENT]: { icon: DirtVolumeIcon, label: 'Dirt Volume Agent', color: 'amber' },
+  [AgentType.DIRT_VOLUME_AGENT]: { icon: DirtVolumeIcon, label: 'Earth Volume Agent', color: 'amber' },
   [AgentType.REDLINE_AGENT]: { icon: RedlineIcon, label: 'Redline Agent', color: 'red' },
 };
 

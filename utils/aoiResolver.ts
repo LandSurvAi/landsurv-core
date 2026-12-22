@@ -16,6 +16,7 @@
 
 import type { SurveyPoint, SurveyLine } from '../types.ts';
 import { convexHull } from './cogoLib/area.ts';
+import { inclusionBoundsProjected, inclusionBoundsWgs84, resolveInclusionSegments } from './inclusionBoundary.ts';
 import { reprojectBbox } from '../services/esriRestClient.ts';
 
 export type AoiSource = 'inclusion' | 'shrinkwrap' | 'point_extent' | 'geocode';
@@ -68,27 +69,25 @@ function expand(bbox: [number, number, number, number], margin: number): [number
   return [bbox[0] - margin, bbox[1] - margin, bbox[2] + margin, bbox[3] + margin];
 }
 
-/** Geocode free text via Nominatim → WGS84 bbox. Exported for pre-flight use. */
+/**
+ * Geocode free text → WGS84 bbox, expanded by `marginDegrees` around the
+ * matched point (widened by latitude so the box stays square on the ground).
+ *
+ * Goes through the shared backend geocoder, which prefers the US Census for
+ * numbered US street addresses and falls back to OpenStreetMap. Querying
+ * Nominatim directly here used to fail real addresses such as
+ * "125 Pheasant Cir, Barto, PA 19504": Census knows the range, OSM does not.
+ * Exported for pre-flight use.
+ */
 export async function geocodeLocationText(text: string, marginDegrees = 0.002): Promise<[number, number, number, number]> {
   const trimmed = text.trim();
   if (!trimmed) throw new Error('Empty location text');
-  const url = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(trimmed)}&format=json&limit=1`;
-  const ctl = new AbortController();
-  const t = setTimeout(() => ctl.abort(), 15_000);
-  try {
-    const resp = await fetch(url, {
-      headers: { 'Accept-Language': 'en', 'User-Agent': 'LandSurv.ai/1.0' },
-      signal: ctl.signal,
-    });
-    if (!resp.ok) throw new Error(`Geocoding failed: ${resp.statusText}`);
-    const arr = await resp.json() as Array<{ boundingbox: string[]; lat: string; lon: string }>;
-    if (!arr || arr.length === 0) throw new Error(`No location found for "${trimmed}"`);
-    const hit = arr[0];
-    const [south, north, west, east] = hit.boundingbox.map(Number);
-    return expand([west, south, east, north], marginDegrees);
-  } finally {
-    clearTimeout(t);
-  }
+  const { geocodePlace } = await import('./arcgisServerClient.ts');
+  const place = await geocodePlace(trimmed);
+  if (!place) throw new Error(`No location found for "${trimmed}"`);
+  const halfLat = marginDegrees;
+  const halfLon = marginDegrees / Math.max(0.2, Math.cos((place.lat * Math.PI) / 180));
+  return [place.lon - halfLon, place.lat - halfLat, place.lon + halfLon, place.lat + halfLat];
 }
 
 /**
@@ -105,30 +104,27 @@ export async function resolveAoi(input: AoiResolverInput): Promise<AoiResult> {
 
   // ── 1. Inclusion boundary ──────────────────────────────────────────────
   if (epsg) {
-    const byNumber = new Map(points.map(p => [p.pointNumber, p]));
-    const inclusionVerts: Array<{ easting: number; northing: number }> = [];
-    for (const l of lines) {
-      if (l.type !== 'inclusion') continue;
-      if (l.fromPt) inclusionVerts.push({ easting: l.fromPt.x, northing: l.fromPt.y });
-      else if (l.from && byNumber.has(l.from)) {
-        const p = byNumber.get(l.from)!;
-        inclusionVerts.push({ easting: p.easting, northing: p.northing });
-      }
-      if (l.toPt) inclusionVerts.push({ easting: l.toPt.x, northing: l.toPt.y });
-      else if (l.to && byNumber.has(l.to)) {
-        const p = byNumber.get(l.to)!;
-        inclusionVerts.push({ easting: p.easting, northing: p.northing });
-      }
-    }
-    const bbox = pointBbox(inclusionVerts);
+    const segments = resolveInclusionSegments(lines, points);
+    const bbox = inclusionBoundsProjected(segments);
     if (bbox) {
       const wgs = await reprojectBbox(expand(bbox, marginProjected), epsg, 4326);
       if (wgs) {
+        // A projected rectangle can curve when projected to lon/lat. Union the
+        // bbox with every boundary vertex so no rotated edge escapes the AOI.
+        const vertexBounds = inclusionBoundsWgs84(segments, epsg);
+        const bboxWgs84: [number, number, number, number] = vertexBounds
+          ? [
+              Math.min(wgs[0], vertexBounds[0]),
+              Math.min(wgs[1], vertexBounds[1]),
+              Math.max(wgs[2], vertexBounds[2]),
+              Math.max(wgs[3], vertexBounds[3]),
+            ]
+          : wgs;
         return {
-          bboxWgs84: wgs,
+          bboxWgs84,
           source: 'inclusion',
           confidence: 'high',
-          summary: `User inclusion boundary (${inclusionVerts.length} vertices) + ${marginProjected} unit margin`,
+          summary: `User inclusion boundary (${segments.length * 2} vertices) + ${marginProjected} unit margin`,
         };
       }
     }
@@ -178,7 +174,7 @@ export async function resolveAoi(input: AoiResolverInput): Promise<AoiResult> {
       bboxWgs84: bbox,
       source: 'geocode',
       confidence: 'low',
-      summary: `Geocoded "${locationText.trim()}" via Nominatim`,
+      summary: `Geocoded "${locationText.trim()}" via US Census / OpenStreetMap`,
     };
   }
 

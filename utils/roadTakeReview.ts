@@ -1,3 +1,6 @@
+import { projectionProj4Key } from './projections.ts';
+import { isUncodedRoadContinuationShot } from './pointFeatureDrafter.ts';
+
 /**
  * roadTakeReview.ts
  *
@@ -143,7 +146,9 @@ export interface RoadTakeOptions {
   maxTakes?: number;
   /** A gap at or below this is always bridgeable along a continuous corridor. */
   autoBridgeFt?: number;
-  /** A gap up to this is bridgeable when an OSM way or parcel line supports it. */
+  /** A gap up to this is bridgeable when an OSM way or parcel line supports it.
+   * A wider collinear gap is bridged only when surveyed corridor stations
+   * continue along the same line (up to 1,200 ft). */
   maxBridgeFt?: number;
   /** Consecutive-vertex break that counts as a defect (default: adaptive). */
   maxGapFt?: number;
@@ -546,7 +551,7 @@ export async function fetchOsmGroundingWays(
         [bounds.maxE, bounds.minN],
         [bounds.maxE, bounds.maxN],
         [bounds.minE, bounds.maxN],
-      ].map(([e, n]) => proj4mod(`EPSG:${projectEpsg}`, 'EPSG:4326', [e, n]) as [number, number]);
+      ].map(([e, n]) => proj4mod(projectionProj4Key(projectEpsg), 'EPSG:4326', [e, n]) as [number, number]);
       bbox = [
         Math.min(...corners.map(c => c[0])),
         Math.min(...corners.map(c => c[1])),
@@ -562,7 +567,7 @@ export async function fetchOsmGroundingWays(
       : await (async () => {
           const proj4mod = (await import('proj4')).default;
           return (lon: number, lat: number) => {
-            const [e, n] = proj4mod('EPSG:4326', `EPSG:${projectEpsg}`, [lon, lat]) as [number, number];
+            const [e, n] = proj4mod('EPSG:4326', projectionProj4Key(projectEpsg), [lon, lat]) as [number, number];
             return { easting: e, northing: n };
           };
         })();
@@ -664,8 +669,12 @@ export function buildRoadGroundingContext(args: {
 // Stitching
 // ─────────────────────────────────────────────────────────────────────────────
 
-const CONTINUATION_MIN_DOT = 0.45;
+const CONTINUATION_MIN_DOT = 0.68;
 const EVIDENCE_SUPPORT_FT = 90;
+/** How far (ft) an uncoded surveyed corridor may carry a road past its last
+ * coded shot or across a run gap. Field crews routinely stop coding partway
+ * down a block; those stations are still the road. */
+const CORRIDOR_REACH_FT = 1200;
 
 interface StitchOutcome {
   features: RoadFeature[];
@@ -797,6 +806,7 @@ function stitchDirectionOk(
 function findStitchCandidate(
   features: RoadFeature[],
   evidence: EvidencePolyline[],
+  surveyPoints: RoadSurveyPoint[],
   autoBridgeFt: number,
   maxBridgeFt: number,
 ): StitchCandidate | null {
@@ -819,6 +829,7 @@ function findStitchCandidate(
         from: DraftVertex;
         to: DraftVertex;
         combined: DraftVertex[];
+        spliceIndex: number;
         aPrev: DraftVertex;
         bNext: DraftVertex;
       }> = [
@@ -826,6 +837,7 @@ function findStitchCandidate(
           from: aLast,
           to: bFirst,
           combined: [...a.vertices, ...b.vertices],
+          spliceIndex: a.vertices.length,
           aPrev,
           bNext: b.vertices[1],
         },
@@ -833,6 +845,7 @@ function findStitchCandidate(
           from: aLast,
           to: bLast,
           combined: [...a.vertices, ...b.vertices.slice().reverse()],
+          spliceIndex: a.vertices.length,
           aPrev,
           bNext: b.vertices[b.vertices.length - 2],
         },
@@ -840,6 +853,7 @@ function findStitchCandidate(
           from: aFirst,
           to: bFirst,
           combined: [...a.vertices.slice().reverse(), ...b.vertices],
+          spliceIndex: a.vertices.length,
           aPrev: a.vertices[1],
           bNext: b.vertices[1],
         },
@@ -847,6 +861,7 @@ function findStitchCandidate(
           from: aFirst,
           to: bLast,
           combined: [...b.vertices, ...a.vertices],
+          spliceIndex: b.vertices.length,
           aPrev: a.vertices[1],
           bNext: b.vertices[b.vertices.length - 2],
         },
@@ -854,7 +869,7 @@ function findStitchCandidate(
 
       for (const option of options) {
         const gap = distance(option.from, option.to);
-        if (gap < 0.05 || gap > maxBridgeFt) continue;
+        if (gap < 0.05 || gap > CORRIDOR_REACH_FT) continue;
 
         const toward = unitVector(option.from, option.to);
         if (!toward) continue;
@@ -864,14 +879,40 @@ function findStitchCandidate(
         const mid = midpoint(option.from, option.to);
         const near = nearestEvidence(mid, evidence);
         const supported = Boolean(near && near.distance <= EVIDENCE_SUPPORT_FT);
-        if (gap > autoBridgeFt && !supported) continue;
+
+        // A long break is still one road when surveyed stations line the
+        // continuation. Chain the bridge through those stations so the road is
+        // drawn on the surveyed alignment, not as one blind chord.
+        const corridorStations = corridorStationsOnChord(option.from, option.to, surveyPoints, a.role);
+        const corridorSupported = corridorStations.length >= 2;
+        if (gap > maxBridgeFt && !corridorSupported) continue;
+        if (gap > autoBridgeFt && !supported && !corridorSupported) continue;
+
+        let combined = option.combined;
+        if (corridorSupported) {
+          const stations: DraftVertex[] = corridorStations.map(point => ({
+            easting: point.easting,
+            northing: point.northing,
+          }));
+          const leadingEnd = combined[option.spliceIndex - 1];
+          if (leadingEnd && distance(leadingEnd, option.from) > distance(leadingEnd, option.to)) {
+            stations.reverse();
+          }
+          combined = [
+            ...combined.slice(0, option.spliceIndex),
+            ...stations,
+            ...combined.slice(option.spliceIndex),
+          ];
+        }
 
         const candidate: StitchCandidate = {
           i,
           j,
           gap,
-          combined: option.combined,
-          label: supported && near ? `${near.label} supports the continuation` : 'collinear field runs continue',
+          combined,
+          label: corridorSupported
+            ? `${corridorStations.length} surveyed corridor stations continue the road`
+            : supported && near ? `${near.label} supports the continuation` : 'collinear field runs continue',
           supported,
         };
 
@@ -887,14 +928,78 @@ function findStitchCandidate(
   return best;
 }
 
-const ROAD_EDGE_SHOT_RE = /\b(?:ER\d*|EP\d*|EOP\d*|EDGE\d*|PAV\w*|PVMT\d*|CURB\d*|TC\d*|BC\d*|TBC\d*|GUTTER\d*|FL\d*|FLOW\d*|TIE|ROAD|DEP[0-9]*|POC[0-9]*|PC[0-9]*|PT[0-9]*)\b/i;
+const ROAD_EDGE_SHOT_RE = /\b(?:ER\d*|EP\d*|EOP\d*|EDGE\d*|PAV\w*|PVMT\d*|CURB\d*|TC\d*|BC\d*|TBC\d*|GUTTER\d*|ROAD|DEP\d*|SHLD\d*)\b/i;
 const ROAD_CENTERLINE_SHOT_RE = /\b(?:CL\d*|CTR\d*|CENTERLINE)\b/i;
+/** Non-road codes that must NEVER be pulled into a road edge extension. */
+const NON_ROAD_EXCLUDE_SHOT_RE = /\b(?:DW\d*|DRV\d*|DRIVE\w*|DRWY\d*|DRW\d*|APRON|TB\d*|TBI|TOB\d*|BB\d*|BBI|BOB\d*|TOE\d*|EW\d*|DITCH|SWALE|TSPK|SPK|PK|MAG|IP\d*|IPF|IR\d*|IRF|PIN|MON|REBAR|RB|COR|BM|TBM|TREE|BLDG\d*|BLD\d*|HOUSE|SHED|FNC\d*|FENCE|WALL|MH|SMH|STMH|HYD|FH|UP|LP)\b/i;
+
+/** A shot that proves the pavement continues without being coded as a road edge:
+ * a blank station or a pure curve key (PC / POC / PT). Any named shot — a
+ * property-corner `LOOKS` point, a monument, a topo note — is not pavement. */
+function isCorridorEvidenceShot(point: RoadSurveyPoint): boolean {
+  if (!Number.isFinite(point.easting) || !Number.isFinite(point.northing)) return false;
+  return isUncodedRoadContinuationShot(point.description);
+}
+
+/** A station that belongs to the corridor: coded for this role, or uncoded. */
+function isCorridorStation(point: RoadSurveyPoint, role: RoadFeature['role']): boolean {
+  if (isCorridorEvidenceShot(point)) return true;
+  return (role === 'edge' || role === 'centerline') && surveyPointMatchesFeature(point, role);
+}
+
+function shotKey(point: RoadSurveyPoint): string {
+  return point.pointNumber?.trim() || `${point.easting.toFixed(2)},${point.northing.toFixed(2)}`;
+}
+
+/**
+ * Survey stations lying ON the straight chord between two road runs, in station
+ * order. Empty unless the shots form a real corridor: at least two stations,
+ * each within a few feet of the chord, with no unsurveyed break wider than a
+ * normal block. This is the evidence that two collinear runs are one road.
+ */
+function corridorStationsOnChord(
+  from: DraftVertex,
+  to: DraftVertex,
+  surveyPoints: RoadSurveyPoint[],
+  role: RoadFeature['role'],
+): RoadSurveyPoint[] {
+  const length = distance(from, to);
+  if (length < 8 || length > CORRIDOR_REACH_FT) return [];
+  const axis = unitVector(from, to);
+  if (!axis) return [];
+  const tolerance = Math.min(6, Math.max(2.5, length * 0.01));
+  const stations: Array<{ point: RoadSurveyPoint; along: number }> = [];
+  for (const point of surveyPoints) {
+    if (!isCorridorStation(point, role)) continue;
+    const dx = point.easting - from.easting;
+    const dy = point.northing - from.northing;
+    const along = dx * axis.x + dy * axis.y;
+    if (along <= 2 || along >= length - 2) continue;
+    const lateral = Math.abs(dx * axis.y - dy * axis.x);
+    if (lateral > tolerance) continue;
+    stations.push({ point, along });
+  }
+  if (stations.length < 2) return [];
+  stations.sort((a, b) => a.along - b.along);
+  let previous = 0;
+  let widest = 0;
+  for (const station of stations) {
+    widest = Math.max(widest, station.along - previous);
+    previous = station.along;
+  }
+  widest = Math.max(widest, length - previous);
+  if (widest > Math.max(140, length * 0.45)) return [];
+  return stations.map(station => station.point);
+}
 
 function surveyPointMatchesFeature(point: RoadSurveyPoint, role: RoadFeature['role']): boolean {
   const description = point.description?.trim();
-  if (!description) return true;
+  // Never match undescribed/blank topo shots — they are ground/site shots, not road edges.
+  if (!description) return false;
   if (!Number.isFinite(point.easting) || !Number.isFinite(point.northing)) return false;
+  if (NON_ROAD_EXCLUDE_SHOT_RE.test(description)) return false;
   if (role === 'centerline') return ROAD_CENTERLINE_SHOT_RE.test(description);
+  if (ROAD_CENTERLINE_SHOT_RE.test(description) && !ROAD_EDGE_SHOT_RE.test(description)) return false;
   return ROAD_EDGE_SHOT_RE.test(description);
 }
 
@@ -914,6 +1019,10 @@ function surveyPointCoveredByOtherFeature(
  * tangent. Stepping through points (rather than snapping to the farthest one)
  * is what lets a curved run become a curve instead of a single chord. Parcel
  * geometry is never a candidate here.
+ *
+ * Strictly bounded by the feature's own shot spacing and a tight forward cone
+ * so an already-drawn road can never shoot a laser beam across open ground to
+ * a stray or driveway shot.
  */
 function selectSurveyCurvePath(
   endpoint: DraftVertex,
@@ -923,16 +1032,30 @@ function selectSurveyCurvePath(
   features: RoadFeature[],
   featureIndex: number,
   maxBridgeFt: number,
+  featureMedianStepFt = 0,
+  featureVertexCount = 2,
 ): RoadSurveyPoint[] {
+  // Adaptive hop ceiling: on a dense surveyed road (4+ vertices), never leap
+  // more than 2.5x the road's own shot spacing (clamped to 65–150 ft). On a
+  // sparse 2-vertex segment, allow up to 160 ft per hop.
+  const maxHopFt = featureVertexCount >= 4 && featureMedianStepFt > 0
+    ? Math.min(150, Math.max(65, featureMedianStepFt * 2.5))
+    : Math.min(160, maxBridgeFt);
+  const maxTotalAheadFt = featureVertexCount >= 4 && featureMedianStepFt > 0
+    ? Math.min(maxBridgeFt, maxHopFt * 2.5)
+    : maxBridgeFt;
+
   const candidates = surveyPoints.filter(point => {
     if (!Number.isFinite(point.easting) || !Number.isFinite(point.northing)) return false;
     if (!surveyPointMatchesFeature(point, role)) return false;
     if (surveyPointCoveredByOtherFeature(point, features, featureIndex)) return false;
     const dx = point.easting - endpoint.easting;
     const dy = point.northing - endpoint.northing;
+    const d = Math.hypot(dx, dy);
     const ahead = dx * outward.x + dy * outward.y;
-    const lateral = Math.abs(dx * outward.y - dy * outward.x);
-    return ahead >= 8 && ahead <= maxBridgeFt && lateral <= 80;
+    // Coarse pool allows a smooth multi-step curve to bend away from the
+    // initial tangent; each individual step enforces strict local turn & lateral bounds.
+    return d >= 8 && d <= maxTotalAheadFt && ahead >= 0;
   });
   if (candidates.length === 0) return [];
 
@@ -946,17 +1069,18 @@ function selectSurveyCurvePath(
     for (const point of candidates) {
       if (used.has(point)) continue;
       const stepDistance = distance(current, point);
-      if (stepDistance < 8 || stepDistance > 200) continue;
+      if (stepDistance < 8 || stepDistance > maxHopFt) continue;
       const direction = unitVector(current, point);
       if (!direction) continue;
       const turn = direction.x * heading.x + direction.y * heading.y;
-      if (turn < 0.35) continue;
+      // Smooth road curves only (<= ~44°); never hook sharply into a side street or driveway.
+      if (turn < 0.72) continue;
       const lateral = Math.abs(
         (point.easting - current.easting) * heading.y
         - (point.northing - current.northing) * heading.x,
       );
-      if (lateral > 30) continue;
-      const score = stepDistance + (1 - turn) * 100;
+      if (lateral > 22) continue;
+      const score = stepDistance + (1 - turn) * 140 + lateral * 2;
       if (!best || score < best.score) best = { point, distance: stepDistance, direction, score };
     }
     if (!best) break;
@@ -968,24 +1092,109 @@ function selectSurveyCurvePath(
 
   if (path.length > 0) return path;
 
-  // One isolated shot is still valid endpoint evidence. Keep this fallback
-  // narrower so a boundary shot off to the side cannot become a road end.
+  // One isolated shot is still valid endpoint evidence only if it is tightly
+  // collinear and within one normal hop — pick the NEAREST valid shot, never
+  // the farthest stray point across the site.
   let fallback: { point: RoadSurveyPoint; ahead: number } | null = null;
   for (const point of candidates) {
     const dx = point.easting - endpoint.easting;
     const dy = point.northing - endpoint.northing;
     const ahead = dx * outward.x + dy * outward.y;
     const lateral = Math.abs(dx * outward.y - dy * outward.x);
-    if (ahead < 8 || ahead > maxBridgeFt || lateral > (role === 'centerline' ? 20 : 24)) continue;
-    if (!fallback || ahead > fallback.ahead) fallback = { point, ahead };
+    if (ahead < 8 || ahead > maxHopFt || lateral > (role === 'centerline' ? 10 : 12)) continue;
+    if (!fallback || ahead < fallback.ahead) fallback = { point, ahead };
   }
   return fallback ? [fallback.point] : [];
+}
+
+/**
+ * Walk an open road end through uncoded / alternate-code corridor stations.
+ *
+ * Field crews routinely stop coding once the pavement edges are established, so
+ * the last part of a block can carry blank stations. Those shots ARE the road:
+ * chain them nearest-first while they stay dead straight with the existing
+ * bearing (<= 8 ft lateral), so an uncoded monument, tree or house corner can
+ * never bend the edge. A single isolated blank shot is not corridor evidence.
+ */
+function selectCorridorContinuation(
+  endpoint: DraftVertex,
+  outward: { x: number; y: number } | null,
+  surveyPoints: RoadSurveyPoint[],
+  features: RoadFeature[],
+  featureIndex: number,
+  reachFt: number,
+  featureMedianStepFt: number,
+  featureVertexCount: number,
+  claimed: ReadonlySet<string>,
+): RoadSurveyPoint[] {
+  if (!outward || reachFt <= 0) return [];
+  const maxHopFt = featureVertexCount >= 4 && featureMedianStepFt > 0
+    ? Math.min(150, Math.max(65, featureMedianStepFt * 2.5))
+    : 160;
+
+  const candidates = surveyPoints.filter(point => {
+    if (!isCorridorEvidenceShot(point)) return false;
+    if (claimed.has(shotKey(point))) return false;
+    if (surveyPointCoveredByOtherFeature(point, features, featureIndex)) return false;
+    const dx = point.easting - endpoint.easting;
+    const dy = point.northing - endpoint.northing;
+    const ahead = dx * outward.x + dy * outward.y;
+    return ahead >= 1 && ahead <= reachFt;
+  });
+  if (candidates.length === 0) return [];
+
+  const path: RoadSurveyPoint[] = [];
+  const used = new Set<RoadSurveyPoint>();
+  let current = endpoint;
+  let heading = outward;
+  let travelled = 0;
+
+  for (let step = 0; step < 40; step++) {
+    let best: {
+      point: RoadSurveyPoint;
+      direction: { x: number; y: number };
+      hop: number;
+      score: number;
+    } | null = null;
+    for (const point of candidates) {
+      if (used.has(point)) continue;
+      const hop = distance(current, point);
+      if (hop < 1 || hop > maxHopFt) continue;
+      const direction = unitVector(current, point);
+      if (!direction) continue;
+      const dot = direction.x * heading.x + direction.y * heading.y;
+      const minDot = hop > 300 ? 0.995 : hop > 120 ? 0.99 : 0.975;
+      if (dot < minDot) continue;
+      const lateral = Math.abs(
+        (point.easting - current.easting) * heading.y
+        - (point.northing - current.northing) * heading.x,
+      );
+      const maxLateral = Math.min(8, Math.max(3, hop * 0.02));
+      if (lateral > maxLateral) continue;
+      const score = hop + lateral * 8 + (1 - dot) * 500;
+      if (!best || score < best.score) best = { point, direction, hop, score };
+    }
+    if (!best || travelled + best.hop > reachFt) break;
+    path.push(best.point);
+    used.add(best.point);
+    travelled += best.hop;
+    current = { easting: best.point.easting, northing: best.point.northing };
+    heading = best.direction;
+  }
+
+  return path;
 }
 
 /**
  * Extend a road edge/centerline endpoint through the surveyed road shots ahead
  * of it. This uses the field points themselves, never a parcel vertex or parcel
  * intersection: parcel geometry is guidance only.
+ *
+ * Coded road shots are followed first. When the coding stops but the surveyed
+ * stations keep going along the same bearing, the edge continues through those
+ * uncoded stations: a road must not stop where the coding stops. Two or more
+ * on-bearing stations are required, so an isolated blank topo shot can never
+ * extend a road.
  */
 function extendEndsToSurveyPoints(
   features: RoadFeature[],
@@ -1000,51 +1209,119 @@ function extendEndsToSurveyPoints(
     sourceLineIndexes: [...feature.sourceLineIndexes],
   }));
   const repairs: string[] = [];
+  const claimed = new Set<string>();
   let extended = 0;
 
   for (let featureIndex = 0; featureIndex < working.length; featureIndex++) {
     const feature = working[featureIndex];
     if (feature.isClosed || feature.vertices.length < 2 || feature.role === 'paint' || feature.role === 'unknown') continue;
+    const featureStepFt = medianStep(feature.vertices);
+    const initialVertexCount = feature.vertices.length;
     const vertices = [...feature.vertices];
     let changed = false;
 
     for (const end of ['start', 'end'] as const) {
       const atStart = end === 'start';
       const endpoint = atStart ? vertices[0] : vertices[vertices.length - 1];
-      const previous = atStart ? vertices[1] : vertices[vertices.length - 2];
-      const outward = unitVector(previous, endpoint);
-      if (!outward) continue;
+      // Local rail oriented away from the feature, so extension is one append.
+      const rail: DraftVertex[] = atStart
+        ? [vertices[1], vertices[0]]
+        : [vertices[vertices.length - 2], vertices[vertices.length - 1]];
+      const initialOutward = unitVector(rail[0], rail[1]);
+      if (!initialOutward) continue;
 
-      const path = selectSurveyCurvePath(
-        endpoint,
-        outward,
+      const accepted: DraftVertex[] = [];
+      const seen = { last: null as RoadSurveyPoint | null };
+      const heading = () => unitVector(rail[rail.length - 2], rail[rail.length - 1]);
+      const accept = (path: RoadSurveyPoint[]): number => {
+        let count = 0;
+        for (const point of path) {
+          const tip = rail[rail.length - 1];
+          const target: DraftVertex = { easting: point.easting, northing: point.northing };
+          if (!bridgeClearsOtherRoads(tip, target, working, featureIndex, featureIndex)) break;
+          rail.push(target);
+          accepted.push(target);
+          seen.last = point;
+          count++;
+        }
+        return count;
+      };
+
+      const codedShots = accept(selectSurveyCurvePath(
+        rail[rail.length - 1],
+        heading() ?? initialOutward,
         feature.role,
         surveyPoints,
         working,
         featureIndex,
         maxBridgeFt,
-      );
-      if (path.length === 0) continue;
+        featureStepFt,
+        initialVertexCount,
+      ));
 
-      let cursor = endpoint;
-      const accepted: DraftVertex[] = [];
-      for (const point of path) {
-        const target: DraftVertex = { easting: point.easting, northing: point.northing };
-        if (!bridgeClearsOtherRoads(cursor, target, working, featureIndex, featureIndex)) break;
-        accepted.push(target);
-        cursor = target;
+      // Uncoded corridor stations past the last coded shot.
+      let corridorStationsUsed = 0;
+      const corridorPath = selectCorridorContinuation(
+        rail[rail.length - 1],
+        heading() ?? initialOutward,
+        surveyPoints,
+        working,
+        featureIndex,
+        CORRIDOR_REACH_FT,
+        featureStepFt,
+        initialVertexCount,
+        claimed,
+      );
+      if (corridorPath.length >= 2) {
+        // Commit nothing unless at least two stations survive the road-crossing
+        // guard: one blank shot is not corridor evidence.
+        const trial: DraftVertex[] = [];
+        let trialTip = rail[rail.length - 1];
+        for (const point of corridorPath) {
+          const target: DraftVertex = { easting: point.easting, northing: point.northing };
+          if (!bridgeClearsOtherRoads(trialTip, target, working, featureIndex, featureIndex)) break;
+          trial.push(target);
+          trialTip = target;
+        }
+        if (trial.length >= 2) {
+          for (let i = 0; i < trial.length; i++) {
+            rail.push(trial[i]);
+            accepted.push(trial[i]);
+            seen.last = corridorPath[i];
+            claimed.add(shotKey(corridorPath[i]));
+          }
+          corridorStationsUsed = trial.length;
+          // Coding can resume after the uncoded stretch.
+          accept(selectSurveyCurvePath(
+            rail[rail.length - 1],
+            heading() ?? initialOutward,
+            feature.role,
+            surveyPoints,
+            working,
+            featureIndex,
+            maxBridgeFt,
+            featureStepFt,
+            initialVertexCount,
+          ));
+        }
       }
+
       if (accepted.length === 0) continue;
 
       if (atStart) vertices.unshift(...accepted.slice().reverse());
       else vertices.push(...accepted);
 
-      const lastPoint = path[accepted.length - 1];
-      const shot = lastPoint.pointNumber ? `shot ${lastPoint.pointNumber}` : 'the last surveyed road shot';
-      const ahead = distance(endpoint, accepted[accepted.length - 1]);
+      const lastAccepted = accepted[accepted.length - 1];
+      const ahead = distance(endpoint, lastAccepted);
+      const shot = seen.last?.pointNumber ? `shot ${seen.last.pointNumber}` : 'the last surveyed station';
+      const label = feature.role === 'centerline' ? 'the centerline' : 'a pavement edge';
       repairs.push(
-        `extended ${feature.role === 'centerline' ? 'the centerline' : 'a pavement edge'} ${ahead.toFixed(0)} ft to ${shot} ` +
-        `through ${accepted.length} surveyed road shot${accepted.length === 1 ? '' : 's'} — the drawn road now reaches the surveyed limit`,
+        codedShots > 0
+          ? `extended ${label} ${ahead.toFixed(0)} ft to ${shot} through ${codedShots} surveyed road shot${codedShots === 1 ? '' : 's'}`
+            + `${corridorStationsUsed > 0 ? ` and ${corridorStationsUsed} uncoded corridor station${corridorStationsUsed === 1 ? '' : 's'}` : ''}`
+            + ' — the drawn road now reaches the surveyed limit'
+          : `extended ${label} ${ahead.toFixed(0)} ft through ${corridorStationsUsed} uncoded corridor stations to ${shot} `
+            + '— the pavement continues past the last coded shot',
       );
       extended++;
       changed = true;
@@ -1071,7 +1348,7 @@ function stitchRoadRuns(
   const repairs: string[] = [];
 
   for (let guard = 0; guard < features.length; guard++) {
-    const candidate = findStitchCandidate(working, evidence, autoBridgeFt, maxBridgeFt);
+    const candidate = findStitchCandidate(working, evidence, surveyPoints, autoBridgeFt, maxBridgeFt);
     if (!candidate) break;
     const a = working[candidate.i];
     const b = working[candidate.j];
@@ -1714,8 +1991,15 @@ function auditFeatures(
   // though each individual run is internally continuous.
   for (let i = 0; i < features.length; i++) {
     for (let j = i + 1; j < features.length; j++) {
-      const gap = collinearRunGap(features[i], features[j]);
+      const gap = collinearRunGap(features[i], features[j], CORRIDOR_REACH_FT);
       if (!gap) continue;
+      // Beyond the normal review window two collinear runs are one broken road
+      // only when surveyed stations actually continue along the same line;
+      // otherwise they may be two different roads.
+      const corridorStations = gap.gap > 400
+        ? corridorStationsOnChord(gap.from, gap.to, surveyPoints, features[i].role)
+        : [];
+      if (gap.gap > 400 && corridorStations.length === 0) continue;
       // Two side-road legs on opposite sides of a through road are not one
       // broken edge; bridging them would cross the through corridor. But a
       // parallel line sitting in the gap is a fragment/duplicate: report the
@@ -1735,7 +2019,9 @@ function auditFeatures(
         metric: Math.min(1, gap.gap / 250),
         detail: blocker
           ? `${role} stops ${gap.gap.toFixed(0)} ft short of the next run, but a parallel line blocks the continuation — remove the extra parallel line and join the edge into one continuous run`
-          : `${role} stops ${gap.gap.toFixed(0)} ft short of the next run — the road is broken, not continuous`,
+          : corridorStations.length > 0
+            ? `${role} stops ${gap.gap.toFixed(0)} ft short of the next run, but ${corridorStations.length} surveyed corridor stations continue along the same line — it is one continuous road, not two`
+            : `${role} stops ${gap.gap.toFixed(0)} ft short of the next run — the road is broken, not continuous`,
       });
     }
   }
@@ -2227,7 +2513,7 @@ export function formatRoadRetakePrompt(
     '• Every pavement edge is ONE continuous line through existing shots: no gaps, no duplicate, no orphan stub.',
     '• Opposite edges stay parallel and never cross. A side road T-intersects the near edge; it never cuts across the pavement.',
     '• A sweeping four-way intersection is a continuous through-corridor with branch edges that stop at the through edge.',
-    '• Start and end the pavement/centerline at the outer surveyed ROAD SHOTS. If the line stops short, extend along the same bearing to the farthest surveyed road point; never snap to a parcel line, vertex, or intersection.',
+    '• Start and end the pavement/centerline at the outer surveyed ROAD SHOTS. If the line stops short, extend along the same bearing to the farthest surveyed road point; never snap to a parcel line, vertex, intersection, or a named non-road shot (LOOKS, control, monument, site object).',
     '• Parcel lines are guidance only. Do not draw along parcel geometry or use it as pavement; use the shots and corridor logic to decide where the road runs.',
     '• A parallel line beside a continuation is not a crossing. Join same-edge runs across the gap even when another parallel line (opposite edge, centerline, or duplicate) is nearby.',
     '• A road never necks down to a point. Rebuild converging lines as two continuous parallel edges with a consistent width; a T or cross is allowed only where a branch actually exists.',

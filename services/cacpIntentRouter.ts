@@ -82,29 +82,36 @@ const AGENT_CAPABILITY_PHRASES: Partial<Record<AgentType, string[]>> = {
   ],
   [AgentType.CENTERLINE_STATIONING]: [
     'station', 'stationing', 'baseline', 'centerline', 'offset point', 'chainage',
-    'stake out', 'stakeout', 'pc ', 'pt ', 'spiral', 'curve table', 'along the centerline',
+    'stake out station', 'stakeout station', 'station offset', 'station and offset',
+    'pc ', 'pt ', 'spiral', 'curve table', 'along the centerline',
   ],
   [AgentType.POINT_EDITOR]: [
-    'point', 'points', 'cogo point', 'survey point', 'point number', 'renumber', 'delete point',
-    'remove point', 'move point', 'edit point', 'elevation of point', 'list points',
-    'count points', 'how many points', 'coordinate', 'northing', 'easting', 'topo shot',
+    'cogo point', 'cogo points', 'survey point', 'survey points', 'point number', 'point numbers',
+    'renumber', 'delete point', 'delete points', 'remove point', 'remove points',
+    'move point', 'move points', 'edit point', 'edit points', 'elevation of point',
+    'list points', 'list the points', 'count points', 'count the points', 'how many points',
+    'add point', 'add points', 'place point', 'place points',
+    'coordinate', 'coordinates', 'northing', 'easting', 'topo shot',
     'control point', 'benchmark',
   ],
   [AgentType.DEED_READER]: [
-    'deed', 'metes and bounds', 'boundary', 'parcel', 'legal description', 'closure',
+    'deed', 'metes and bounds', 'boundary', 'parcel', 'parcels', 'legal description', 'closure',
     'bearing and distance', 'grantor', 'grantee', 'plot the deed', 'deed call',
-    'tract', 'subdivide', 'lot split',
+    'tract', 'subdivide', 'lot split', 'gis tax map', 'gis tax maps', 'tax map', 'tax maps',
+    'tax parcel', 'tax parcels', 'county parcel', 'county parcels', 'parcel map', 'parcel lines',
+    'tax lines', 'cadastral',
   ],
   [AgentType.CONTOURING_AGENT]: [
     'contour', 'contours', 'elevation surface', 'terrain', 'tin', 'topo surface',
     'grade the surface', 'existing ground',
   ],
   [AgentType.GIS_AGENT]: [
-    'gis', 'parcel map', 'shapefile', 'geojson', 'arcgis', 'feature layer', 'county gis',
-    'flood zone', 'nfhl', 'usgs', 'census', 'orthoimagery',
+    'gis', 'shapefile', 'geojson', 'arcgis', 'feature layer', 'county gis',
+    'nfhl', 'usgs', 'census', 'orthoimagery', 'plss', 'gcdb', 'cadnsdi',
+    'section lines', 'township and range', 'quarter section', 'wfs', 'wmts', 'geotiff', 'kml', 'kmz',
   ],
   [AgentType.GPS_STAKEOUT]: [
-    'gps', 'gnss', 'stake', 'stake out', 'stakeout', 'rtk', 'receiver', 'navigate to point',
+    'gps', 'gnss', 'stake out', 'stakeout', 'rtk', 'receiver', 'navigate to point',
     'gps rover', 'rover', 'collect a point', 'collect point', 'rover fix',
   ],
   [AgentType.LSVZ_AGENT]: [
@@ -112,8 +119,7 @@ const AGENT_CAPABILITY_PHRASES: Partial<Record<AgentType, string[]>> = {
     'where does the project', 'where is my project', 'where are my points', 'point cluster',
     'point clusters', 'multiple sites', 'what county', 'what state', 'what municipality',
     'what township', 'which county', 'which state', 'what jurisdiction', 'jurisdiction of',
-    'drawing extent', 'point extent', 'linework extent', 'county gis tax lines', 'tax lines',
-    'parcel lines', 'flood lines', 'flood zones', 'soils',
+    'drawing extent', 'point extent', 'linework extent',
   ],
   [AgentType.ZONING_AGENT]: [
     'zoning', 'setback', 'zoning district', 'land use', 'permitted use', 'ordinance',
@@ -154,7 +160,7 @@ const AGENT_CAPABILITY_PHRASES: Partial<Record<AgentType, string[]>> = {
     'title', 'title search', 'chain of title', 'deed book', 'county records',
   ],
   [AgentType.DIRT_VOLUME_AGENT]: [
-    'dirt volume', 'earthwork', 'cut and fill', 'cut/fill', 'cut fill', 'volume calculation',
+    'earth volume', 'dirt volume', 'earthwork', 'cut and fill', 'cut/fill', 'cut fill', 'volume calculation',
     'cubic yards', 'excavation', 'grading quantities', 'stockpile', 'mass haul', 'haul balance',
     'borrow', 'site balance', 'end area', 'section area', 'tin comparison', 'volume report',
   ],
@@ -172,7 +178,7 @@ const AGENT_CAPABILITY_PHRASES: Partial<Record<AgentType, string[]>> = {
     'rinex', 'static observation', 'opus', 'post process', 'baseline processing', 'gnss',
   ],
   [AgentType.PROFILE_AGENT]: [
-    'profile', 'vertical curve', 'profile view', 'elevation profile', 'cut sheet', 'cut/fill',
+    'profile', 'vertical curve', 'profile view', 'elevation profile', 'cut sheet',
   ],
   [AgentType.STRUCTURES_AGENT]: [
     'structure', 'building footprint', 'building', 'foundation', 'roof',
@@ -201,15 +207,31 @@ function norm(text: string): string {
   return ` ${text.toLowerCase().replace(/\s+/g, ' ').trim()} `;
 }
 
-/** Count non-overlapping occurrences of `needle` (as a word-ish phrase) in `hay`. */
+const PHRASE_REGEX_CACHE = new Map<string, RegExp>();
+
+/** Whole-phrase regex with word boundaries on alphanumeric edges. */
+function getPhraseRegex(phrase: string): RegExp {
+  const key = phrase.toLowerCase().trim();
+  let re = PHRASE_REGEX_CACHE.get(key);
+  if (!re) {
+    const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+');
+    const prefix = /^[a-z0-9]/i.test(key) ? '\\b' : '';
+    const suffix = /[a-z0-9]$/i.test(key) ? '\\b' : '';
+    re = new RegExp(`${prefix}${escaped}${suffix}`, 'gi');
+    PHRASE_REGEX_CACHE.set(key, re);
+  }
+  return re;
+}
+
+/** Count non-overlapping whole-word/phrase occurrences of `needle` in `hay`. */
 function countOccurrences(hay: string, needle: string): number {
-  if (!needle) return 0;
-  const n = ` ${needle.toLowerCase().trim()} `;
+  const trimmed = needle.trim();
+  if (!trimmed) return 0;
+  const re = getPhraseRegex(trimmed);
+  re.lastIndex = 0;
   let count = 0;
-  let idx = hay.indexOf(n);
-  while (idx !== -1) {
+  while (re.exec(hay) !== null) {
     count++;
-    idx = hay.indexOf(n, idx + n.length);
   }
   return count;
 }
@@ -220,15 +242,12 @@ function scoreAgent(request: string, manifest: AgentManifest): IntentMatch {
   const matchedOn: string[] = [];
   let score = 0;
 
-  // 1. Capability phrases (domain intent) — highest weight. Two matching passes:
-  //    padded-whole-phrase (respects word boundaries) and plain substring (catches
-  //    multi-word phrases embedded in longer queries).
+  // 1. Capability phrases (domain intent) — highest weight. Whole-word/phrase
+  //    matching prevents substring double-counting (e.g. "point" inside "points"
+  //    or "stake" inside "stakeout").
   const phrases = AGENT_CAPABILITY_PHRASES[manifest.agent] ?? [];
   for (const phrase of phrases) {
-    const p = phrase.toLowerCase().trim();
-    const whole = countOccurrences(hay, p);
-    const substr = hay.includes(p) ? 1 : 0;
-    const hits = Math.max(whole, substr);
+    const hits = countOccurrences(hay, phrase);
     if (hits > 0) {
       score += hits * CAPABILITY_WEIGHT;
       matchedOn.push(phrase);
@@ -261,8 +280,15 @@ function scoreAgent(request: string, manifest: AgentManifest): IntentMatch {
 const DEED_REQUEST_RE =
   /\b(?:deeds?|metes[\s-]+and[\s-]+bounds|legal\s+descriptions?|deed\s+calls?|bearing[\s-]+and[\s-]+distance|plot\s+the\s+deed|tracts?)\b/i;
 
+const PARCEL_REQUEST_RE =
+  /\b(?:parcels|gis\s+tax\s+maps?|tax\s+maps?|tax\s+parcels?|county\s+parcels?|parcel\s+(?:lines?|maps?|boundaries?|layer)|tax\s+lines?|cadastral)\b/i;
+
 export function isDeedBoundaryRequest(request: string): boolean {
   return DEED_REQUEST_RE.test(request || '');
+}
+
+export function isParcelBoundaryRequest(request: string): boolean {
+  return PARCEL_REQUEST_RE.test(request || '');
 }
 
 /**
@@ -304,29 +330,25 @@ export function routeIntent(request: string, currentAgent?: AgentType): IntentRo
     };
   }
 
-  // Linework authoring belongs to the Civil Drafter. Check this before generic
-  // scoring so a Point Editor request that also mentions "points" cannot tie
-  // or outrank the drafter on its own point-management vocabulary.
-  const authorsLinework =
-    /\b(?:draw|draft|trace|create|add|connect|plot|generate|author)\w*\b/i.test(request) &&
-    /\b(?:new\s+linework|linework|polyline|stream[\s-]?beds?|creeks?|watercourses?|breaklines?|top\s+of\s+bank|toe\s+of\s+slope|ditch(?:es)?|swales?|tree\s+line|fence\s+line)\b/i.test(request);
-  if (authorsLinework) {
+  // Parcel / GIS tax map / county parcel requests belong to the Boundary Agent.
+  if (isParcelBoundaryRequest(request)) {
     return {
       primary: {
-        agent: AgentType.CIVIL_DRAFTER,
-        displayName: 'Civil Drafter',
+        agent: AgentType.DEED_READER,
+        displayName: 'Boundary Agent',
         score: 99,
-        matchedOn: ['new linework'],
+        matchedOn: ['parcels / tax map'],
       },
       alternates: [],
-      isMismatched: currentAgent !== undefined && currentAgent !== AgentType.CIVIL_DRAFTER,
-      explanation: 'New linework request routed to Civil Drafter.',
+      isMismatched: currentAgent !== undefined && currentAgent !== AgentType.DEED_READER,
+      explanation: 'Parcel / tax-map request routed to Boundary Agent.',
     };
   }
 
   // Roading owns existing-road drawing again. When the experimental gate is
   // enabled, send road requests to the Roading Agent; when disabled, keep the
-  // Civil Drafter's direct-from-points path.
+  // Civil Drafter's direct-from-points path. Check before generic linework so
+  // road-from-points requests honor the experimental gate consistently.
   const isRoadDrawingRequest =
     /\b(?:draw|draft|trace|design|model|synthesi[sz]e|extract|create|build|plot|generate)\w*\b/i.test(request) &&
     /\b(?:road|roads|roadway|street|corridor|pavement|curb|gutter|sidewalk|right[\s-]?of[\s-]?way|centerline|cul[\s-]?de[\s-]?sac)\b/i.test(request);
@@ -347,6 +369,26 @@ export function routeIntent(request: string, currentAgent?: AgentType): IntentRo
         ? 'Road request routed to Roading Agent (existing-road synthesis or parametric model)' +
           (isMismatched ? `, but current agent is ${currentAgent}.` : '.')
         : 'Road request routed to Civil Drafter because the Roading Agent is disabled.',
+    };
+  }
+
+  // Linework & feature authoring belongs to the Civil Drafter (excluding
+  // contour surfaces and elevation profiles, which have dedicated specialists).
+  // Check this before generic scoring so "draw features from points" or
+  // "draw fence/pipes/driveway from points" is never hijacked by Point Editor.
+  const isSpecialistNonDrafterDomain =
+    /\b(?:contours?|elevation\s+profiles?|vertical\s+curves?|profile\s+views?)\b/i.test(request);
+  if (!isSpecialistNonDrafterDomain && isDraftingAuthoringRequest(request)) {
+    return {
+      primary: {
+        agent: AgentType.CIVIL_DRAFTER,
+        displayName: 'Civil Drafter',
+        score: 99,
+        matchedOn: ['feature / linework drafting'],
+      },
+      alternates: [],
+      isMismatched: currentAgent !== undefined && currentAgent !== AgentType.CIVIL_DRAFTER,
+      explanation: 'Feature / linework drafting request routed to Civil Drafter.',
     };
   }
 
@@ -380,8 +422,12 @@ export function routeIntent(request: string, currentAgent?: AgentType): IntentRo
  * better-suited peer. Returns null when the current agent is fine; otherwise a
  * suggestion the caller can surface ("Civil Drafter can take this — hand off?").
  */
-export function shouldDefer(request: string, currentAgent: AgentType): IntentMatch | null {
-  const route = routeIntent(request, currentAgent);
+export function shouldDefer(
+  request: string,
+  currentAgent: AgentType,
+  precomputedRoute?: IntentRoute,
+): IntentMatch | null {
+  const route = precomputedRoute ?? routeIntent(request, currentAgent);
   return route.isMismatched && route.primary ? route.primary : null;
 }
 
@@ -390,7 +436,7 @@ export function shouldDefer(request: string, currentAgent: AgentType): IntentMat
  * asking a question. Only work requests are auto-handed-off: a Point Editor user
  * who asks "how many points are along the road?" must keep their Point Editor.
  */
-const HANDOFF_ACTION_VERB_RE = /\b(draw(?:ing)?|draft(?:ing)?|design(?:ing)?|creat(?:e|ing)|mak(?:e|ing)|build(?:ing)?|synthesi[sz](?:e|ing)|extract(?:ing)?|trac(?:e|ing)|plot(?:ting)?|plac(?:e|ing)|generat(?:e|ing)|model(?:ing|ling)?|add(?:ing)?|lay(?:ing)?\s*out)\b/i;
+const HANDOFF_ACTION_VERB_RE = /\b(draw(?:ing)?|draft(?:ing)?|design(?:ing)?|creat(?:e|ing)|mak(?:e|ing)|build(?:ing)?|synthesi[sz](?:e|ing)|extract(?:ing)?|trac(?:e|ing)|plot(?:ting)?|plac(?:e|ing)|generat(?:e|ing)|model(?:ing|ling)?|add(?:ing)?|connect(?:ing)?|join(?:ing)?|lay(?:ing)?\s*out)\b/i;
 
 /**
  * Enforced dispatch decision: the agent that should take this request before the
@@ -400,14 +446,18 @@ const HANDOFF_ACTION_VERB_RE = /\b(draw(?:ing)?|draft(?:ing)?|design(?:ing)?|cre
  * chat dispatcher so a mismatched agent never gets to run the request itself.
  * Questions without an action verb are never hijacked.
  */
-export function resolveIntentHandoff(request: string, currentAgent: AgentType): IntentMatch | null {
+export function resolveIntentHandoff(
+  request: string,
+  currentAgent: AgentType,
+  precomputedRoute?: IntentRoute,
+): IntentMatch | null {
   if (!HANDOFF_ACTION_VERB_RE.test(request)) return null;
-  const route = routeIntent(request, currentAgent);
+  const route = precomputedRoute ?? routeIntent(request, currentAgent);
   return route.isMismatched && route.primary ? route.primary : null;
 }
 
 const DRAFTING_ACTION_RE = /\b(?:draw|draft|sketch|plot|trace|connect|join|render|lay\s?out|design|model|synthesi[sz]e|generate|create|build|extract|make|add|put|place|construct|pave|widen|realign|label|annotate|hatch)\w*\b/i;
-const DRAFTING_OBJECT_RE = /\b(?:line|lines|linework|polyline|polylines|feature|features|shot|shots|edge|edges|bank|toe|curb|curbs|gutter|gutters|ditch|ditches|swale|swales|fence|treeline|tree\s?line|road|roads|roadway|street|streets|corridor|corridors|centerline|centerlines|boundary|boundaries|contour|contours|pavement|sidewalk|sidewalks|building|buildings|footprint|footprints|parcel|parcels|lot|lots|utility|utilities|pipe|pipes|profile|profiles|driveway|driveways|circle|circles|arc|arcs|polygon|polygons|star|stars|symbol|symbols|label|labels|annotation|annotations|hatch|hatches|right[\s-]?of[\s-]?way)\b/i;
+const DRAFTING_OBJECT_RE = /\b(?:line|lines|linework|polyline|polylines|feature|features|shot|shots|edge|edges|bank|toe|breakline|breaklines|stream[\s-]?beds?|creeks?|watercourses?|curb|curbs|gutter|gutters|ditch|ditches|swale|swales|fence|fences|treeline|tree\s?line|road|roads|roadway|street|streets|corridor|corridors|centerline|centerlines|boundary|boundaries|contour|contours|pavement|sidewalk|sidewalks|building|buildings|footprint|footprints|parcel|parcels|lot|lots|utility|utilities|pipe|pipes|sewer|culvert|profile|profiles|driveway|driveways|wall|walls|circle|circles|arc|arcs|polygon|polygons|star|stars|symbol|symbols|label|labels|annotation|annotations|hatch|hatches|right[\s-]?of[\s-]?way)\b/i;
 
 /**
  * A short "draw it" follow-up. The object is a pronoun because the figure was

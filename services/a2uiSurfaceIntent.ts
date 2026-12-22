@@ -26,6 +26,7 @@ import {
   isKeyEntryRequest,
   type KeySourceId,
 } from './keySources.ts';
+import { findHelpTopicForQuery } from '../data/help/helpContent.ts';
 
 export type A2UISurfaceIntent =
   | {
@@ -75,6 +76,8 @@ export type A2UISurfaceIntent =
       tool: A2UIWorkspaceToolId;
       agent: AgentType;
       pointStudio?: A2UIPointStudioSpec;
+      /** Open docked in the Agent Tool Shelf instead of inline in chat. */
+      dockMode?: 'toolshelf';
       replyText: string;
       suggestedQuestions: string[];
     }
@@ -115,6 +118,26 @@ export type A2UISurfaceIntent =
       placement: 'quick-thought' | 'canvas' | 'form';
       /** Clickable choices when the request did not name an entry method. */
       questionOptions?: string[];
+      replyText: string;
+      suggestedQuestions: string[];
+    }
+  | {
+      surface: 'parcel-data';
+      /** Open on the review list or straight into the record editor. */
+      mode: 'view' | 'edit';
+      replyText: string;
+      suggestedQuestions: string[];
+    }
+  | {
+      surface: 'help-topic';
+      helpTopicId: string;
+      replyText: string;
+      suggestedQuestions: string[];
+    }
+  | {
+      surface: 'help-index';
+      /** Search text carried into the guide index. */
+      helpQuery: string;
       replyText: string;
       suggestedQuestions: string[];
     }
@@ -179,9 +202,9 @@ const SETTINGS_SECTION_RULES: readonly SettingsIntentRule[] = [
   },
   {
     section: 'imagery',
-    pattern: /\b(?:map\s+imagery|aerial\s+(?:imagery|overlay|map)\s+settings?|satellite\s+(?:overlay|imagery)\s+settings?|google\s+(?:static\s+)?maps?\s+(?:key|settings?|overlay)|naip\s+(?:imagery|overlay|settings?)|map\s+opacity|basemap\s+settings?)\b/i,
+    pattern: /\b(?:map\s+imagery|aerial\s+(?:imagery|overlay|map)\s+settings?|satellite\s+(?:overlay|imagery)\s+settings?|google\s+(?:static\s+)?maps?\s+(?:key|settings?|overlay)|naip\s+(?:imagery|overlay|settings?)|pasda\s+settings?|state\s+(?:map|imagery)\s+settings?|map\s+opacity|basemap\s+settings?)\b/i,
     replyText:
-      'Here are the live <strong>Map Imagery Overlay</strong> controls in chat. Toggle the imagery overlay, switch between NAIP / Satellite / Hybrid, or adjust opacity right here.',
+      'Here are the live <strong>Map Imagery Overlay</strong> controls in chat. Toggle the imagery overlay, choose NAIP, PASDA, any US State GIS clearinghouse, USGS Topo / 3DEP Hillshade, or Google Maps, and adjust opacity right here.',
     suggestedQuestions: [
       'Change State Plane coordinate system',
       'Open Graphics & WebGPU settings',
@@ -293,6 +316,8 @@ interface WorkspaceToolRule {
   tool: A2UIWorkspaceToolId;
   agent: AgentType;
   pattern: RegExp;
+  /** Open docked in the Agent Tool Shelf instead of inline in chat. */
+  dockMode?: 'toolshelf';
   replyText: string;
   suggestedQuestions: string[];
 }
@@ -521,8 +546,9 @@ const WORKSPACE_TOOL_RULES: readonly WorkspaceToolRule[] = [
     agent: AgentType.CONTOURING_AGENT,
     pattern:
       /\b(?:(?:tin|terrain)\s+surfaces?|surface\s+(?:manager|studio|display|view)|(?:draw|show|display|render|put)\s+(?:me\s+)?(?:the\s+|my\s+|this\s+)?(?:tin|surface|mesh)(?:\s+(?:as|in)\s+(?:a\s+)?(?:wireframe|shaded|mesh))?|(?:create|build|make)\s+(?:a\s+|the\s+)?(?:tin|surface|mesh)(?:\s+(?:from|using)\s+contours?)?|(?:wireframe|shaded)\s+(?:tin|surface|mesh)|mesh\s+(?:display|view)|import\s+(?:a\s+)?(?:\.?tin|landxml|surface)|export\s+(?:a\s+)?(?:tin|surface|landxml)|contour\s+surface)\b/i,
+    dockMode: 'toolshelf',
     replyText:
-      'Here is the live <strong>TIN Surfaces</strong> surface. Pick a loaded surface and draw it on the canvas as a <strong>wireframe</strong> or <strong>shaded</strong> elevation model, hide it, or zoom to it. You can also build a surface from the latest contours or import <code>.tin</code> / LandXML.',
+      'Here is the live <strong>TIN Surfaces</strong> surface in the Agent Tool Shelf. Pick a loaded surface and draw it on the canvas as a <strong>wireframe</strong> or <strong>shaded</strong> elevation model, hide it, or zoom to it. You can also build a surface from the latest contours or import <code>.ait</code> / LandXML.',
     suggestedQuestions: [
       'Draw the surface shaded',
       'Show the surface as a wireframe',
@@ -599,6 +625,16 @@ const CAD_SPREADSHEET_EDITOR_RE =
 
 const POINT_LIST_RE =
   /\b(?:point\s+(?:list|table|grid|spreadsheet)|(?:all|my|the|project|survey|current|loaded|property|corner|boundary|parcel)\s+points?\b|(?:list|show|view|display|open|pull\s+up|bring\s+up)\s+(?:me\s+)?(?:all\s+|my\s+|the\s+|project\s+|survey\s+|current\s+|loaded\s+)*(?:property\s+)?(?:corner\s+)?(?:boundary\s+)?(?:parcel\s+)?points?\b)/i;
+
+// Parcel records have their own A2UI dialog. They must never be reconstructed
+// as a spreadsheet unless the user explicitly asks for a spreadsheet, so the
+// fetch/draw/geometry forms of "parcel" stay on the normal agent pipeline.
+const PARCEL_DATA_RE =
+  /\b(?:(?:open|show|view|display|inspect|review|edit|export|print|download|copy|list)\s+(?:the\s+|my\s+|all\s+|these\s+|those\s+|loaded\s+|current\s+|county\s+)*(?:parcel\s+(?:data|records?|table|list|details?|information|info|report|editor)|parcels?|landowners?|property\s+records?|tax\s+roll)|(?:parcel|parcels|landowner|tax\s+roll)\s+(?:data|records?|table|list|details?|report)\b)/i;
+const PARCEL_DATA_NEGATIVE_RE =
+  /\b(?:fetch|draw|plot|load|import|upload|add|create|delete|remove|subdivide|split|boundar(?:y|ies)|linework|lines?|outline|map|layer|service|geometry|gis|scout|research|frontage|address)\b/i;
+const PARCEL_DATA_SPREADSHEET_RE =
+  /\b(?:spreadsheet|sheet|grid|excel|csv|tsv)\b/i;
 
 const POINT_LIST_VIEW_OPTIONS = [
   'Open points in a text file',
@@ -691,6 +727,60 @@ const GENERIC_SPREADSHEET_RE =
 export interface A2UISurfaceIntentOptions {
   /** Names of alignments already loaded/drawn in the project. */
   centerlineNames?: string[];
+}
+
+const HELP_SEEKING_RE =
+  /\b(?:how\s+(?:do\s+i|to|can\s+i)|what(?:'s| is| does)|explain|walk\s+me\s+through|help\s+me\s+understand|where\s+(?:do\s+i|can\s+i)|is\s+there)\b/i;
+
+// Without a topic hit, only unambiguous help nouns may open the index. A bare
+// "how do I …" question stays on the existing settings/tool routes.
+const EXPLICIT_HELP_RE = /\b(?:help|guides?|tutorials?|documentation|docs|manual)\b/i;
+
+// Concept questions never match a tool rule, so they can resolve before the
+// how-to gate. How-to questions wait until after the concrete tool rules.
+const CONCEPT_HELP_RE =
+  /\b(?:what(?:'s| is| does)|explain|help\s+me\s+understand|is\s+there|guides?|tutorials?|documentation|docs|manual|help)\b/i;
+
+// Action requests keep their existing routing even when they contain a help
+// word. "Set my AOI to 123 Main St" is work, not a request for the guide.
+const HELP_ACTION_START_RE =
+  /^\s*(?:please\s+)?(?:set|draw|delete|remove|import|open|zoom|create|add|place|move|edit|update|change)\b/i;
+
+function resolveHelpIntent(query: string): A2UISurfaceIntent | null {
+  if (HELP_ACTION_START_RE.test(query)) return null;
+  if (!HELP_SEEKING_RE.test(query) && !EXPLICIT_HELP_RE.test(query)) return null;
+
+  const topic = findHelpTopicForQuery(query);
+  // A how-to question that names a concrete workspace tool wants the tool, not
+  // its guide. Explicit "help/guide/docs" wording still opens the guide.
+  const namesWorkspaceTool = WORKSPACE_TOOL_RULES.some(rule => rule.pattern.test(query));
+  if (topic && !(namesWorkspaceTool && !EXPLICIT_HELP_RE.test(query))) {
+    return {
+      surface: 'help-topic',
+      helpTopicId: topic.id,
+      replyText: `Here is the <strong>${topic.title}</strong> guide. ${topic.summary}`,
+      suggestedQuestions:
+        topic.id === 'aoi-overview'
+          ? [
+              'How do I set an AOI from an address?',
+              'What does holding an AOI affect?',
+              'AOI vs inclusion boundary',
+            ]
+          : ['Open the guide index', 'What does holding an AOI affect?'],
+    };
+  }
+
+  // No topic and no explicit "guide/help/docs" wording: let the normal agent
+  // and workspace-tool routes answer instead of hijacking the turn.
+  if (!EXPLICIT_HELP_RE.test(query)) return null;
+
+  return {
+    surface: 'help-index',
+    helpQuery: query.slice(0, 120),
+    replyText:
+      'I do not have a focused guide for that yet. Here is the guide index, filtered to your question. Every guide links to the full article on documentation.landsurv.ai.',
+    suggestedQuestions: ['How do I set an AOI?', 'Open the guide index', 'Show me the AOI guide'],
+  };
 }
 
 export function resolveA2UISurfaceIntent(
@@ -803,6 +893,11 @@ export function resolveA2UISurfaceIntent(
     };
   }
 
+  if (CONCEPT_HELP_RE.test(trimmed)) {
+    const conceptHelpIntent = resolveHelpIntent(trimmed);
+    if (conceptHelpIntent) return conceptHelpIntent;
+  }
+
   if (!hasActionOrHowToVerb) return null;
 
   // Direct appearance requests deep-link into the exact Point Studio control
@@ -868,6 +963,32 @@ export function resolveA2UISurfaceIntent(
   const contourChipIntent = resolveContourChipIntent(trimmed);
   if (contourChipIntent) return contourChipIntent;
 
+  // 3-parcel. Parcel records open in the dedicated review/edit/export dialog.
+  // No spreadsheet is built, so even a large county fetch renders instantly.
+  if (
+    PARCEL_DATA_RE.test(trimmed) &&
+    !PARCEL_DATA_NEGATIVE_RE.test(trimmed) &&
+    !PARCEL_DATA_SPREADSHEET_RE.test(trimmed)
+  ) {
+    const mode: 'view' | 'edit' = /\b(?:edit|update|correct|change|fix|revise)\b/i.test(trimmed)
+      ? 'edit'
+      : 'view';
+    return {
+      surface: 'parcel-data',
+      mode,
+      replyText:
+        mode === 'edit'
+          ? 'Here is the live <strong>parcel data</strong> dialog with the record editor ready. Correct ownership, legal/situs, values, taxes, or sale history in place, then save and export CSV, GeoJSON, or JSON.'
+          : 'Here is the live <strong>parcel data</strong> dialog. Search and select a record, review every field and source attribute, edit it in place, and export CSV, GeoJSON, or JSON. No spreadsheet is created.',
+      suggestedQuestions: [
+        'Edit this parcel',
+        'Export parcels as CSV',
+        'Export parcels as GeoJSON',
+        'Open County Parcels GIS',
+      ],
+    };
+  }
+
   // 3a. Point database views ask which format to open first. Explicit text or
   // sheet/grid/table wording skips the choice and opens the requested view.
   if (
@@ -901,7 +1022,10 @@ export function resolveA2UISurfaceIntent(
   // standards spreadsheets stay on their richer editor below.
   if (
     GENERIC_SPREADSHEET_RE.test(trimmed) &&
-    !/\b(?:cad|standards?)\b/i.test(trimmed)
+    !/\b(?:cad|standards?)\b/i.test(trimmed) &&
+    // An explicit parcel-spreadsheet request stays with the agent, which can
+    // build one only because the user asked; the default parcel route never does.
+    !PARCEL_DATA_RE.test(trimmed)
   ) {
     return {
       surface: 'spreadsheet',
@@ -1037,6 +1161,11 @@ export function resolveA2UISurfaceIntent(
     };
   }
 
+  // Help resolves after the concrete tool rules so "how do I add a point?"
+  // still opens the Add Point surface instead of a guide about it.
+  const helpIntent = resolveHelpIntent(trimmed);
+  if (helpIntent) return helpIntent;
+
   // 6. Workspace Tools & Managers
   for (const rule of WORKSPACE_TOOL_RULES) {
     if (rule.pattern.test(trimmed)) {
@@ -1044,6 +1173,7 @@ export function resolveA2UISurfaceIntent(
         surface: 'workspace-tool',
         tool: rule.tool,
         agent: rule.agent,
+        ...(rule.dockMode ? { dockMode: rule.dockMode } : {}),
         replyText: rule.replyText,
         suggestedQuestions: rule.suggestedQuestions,
       };

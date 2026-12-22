@@ -66,6 +66,8 @@ import { validateStandardLayers } from '../../utils/aecLayerValidation';
 import { primeStandardWithDrawingLayers, buildStandardFromDrawingLayers, type PulledDrawingLayer } from '../../utils/c3dLayerStandard';
 import { LayerAnalysisChat, LayerInfo } from './LayerAnalysisChat';
 import { HatchManagerPanel } from './HatchManagerPanel';
+import PennDotPresetPanel from './PennDotPresetPanel';
+import { isReadOnlyStandard } from '../../services/pennDotStandard';
 import {
   saveSession,
   getSession,
@@ -293,15 +295,21 @@ export const CadManagerPage: React.FC<CadManagerPageProps> = ({
    * the user hasn't loaded or generated one yet so they can author from scratch.
    */
   const handleOpenSpreadsheetEditor = useCallback(() => {
+    if (isReadOnlyStandard(currentStandard ?? state.standard)) {
+      setError('The PennDOT preset is read-only. Duplicate it to edit.');
+      return;
+    }
     if (!currentStandard) {
       const starter: StandardDefinition = state.standard ?? {
         name: currentSessionName && currentSessionName !== 'Untitled Session'
           ? currentSessionName
           : 'Custom CAD Standard',
+        version: '1.0',
         description: 'Created in CAD Standards Spreadsheet Editor',
         codes: [],
         layers: [],
         linetypes: [],
+        lastUpdated: new Date().toISOString(),
       };
       setCurrentStandard(starter);
       dispatch({ type: 'SET_STANDARD', payload: starter });
@@ -668,7 +676,7 @@ export const CadManagerPage: React.FC<CadManagerPageProps> = ({
             };
           }
           // Default patterns for common linetypes
-          const commonPatterns: Record<string, number[]> = {
+          const commonPatterns: Record<string, Array<number | [string, string, number, number, number]>> = {
             'DASHED': [0.5, -0.25],
             'HIDDEN': [0.25, -0.125],
             'CENTER': [1.25, -0.25, 0.25, -0.25],
@@ -1323,8 +1331,13 @@ export const CadManagerPage: React.FC<CadManagerPageProps> = ({
             <button
               onClick={handleOpenSpreadsheetEditor}
               data-testid="cad-manager-open-spreadsheet"
-              title="Open Standards Spreadsheet Editor"
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-cyan-400/40 bg-cyan-400/10 px-2.5 text-[10.5px] font-semibold text-cyan-200 transition-colors hover:border-cyan-300/60 hover:bg-cyan-400/20 hover:text-white"
+              disabled={isReadOnlyStandard(currentStandard ?? state.standard)}
+              title={
+                isReadOnlyStandard(currentStandard ?? state.standard)
+                  ? 'Read-only PennDOT preset — duplicate it to edit'
+                  : 'Open Standards Spreadsheet Editor'
+              }
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-cyan-400/40 bg-cyan-400/10 px-2.5 text-[10.5px] font-semibold text-cyan-200 transition-colors hover:border-cyan-300/60 hover:bg-cyan-400/20 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
             >
               <Table2 className="h-3.5 w-3.5" />
               <span>Edit Spreadsheet</span>
@@ -1412,6 +1425,14 @@ export const CadManagerPage: React.FC<CadManagerPageProps> = ({
       {/* Scenario canvas */}
       <div className="min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto flex w-full max-w-[1180px] flex-col gap-3 p-3 sm:p-4">
+          <PennDotPresetPanel
+            standard={state.standard}
+            onSelectStandard={(next) => {
+              setError(null);
+              setCurrentStandard(next);
+              dispatch({ type: 'SET_STANDARD', payload: next });
+            }}
+          />
           <section className="overflow-hidden rounded-xl border border-white/[0.08] bg-[#0a111c] shadow-[0_18px_50px_rgba(0,0,0,0.35)]">
             {/* Scenario picker */}
             <div className="flex flex-wrap items-center gap-1 border-b border-white/[0.07] bg-[#080e17]/70 p-1.5">

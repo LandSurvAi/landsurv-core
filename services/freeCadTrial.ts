@@ -18,6 +18,8 @@ const REQUEST_TIMEOUT_MS = 8000;
 
 export type TrialSource = 'server' | 'cache' | 'offline';
 
+export type FreeCadPromptMode = 'lifetime' | 'monthly';
+
 export interface FreeCadTrialSnapshot {
   limit: number;
   used: number;
@@ -27,6 +29,10 @@ export interface FreeCadTrialSnapshot {
   deedRemaining: number;
   accepted: boolean;
   termsVersion: string;
+  /** Monthly only for devices that have held a paid plan. */
+  mode: FreeCadPromptMode;
+  periodKey: string | null;
+  everPaid: boolean;
   source: TrialSource;
   checkedAt: number;
   unverified?: boolean;
@@ -39,7 +45,7 @@ export interface TrialAcceptanceRecord {
   acceptedAt: string;
   fingerprintId: string;
   userAgent: string;
-  surface: 'welcome-free-cad';
+  surface: 'welcome-free-cad' | 'raw-replay';
   /** Raw device signals so the visitor record carries the full fingerprint. */
   fingerprintSignals?: FingerprintSignals;
 }
@@ -69,6 +75,9 @@ interface ServerStatusResponse {
   deedLimit?: number;
   deedUsed?: number;
   deedRemaining?: number;
+  everPaid?: boolean;
+  mode?: FreeCadPromptMode;
+  periodKey?: string | null;
   ephemeral?: boolean;
   error?: string;
   code?: string;
@@ -132,6 +141,9 @@ function buildSnapshot(params: {
   deedLimit?: unknown;
   accepted?: unknown;
   termsVersion?: unknown;
+  everPaid?: unknown;
+  mode?: unknown;
+  periodKey?: unknown;
   source: TrialSource;
   unverified?: boolean;
   fingerprintRequired?: boolean;
@@ -152,6 +164,9 @@ function buildSnapshot(params: {
     deedRemaining: Math.max(0, deedLimit - deedUsed),
     accepted: params.accepted === true,
     termsVersion: typeof params.termsVersion === 'string' ? params.termsVersion : TRIAL_TERMS_VERSION,
+    everPaid: params.everPaid === true,
+    mode: params.everPaid === true ? 'monthly' : 'lifetime',
+    periodKey: typeof params.periodKey === 'string' ? params.periodKey : null,
     source: params.source,
     checkedAt: Date.now(),
     unverified: params.unverified,
@@ -185,6 +200,8 @@ export function getCachedTrialSnapshot(): FreeCadTrialSnapshot | null {
         deedLimit: cached.deedLimit,
         accepted: cached.accepted,
         termsVersion: cached.termsVersion,
+        everPaid: cached.everPaid,
+        periodKey: cached.periodKey,
         source: cached.source === 'server' ? 'cache' : (cached.source ?? 'cache'),
         unverified: cached.unverified,
         ephemeral: cached.ephemeral,
@@ -279,6 +296,8 @@ export async function acceptTrialTerms(record: TrialAcceptanceRecord): Promise<v
     limit?: number;
     deedLimit?: number;
     deedUsed?: number;
+    everPaid?: boolean;
+    periodKey?: string | null;
   }>('/api/trial/accept', {
     fingerprintId: record.fingerprintId,
     termsVersion: record.termsVersion,
@@ -296,6 +315,8 @@ export async function acceptTrialTerms(record: TrialAcceptanceRecord): Promise<v
     deedLimit: response.data?.deedLimit ?? local.deedLimit,
     accepted: response.data?.accepted === true || response.ok,
     termsVersion: record.termsVersion,
+    everPaid: response.data?.everPaid,
+    periodKey: response.data?.periodKey,
     source: response.ok ? 'server' : 'offline',
     unverified: !response.ok,
   });
@@ -326,6 +347,8 @@ export async function refreshTrialStatus(): Promise<FreeCadTrialSnapshot> {
       deedLimit: response.data.deedLimit,
       accepted: response.data.accepted === true || hasAcceptedTrialTerms(),
       termsVersion: response.data.termsVersion,
+      everPaid: response.data.everPaid,
+      periodKey: response.data.periodKey,
       source: 'server',
       ephemeral: response.data.ephemeral,
     });
@@ -393,6 +416,8 @@ export async function consumeTrialPrompt(
       deedLimit: response.data.deedLimit,
       accepted: true,
       termsVersion: response.data.termsVersion,
+      everPaid: response.data.everPaid,
+      periodKey: response.data.periodKey,
       source: 'server',
       ephemeral: response.data.ephemeral,
     });

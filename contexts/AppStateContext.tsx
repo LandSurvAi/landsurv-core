@@ -3,11 +3,13 @@
 // This context manages top-level application state that doesn't fit into other specific contexts
 
 import React, { createContext, useContext, useState, ReactNode, useCallback, useEffect, useRef } from 'react';
-import { AgentType, JobInfo, Settings, type AppNotification } from '../types';
+import { AgentType, JobInfo, Settings, type AppNotification, type NotificationSeverity } from '../types';
+import { persistProjection, readStoredProjection } from '../hooks/useProjectionInit.ts';
 import { createDefaultPointStudioState } from '../services/pointStyles.ts';
 import { errorLogger } from '../utils/errorLogger';
 import {
   subscribeToErrors,
+  subscribeToNotificationScope,
   isNotificationBarInScope,
   emitError,
   type ErrorReportInput,
@@ -72,36 +74,19 @@ export const AppStateProvider: React.FC<AppStateProviderProps> = ({ children, av
     jobNo: 'Project No.' 
   });
 
-  // Persisted per-browser (localStorage) so the user's chosen State Plane
-  // projection carries over between sessions instead of re-prompting every
-  // time a new GIS/Boundary/Stakeout session starts.
-  const PROJECTION_STORAGE_KEY = 'landsurv_projection';
-  const loadStoredProjection = (): { state: string | null; zoneName: string | null; epsg: number | null } => {
-    try {
-      const raw = localStorage.getItem(PROJECTION_STORAGE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === 'object') {
-          return {
-            state: parsed.state ?? null,
-            zoneName: parsed.zoneName ?? null,
-            epsg: typeof parsed.epsg === 'number' ? parsed.epsg : null,
-          };
-        }
-      }
-    } catch {
-      // Ignore malformed/unavailable localStorage — fall back to defaults.
-    }
-    return { state: null, zoneName: null, epsg: null };
-  };
-  
+  // Remember the last projection this browser used so a reload does not drop
+  // the CRS the user just picked. Starting a New Project still clears it via
+  // clearProjectBrowserStorage(), and loading a .lsvz replaces it with the
+  // project's own projection.
   const [settings, setSettings] = useState<Settings>({
     theme: 'dark',
     userApiKey: typeof window !== 'undefined'
       ? (localStorage.getItem('landsurv_user_api_key') || localStorage.getItem('landsurv_service_key') || undefined)
       : undefined,
     coordinatePrecision: 2,
-    projection: loadStoredProjection(),
+    linearUnits: 'usSurveyFoot',
+    donationRequestTimer: 0,
+    projection: readStoredProjection() ?? { state: null, zoneName: null, epsg: null },
     defaultCutSheetInfo: {
       companyName: 'Your Company',
       crewChief: 'Crew Chief',
@@ -125,7 +110,8 @@ export const AppStateProvider: React.FC<AppStateProviderProps> = ({ children, av
     uncertaintySensitivity: 'medium',
     pointAttributeScaling: 'screen', // Point attributes default to locked screen-relative size so scaling thousands of points doesn't slow the system
     showPointSymbols: false,
-    pointEfficiencyMode: true,
+    pointEfficiencyMode: false,
+    pointCurveFitting: false,
     pointStudio: createDefaultPointStudioState(),
     debugPreflightEstimate: false,
     debugGimbalHud: false,
@@ -142,23 +128,19 @@ export const AppStateProvider: React.FC<AppStateProviderProps> = ({ children, av
       enabled: false,
       apiKey: '',
       mapType: 'naip',
+      pasdaSource: 'pema-2021-2023',
       opacity: 1.0,
       scale: 2,
       showLabels: true,
+      tileRadiusFt: 250,
     },
   });
 
-  // Persist the selected projection to localStorage whenever it changes so
-  // it's remembered per-browser across sessions/reloads.
   useEffect(() => {
-    try {
-      localStorage.setItem(PROJECTION_STORAGE_KEY, JSON.stringify(settings.projection));
-    } catch {
-      // Ignore storage failures (private browsing, quota, etc.)
-    }
+    persistProjection(settings.projection);
   }, [settings.projection]);
-  
-  // Agent State
+
+  // Active Agent State
   const [initializedAgents, setInitializedAgents] = useState<Set<AgentType>>(new Set());
   const [activeAgent, setActiveAgent] = useState<AgentType>(AgentType.LSVZ_AGENT);
   const [lastActiveAgent, setLastActiveAgent] = useState<AgentType>(AgentType.LSVZ_AGENT);
@@ -262,6 +244,20 @@ export const AppStateProvider: React.FC<AppStateProviderProps> = ({ children, av
 
   const dismissCriticalError = useCallback(() => {
     setCriticalError(null);
+  }, []);
+
+  // Once the notification bell mounts, any pending out-of-scope banner is
+  // redundant (the same report was mirrored into the bell). Clear it so a
+  // boot-time network/API error can't become the first thing the user sees in
+  // the workspace.
+  useEffect(() => {
+    const unsubscribe = subscribeToNotificationScope((inScope) => {
+      if (inScope) setCriticalError(null);
+    });
+    // Child effects (the scope marker) run before parent effects, so catch a
+    // bell that mounted in this same commit.
+    if (isNotificationBarInScope()) setCriticalError(null);
+    return unsubscribe;
   }, []);
 
   const reportError = useCallback((input: ErrorReportInput): string => {

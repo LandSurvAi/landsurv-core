@@ -129,6 +129,7 @@ function isGeneratedReference(line: SurveyLine): boolean {
     line.type?.startsWith('contour') ||
     line.type === 'tin-edge' ||
     line.type === 'steep-slope' ||
+    line.type === 'steep-slope-preview' ||
     line.type === 'shrinkwrap-preview' ||
     layer === 'ESRI-CONTOUR',
   );

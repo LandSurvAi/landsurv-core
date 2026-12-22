@@ -9,9 +9,10 @@
  * triangulation request. This detector makes the source explicit before the
  * model runs, so "GIS / ESRI / USGS contours" never silently becomes a TIN.
  *
- * A generic GIS request does NOT carry a source. The host asks the user which
- * provider/layer to use instead of quietly choosing USGS, PASDA, or a resolver
- * result. Inclusion requests also carry an explicit inside/outside scope.
+ * A generic GIS request does NOT carry a provider. The host resolves it
+ * automatically — PASDA in Pennsylvania, curated state services, then USGS 3DEP
+ * nationwide — so the user never has to choose a source up front. Inclusion
+ * requests still carry an explicit inside/outside scope.
  */
 
 import {
@@ -19,6 +20,7 @@ import {
   type ContourInclusionScope,
   type NationalContourSource,
 } from '../utils/usgsNationalContours.ts';
+import { getStateGisPortal, matchStatePortalInText } from '../constants/stateGisDirectory.ts';
 
 export type ContourSourceKind = 'gis' | 'points' | 'ambiguous';
 export type GisContourSourceId = 'state' | 'custom';
@@ -31,13 +33,44 @@ export interface ContourSourceIntent {
   gisSourceId?: GisContourSourceId;
   /** Full custom service URL when the user supplied one. */
   serviceUrl?: string;
-  /** True when the user asked for GIS but did not choose a provider/layer. */
+  /** True only when the request is ambiguous between survey points and GIS. */
   needsSource: boolean;
   /** Which source choices to offer when needsSource is true. */
   sourceHint?: 'usgs' | 'gis';
   /** Whether inclusion-mode GIS contours should be kept inside or outside. */
   inclusionScope?: ContourInclusionScope;
+  /** Explicit state abbreviation if the user named a state clearinghouse (e.g. "KyFromAbove", "NJGIN", "MassGIS", "PASDA"). */
+  namedStateAbbr?: string;
   matchedOn: string[];
+}
+
+/** Dynamic source choices tailored to the active project state's clearinghouse. */
+export function getContourSourceOptionsForState(stateOrAbbr?: string | null): string[] {
+  const portal = getStateGisPortal(stateOrAbbr);
+  const stateLabel = portal
+    ? `Fetch state GIS contours (${portal.shortName})`
+    : 'Fetch state GIS / LiDAR contours';
+  return [
+    'Contour from survey points',
+    'Fetch USGS 3DEP intermediate contours',
+    stateLabel,
+    'Use a custom ESRI contour service',
+  ];
+}
+
+export function getContourAgentQuickThoughtsForState(stateOrAbbr?: string | null): string[] {
+  const portal = getStateGisPortal(stateOrAbbr);
+  const stateLabel = portal
+    ? `Fetch state GIS contours (${portal.shortName})`
+    : 'Fetch state GIS / LiDAR contours';
+  return [
+    'Review contour settings',
+    'Contour from survey points',
+    '1 ft contours',
+    '0.5 ft contours',
+    'Fetch USGS 3DEP intermediate contours',
+    stateLabel,
+  ];
 }
 
 /** Quick Thought choices when the user has not named a contour source. */
@@ -74,7 +107,7 @@ export const CONTOUR_AGENT_QUICK_THOUGHTS = [
 
 const CONTOUR_RE = /\bcontours?\b/i;
 const GIS_RE =
-  /\b(?:gis|esri|arcgis|usgs|3dep|3d\s+elevation|national\s+map|pasda|pamap|rest\s+(?:service|endpoint)|map\s*server|feature\s*server|public\s+contours?|download(?:ed)?\s+contours?)\b/i;
+  /\b(?:gis|esri|arcgis|usgs|3dep|3d\s+elevation|national\s+map|pasda|pamap|lidar|dem\b|image\s*server|clearinghouse|kyfromabove|njgin|massgis|indianamap|firstmap|vcgi|vgin|ugrc|txgio|tnris|mngeo|msdis|wvgistc|granit|rigis|nconemap|ogrip|geostor|azgeo|algeo|asgdc|dasc|maris|isgs|dogami|ormap|tnmap|rest\s+(?:service|endpoint)|map\s*server|feature\s*server|public\s+contours?|state\s+contours?|download(?:ed)?\s+contours?)\b/i;
 const USGS_PROVIDER_RE = /\b(?:usgs|3dep|3d\s+elevation|national\s+map)\b/i;
 const POINT_RE =
   /\b(?:survey\s+points?|topo\s+(?:points?|shots?)|ground\s+(?:points?|shots?)|field\s+shots?|shots?|my\s+points?|tin|triangulat\w*|point\s+cloud|(?:from|using)\s+(?:all\s+|only\s+|the\s+|my\s+|these\s+)?points?)\b/i;
@@ -124,7 +157,8 @@ export function detectContourSourceIntent(rawQuery: string): ContourSourceIntent
   if (!query || !CONTOUR_RE.test(query)) return null;
   if (QUESTION_RE.test(query) || MANAGEMENT_RE.test(query) || STYLE_EDIT_RE.test(query)) return null;
 
-  const gis = GIS_RE.test(query);
+  const matchedStatePortal = matchStatePortalInText(query);
+  const gis = GIS_RE.test(query) || Boolean(matchedStatePortal);
   const points = POINT_RE.test(query);
 
   if (gis && points) {
@@ -133,23 +167,33 @@ export function detectContourSourceIntent(rawQuery: string): ContourSourceIntent
 
   if (gis) {
     const namedUsgs = usgsSourceFor(query);
-    const state = /\b(?:pasda|pamap|state\s+gis|statewide)\b/i.test(query);
+    const state = Boolean(matchedStatePortal) || /\b(?:pasda|pamap|state\s+(?:gis|lidar|contours?)|statewide)\b/i.test(query);
     const serviceUrl = customServiceUrlFor(query);
     const custom = !!serviceUrl || /\b(?:custom|service\s+url|my\s+service)\b/i.test(query);
+    // "USGS contours" with no layer named uses the intermediate set — the usual
+    // working layer — instead of making the user choose. "3DEP LiDAR DEM contours"
+    // or a generic "GIS contours" stays provider-less so the host resolver can
+    // prefer PASDA / curated state vector layers / state+3DEP LiDAR DEM.
+    const explicitLidarDem = /\b(?:lidar|dem|1\s*m|1-meter|bare[- ]earth)\b/i.test(query);
+    const usgsSource = namedUsgs
+      ?? (USGS_PROVIDER_RE.test(query) && !state && !custom && !explicitLidarDem
+        ? USGS_NATIONAL_CONTOUR_SOURCES.find(source => source.id === 'intermediate')
+        : undefined);
     const inclusionScope = inclusionScopeFor(query);
-    const hasExplicitSource = !!namedUsgs || state || custom;
 
     const matchedOn = ['GIS/ESRI/USGS'];
+    if (matchedStatePortal) matchedOn.push(`state:${matchedStatePortal.abbr}`);
     if (inclusionScope) matchedOn.push(`inclusion:${inclusionScope}`);
 
     return {
       kind: 'gis',
-      usgsSource: namedUsgs,
+      usgsSource,
       gisSourceId: state ? 'state' : custom ? 'custom' : undefined,
       serviceUrl,
-      needsSource: !hasExplicitSource,
+      needsSource: false,
       sourceHint: USGS_PROVIDER_RE.test(query) ? 'usgs' : 'gis',
       inclusionScope,
+      namedStateAbbr: matchedStatePortal?.abbr,
       matchedOn,
     };
   }

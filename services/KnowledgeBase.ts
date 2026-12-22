@@ -9,7 +9,7 @@
 // This is the "super brain" layer that turns CACP + LSVZ from separate
 // silos into a coherent multi-agent knowledge graph.
 
-import { AgentType } from '../types.ts';
+import { AgentType, type Parcel } from '../types.ts';
 
 /** Canonical fact categories. Add new ones here — agents key on these strings. */
 export type FactCategory =
@@ -24,6 +24,9 @@ export type FactCategory =
   | 'centerline'           // centerline name → length / stations
   | 'control'              // control point (NGS / project benchmark)
   | 'project'              // project-level facts (jobInfo, datum, etc.)
+  | 'project.location'     // resolved state / county / municipality
+  | 'project.intent'       // what the user is working on
+  | 'project.context'      // user-stated constraints and purpose details
   | 'fieldbook'            // anything user/agent explicitly logs
   | 'peer.response'        // raw cached peer answer (generic catch-all)
   | 'other';
@@ -62,28 +65,22 @@ class KnowledgeBaseService {
   private idCounter = 0;
 
   constructor() {
-    this.restore();
+    this.clearLegacyPersistedFacts();
   }
 
   // -- Persistence ----------------------------------------------------------
-  private restore() {
+  // Project facts belong strictly to the active in-memory session (and travel
+  // with .lsvz archives via exportFacts/importFacts). Never hydrate or retain
+  // facts in shared browser localStorage where they would leak across sessions.
+  private clearLegacyPersistedFacts() {
     if (typeof window === 'undefined') return;
     try {
-      const raw = window.localStorage?.getItem(STORAGE_KEY);
-      if (!raw) return;
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) {
-        this.facts = parsed.slice(-MAX_FACTS);
-        this.idCounter = this.facts.length;
-      }
-    } catch { /* ignore corrupt storage */ }
+      window.localStorage?.removeItem(STORAGE_KEY);
+    } catch { /* ignore unavailable storage */ }
   }
 
   private persist() {
-    if (typeof window === 'undefined') return;
-    try {
-      window.localStorage?.setItem(STORAGE_KEY, JSON.stringify(this.facts));
-    } catch { /* storage full / disabled — non-fatal */ }
+    this.clearLegacyPersistedFacts();
   }
 
   private notify() {
@@ -346,6 +343,61 @@ export function extractRowFactsFromLines(
         confidence: hit.street ? 0.9 : 0.6,
       }));
     }
+  }
+  return out;
+}
+
+/**
+ * Pin first-class Parcel records (owner, legal, value, tax, sale) into the
+ * shared Knowledge Base. LSAI can then answer owner-list and valuation
+ * questions with kb_query / lsvz_query_parcels instead of assuming the county
+ * fetch only produced boundary linework.
+ */
+export function recordParcelFacts(parcels: Parcel[], sourceLabel = 'County parcel data'): KnowledgeFact[] {
+  const out: KnowledgeFact[] = [];
+  for (const parcel of parcels.slice(0, 250)) {
+    const subject = parcel.parcelId || parcel.owner || parcel.id;
+    const source = parcel.sources[0];
+    const context = [
+      sourceLabel,
+      ...parcel.sources.map(item => item.label),
+      source?.url ?? null,
+    ].filter(Boolean).join(' · ');
+    const push = (predicate: string, value: unknown, units?: string) => {
+      if (value == null || value === '') return;
+      out.push(knowledgeBase.recordFact({
+        category: 'parcel.gis',
+        subject,
+        predicate,
+        value,
+        units,
+        source: 'system',
+        context,
+        confidence: 1,
+      }));
+    };
+    push('owner', parcel.owner);
+    push('parcelId', parcel.parcelId);
+    push('ownerMailingAddress', parcel.ownerInfo?.mailingAddress);
+    push('situsAddress', parcel.legal?.situsAddress);
+    push('legalDescription', parcel.legal?.description);
+    push('lot', parcel.legal?.lot);
+    push('block', parcel.legal?.block ?? parcel.block);
+    push('subdivision', parcel.legal?.subdivision);
+    push('acreage', parcel.legal?.acreage, 'ac');
+    push('assessedValue', parcel.values?.assessed, 'USD');
+    push('assessedLandValue', parcel.values?.assessedLand, 'USD');
+    push('assessedImprovementValue', parcel.values?.assessedImprovement, 'USD');
+    push('marketValue', parcel.values?.market ?? parcel.values?.total, 'USD');
+    push('taxableValue', parcel.values?.taxable, 'USD');
+    push('annualTax', parcel.taxes?.annual, 'USD');
+    push('taxAmountDue', parcel.taxes?.amountDue, 'USD');
+    push('taxYear', parcel.taxes?.year);
+    push('taxStatus', parcel.taxes?.status);
+    push('saleDate', parcel.latestSale?.date);
+    push('salePrice', parcel.latestSale?.price, 'USD');
+    push('deedRef', parcel.deedRef);
+    push('dataSources', parcel.sources.map(item => item.label));
   }
   return out;
 }

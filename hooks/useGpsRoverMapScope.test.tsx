@@ -34,7 +34,7 @@ function useHarness(initialAgent: AgentType, initialEnabled: boolean) {
 }
 
 describe('useGpsRoverMapScope', () => {
-  it('keeps map imagery off and defaults to NAIP outside GPS Rover', () => {
+  it('defaults map imagery off with NAIP outside GPS Rover', () => {
     expect(DEFAULT_SETTINGS.googleMaps?.enabled).toBe(false);
     expect(DEFAULT_SETTINGS.googleMaps?.mapType).toBe('naip');
 

@@ -280,7 +280,7 @@ const CivilDrafterFileUpload: React.FC<CivilDrafterFileUploadProps> = ({
       title="Civil Drafter"
       description={review
         ? 'Review every extracted call before it reaches the canvas. Nothing is plotted until you confirm.'
-        : 'Upload a point file, a PDF plan, or a scan of a coordinate table. Gulf regions use Arabic + English OCR.'}
+        : 'Upload a point file, a PDF plan, or a scan of a coordinate table. Scanned plans use OCR.'}
       onGoBack={onGoBack}
       backTitle={backButtonTitle}
     >

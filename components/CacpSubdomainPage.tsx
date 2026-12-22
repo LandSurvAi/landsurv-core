@@ -1112,8 +1112,9 @@ export function CacpSubdomainPage({ onClose }: { onClose?: () => void }) {
                 <span className="text-xs px-1.5 py-0.5 rounded bg-amber-900/40 border border-amber-700/30 text-amber-400 font-semibold">CC BY 4.0</span>
               </div>
               <p className="text-sm text-gray-400">
-                The AI-native survey project archive format. CACP session state (activity log, KB facts,
-                manifest state) is saved inside every .lsvz file.
+                The AI-native survey project archive format. CACP project memory — point-number
+                reservations, KB facts, description keys, and keyframes — is saved inside every .lsvz file.
+                The activity log and result cache are runtime diagnostics and are not part of the archive.
               </p>
               <span className="text-xs text-cyan-500 mt-1 inline-block">lsvz.landsurv.ai →</span>
             </div>
@@ -1143,7 +1144,7 @@ export function CacpSubdomainPage({ onClose }: { onClose?: () => void }) {
       <footer className="border-t border-gray-800 bg-gray-950/80 mt-4">
         <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-6 flex flex-col sm:flex-row items-center justify-between gap-4 text-sm text-gray-500">
           <div>
-            &copy; {new Date().getFullYear()} LandSurv.ai — CACP specification published under{' '}
+            &copy; {new Date().getFullYear()} LandSurv.ai™ · A product of LSAI, Inc. — CACP specification published under{' '}
             <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener noreferrer" className="text-amber-400 hover:underline">
               CC BY 4.0
             </a>

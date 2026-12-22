@@ -48,6 +48,8 @@ export interface CodeDefinition {
   /** Optional CAD layer specifically for hatch fills generated from this code. */
   hatchLayer?: string;
   category?: string;      // Optional category (e.g., "Infrastructure", "Boundary")
+  /** Feature flags from a PennDOT feature-code table (A/L/P/T legend markers). */
+  featureFlags?: { attribute?: boolean; linear?: boolean; point?: boolean; inTerrain?: boolean };
   aliases?: string[];     // Optional existing aliases (legacy)
   // Per-surveyor field-code overrides. Each surveyor may map one or more
   // field codes (with `*` wildcards) to this master code. Older sessions may
@@ -198,6 +200,23 @@ export interface CadTextStyleDefinition {
 }
 
 /**
+ * Source metadata for the PennDOT preset (fetched or uploaded). The preset is
+ * read-only; users duplicate it to edit. Data is stored per user/session and
+ * is never bundled with the repository.
+ */
+export interface PennDotStandardMeta {
+  preset: true;
+  sourceId?: string;
+  sourceTitle?: string;
+  sourceUrl?: string;
+  retrievedAt?: string;
+  version?: string;
+  draft?: boolean;
+  featureCodeColumn?: string;
+  warnings?: string[];
+}
+
+/**
  * Complete standard definition parsed from markdown
  */
 export interface StandardDefinition {
@@ -210,11 +229,12 @@ export interface StandardDefinition {
   hatches?: import('../../services/hatchLibrary').HatchDefinition[];
   codes: CodeDefinition[];               // All defined codes
   layers?: LayerDefinition[];            // Optional layer definitions
-  textStyles?: TextStyleDefinition[];    // Optional text style catalog
   linetypes?: LinetypeDefinition[];      // Optional linetype definitions
   textStyles?: CadTextStyleDefinition[]; // Optional shared text style catalog
   lastUpdated: string;                   // ISO timestamp
   source?: string;                       // Where it came from (filename, etc)
+  /** Present when this standard is the PennDOT preset or a duplicate of it. */
+  pennDotMeta?: PennDotStandardMeta;
   // Persisted team-code state: surveyor roster, their uploaded code files,
   // and the accepted matches. Stored on the standard so adding a surveyor
   // (or accepting matches) survives editor close / app reload.

@@ -195,6 +195,9 @@ interface CanvasState {
     viewOriginY?: number;
     placed?: boolean;
   }>>;
+
+  // Session Reset
+  resetCanvasState: (cutSheetDefaults?: { companyName: string; crewChief: string }) => void;
 }
 
 const CanvasStateContext = createContext<CanvasState | undefined>(undefined);
@@ -208,6 +211,9 @@ export function CanvasStateProvider({ children, defaultCutSheetInfo }: { childre
   const [profileInfo, setProfileInfo] = useState<ProfileInfo | null>(null);
   const [centerlines, setCenterlines] = useState<Centerline[]>([]);
   const [boundaryFiles, setBoundaryFiles] = useState<BoundaryFile[]>([]);
+  // Steep-slope run records are part of the drawing history: the timeline
+  // restores them with the fills they produced.
+  const [steepSlopeRuns, setSteepSlopeRuns] = useState<SteepSlopeRunResult[]>([]);
   
   // Undo/Redo is provided by the history engine (utils/historyEngine.ts) via
   // CanvasHistoryProvider, which observes the tracked slices below and captures
@@ -219,7 +225,10 @@ export function CanvasStateProvider({ children, defaultCutSheetInfo }: { childre
     centerlines,
     contourLabels,
     boundaryFiles,
-  }), [pointLists, lines, centerlines, contourLabels, boundaryFiles]);
+    // Run records travel with the steep-slope fills so restoring a timeline
+    // step restores the report data for that step, not just the geometry.
+    steepSlopeRuns,
+  }), [pointLists, lines, centerlines, contourLabels, boundaryFiles, steepSlopeRuns]);
 
   const historySetters = useMemo(() => ({
     pointLists: setPointLists as (v: never) => void,
@@ -227,6 +236,7 @@ export function CanvasStateProvider({ children, defaultCutSheetInfo }: { childre
     centerlines: setCenterlines as (v: never) => void,
     contourLabels: setContourLabels as (v: never) => void,
     boundaryFiles: setBoundaryFiles as (v: never) => void,
+    steepSlopeRuns: setSteepSlopeRuns as (v: never) => void,
   }), []);
   
   // Visibility Toggles
@@ -260,7 +270,6 @@ export function CanvasStateProvider({ children, defaultCutSheetInfo }: { childre
   const [customSymbols, setCustomSymbols] = useState<CustomSymbol[]>([defaultSymbol]);
   const [customAnnotations, setCustomAnnotations] = useState<AnnotationRule[]>([]);
   const [closureReports, setClosureReports] = useState<ClosureReport[]>([]);
-  const [steepSlopeRuns, setSteepSlopeRuns] = useState<SteepSlopeRunResult[]>([]);
   
   // Cut Sheet
   const [cutSheetData, setCutSheetData] = useState<CutSheetRow[]>([]);
@@ -355,6 +364,81 @@ export function CanvasStateProvider({ children, defaultCutSheetInfo }: { childre
     viewOriginX: 0,
     viewOriginY: 0,
   });
+
+  const resetCanvasState = useCallback((cutSheetDefaults?: { companyName: string; crewChief: string }) => {
+    setPointLists([{ id: 'working', name: 'Unsaved Points', points: [], isVisible: true }]);
+    setLines([]);
+    setContourLabels([]);
+    setProfileData([]);
+    setProfileInfo(null);
+    setCenterlines([]);
+    setBoundaryFiles([]);
+    setLinesVisible(true);
+    setCenterlinesVisible(true);
+    setCadLayerVisibility({});
+    setCadLayerColors({});
+    setWmsServices([]);
+    setActiveWmsLayers([]);
+    setOfflineMapAreas([]);
+    setCustomSymbols([defaultSymbol]);
+    setCustomAnnotations([]);
+    setClosureReports([]);
+    setSteepSlopeRuns([]);
+    setCutSheetData([]);
+    setCutSheetInfo({
+      projectName: 'Project Name',
+      projectNumber: 'Project No.',
+      date: new Date().toLocaleDateString(),
+      ...(cutSheetDefaults || defaultCutSheetInfo || { companyName: 'Your Company', crewChief: 'Crew Chief' }),
+    });
+    setAttributeScale(1);
+    setLineLabelScale(1);
+    setDimensionScale(1);
+    setSymbolScale(1);
+    setAnnotationScale(1);
+    setLineThickness(1);
+    setIsLayerPanelOpen(false);
+    setZoomTarget(null);
+    setPendingPointDeletes(new Set());
+    setPointLayers({
+      pointNumber: { visible: true, color: '#00FFFF' },
+      description: { visible: true, color: '#FF00FF' },
+      elevation: { visible: true, color: '#00FF00' },
+    });
+    setHighlights([]);
+    setZoomTargetHighlightId(null);
+    setContourSettings({
+      contourInterval: 1,
+      majorInterval: 5,
+      smoothing: 0,
+      pointFilterDescription: '',
+      showLabels: true,
+      labelDensity: 0.5,
+      labelScale: 1.0,
+      sourceType: 'points',
+      sourceTinId: null,
+      inclusionMode: 'inside',
+      excludeInvertPoints: true,
+      excludeFfePoints: true,
+      excludeStructureShots: true,
+    });
+    setIsGeneratingContours(false);
+    setStakeoutTargetPointNumber('');
+    setSuggestedQuestions([]);
+    setNextAvailablePointNumber('1');
+    setOrientationTuple({
+      angle: 0,
+      originX: 0,
+      originY: 0,
+      mode: 'drafting',
+      draftingAngle: 0,
+      draftingOriginX: 0,
+      draftingOriginY: 0,
+      viewAngle: 0,
+      viewOriginX: 0,
+      viewOriginY: 0,
+    });
+  }, [defaultCutSheetInfo]);
 
   const baseValue: Omit<CanvasState, 'canUndo' | 'canRedo' | 'undo' | 'redo' | 'pushHistory'> = {
     // Point & Line Data
@@ -465,6 +549,7 @@ export function CanvasStateProvider({ children, defaultCutSheetInfo }: { childre
     setNextAvailablePointNumber,
     orientationTuple,
     setOrientationTuple,
+    resetCanvasState,
   };
 
   return (

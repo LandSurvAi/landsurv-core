@@ -110,7 +110,7 @@ function retainResult(
     scenarioId = scenario.id;
     report = formatDirtVolumeReport({ scenario });
     deps.logActionToFieldbook(
-      `Dirt Volume Agent: saved "${scenario.name}" — cut ${scenario.cutCy.toFixed(1)} CY, ` +
+      `Earth Volume Agent: saved "${scenario.name}" — cut ${scenario.cutCy.toFixed(1)} CY, ` +
         `fill ${scenario.fillCy.toFixed(1)} CY, adjusted net ${scenario.adjustedNetCy.toFixed(1)} CY.`,
     );
   } else {
@@ -144,7 +144,7 @@ function retainResult(
       },
     });
     deps.logActionToFieldbook(
-      `Dirt Volume Agent: ${result.methodLabel} — cut ${result.cutCy.toFixed(1)} CY, ` +
+      `Earth Volume Agent: ${result.methodLabel} — cut ${result.cutCy.toFixed(1)} CY, ` +
         `fill ${result.fillCy.toFixed(1)} CY, adjusted net ${result.adjustedNetCy.toFixed(1)} CY.`,
     );
   }

@@ -14,7 +14,7 @@
 
 import type { SurveyLine, SurveyPoint } from '../types.ts';
 import { resolveAoi } from './aoiResolver.ts';
-import { projectionEpsgStates, projectionStates, projectionZones } from './projections.ts';
+import { authoritativeSpcs83Epsg, projectionEpsgStates, projectionStates, projectionZones } from './projections.ts';
 import {
   getBrowserPosition,
   reverseGeocodeUs,
@@ -101,7 +101,7 @@ export function stateNameForEpsg(epsg?: number | null): string | null {
   const alias = projectionEpsgStates[code];
   if (alias) return projectionStates.find((s) => s.code === alias)?.name ?? alias;
   for (const [stateCode, zones] of Object.entries(projectionZones)) {
-    if (zones.some((z) => z.epsg === code)) {
+    if (zones.some((z) => z.epsg === code || authoritativeSpcs83Epsg[z.epsg] === code)) {
       return projectionStates.find((s) => s.code === stateCode)?.name ?? null;
     }
   }

@@ -41,6 +41,12 @@ const STREAM_ENDPOINT = '/api/demo/gemini/stream';
  */
 async function proxyHeaders(apiKey: string): Promise<Record<string, string>> {
   const key = apiKey.trim();
+  const billingUserId = typeof localStorage !== 'undefined'
+    ? localStorage.getItem('landsurv_user_id')
+    : null;
+  const identityHeaders: Record<string, string> = billingUserId
+    ? { 'x-landsurv-user-id': billingUserId }
+    : {};
   let deviceId = '';
   if (!key || isFreeCadMode()) {
     try {
@@ -64,10 +70,16 @@ async function proxyHeaders(apiKey: string): Promise<Record<string, string>> {
     }
   }
   if (key) {
-    return { 'Content-Type': 'application/json', ...trialHeaders, Authorization: `Bearer ${key}` };
+    return {
+      'Content-Type': 'application/json',
+      ...identityHeaders,
+      ...trialHeaders,
+      Authorization: `Bearer ${key}`,
+    };
   }
   return {
     'Content-Type': 'application/json',
+    ...identityHeaders,
     ...trialHeaders,
     'x-landsurv-free-tier': '1',
     ...(deviceId ? { 'x-landsurv-device': deviceId } : {}),

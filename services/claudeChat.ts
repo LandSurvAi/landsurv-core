@@ -66,7 +66,7 @@ export class ClaudeChat {
     const userText = typeof args.message === 'string'
       ? args.message
       : args.message
-        .filter((p): p is Extract<Part, { text: string }> => 'text' in p && typeof p.text === 'string')
+        .filter((p): p is { text: string } => typeof (p as { text?: unknown }).text === 'string')
         .map(p => p.text)
         .join('');
 

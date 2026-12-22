@@ -1,10 +1,11 @@
 import React, { useContext, useMemo, useState } from 'react';
-import { Box, Download, Eye, EyeOff, FileUp, Focus, Frame, Mountain, Plus } from 'lucide-react';
+import { Box, Download, Eye, EyeOff, FileUp, Focus, Frame, Mountain, Plus, Shield } from 'lucide-react';
 import type { TinSurface } from '../types.ts';
 import {
   tinSurfaceBounds,
   tinSurfaceDisplayMode,
   tinSurfacePlanArea,
+  type TinExportFormat,
   type TinSurfaceDisplayMode,
 } from '../services/TinService.ts';
 import { A2UIHostContext } from './A2UISurface.tsx';
@@ -13,13 +14,15 @@ export interface A2UITinSurfacesProps {
   surfaces?: TinSurface[];
   /** Number of contour generations available as a TIN source. */
   contourGenerationCount?: number;
+  /** Closed boundaries that can contain a contour-built surface. */
+  boundaryCount?: number;
   isImporting?: boolean;
   importStatus?: string | null;
   /** Workspace-wide style for surfaces without an explicit displayMode. */
   defaultDisplayMode?: TinSurfaceDisplayMode;
   onImport?: () => void;
   onCreateFromContours?: () => void;
-  onExport?: (tinId: string, format: 'landxml' | 'native') => void;
+  onExport?: (tinId: string, format: TinExportFormat) => void;
   /** Draw, hide, or restyle one surface on the canvas. */
   onSetDisplayMode?: (tinId: string, mode: TinSurfaceDisplayMode | 'hidden') => void;
   onToggleVisibility?: (tinId: string) => void;
@@ -38,7 +41,7 @@ const formatNumber = (value: number, digits = 0): string =>
 /**
  * A2UI "TIN Surfaces" workspace surface.
  *
- * This is the single place to draw a loaded `.tin`, LandXML, or contour-built
+ * This is the single place to draw a loaded `.ait`, LandXML, or contour-built
  * surface on the canvas. Each surface carries its own wireframe/shaded display
  * mode, so a site plan can keep one surface shaded while another is wireframe.
  * The same component is mounted from the surface catalog, chat intent, and the
@@ -47,6 +50,7 @@ const formatNumber = (value: number, digits = 0): string =>
 export const A2UITinSurfaces: React.FC<A2UITinSurfacesProps> = ({
   surfaces: surfacesProp,
   contourGenerationCount: contourGenerationCountProp,
+  boundaryCount: boundaryCountProp,
   isImporting: isImportingProp,
   importStatus: importStatusProp,
   defaultDisplayMode: defaultDisplayModeProp,
@@ -62,6 +66,8 @@ export const A2UITinSurfaces: React.FC<A2UITinSurfacesProps> = ({
   const host = useContext(A2UIHostContext);
   const surfaces = surfacesProp ?? host.tinSurfaces ?? [];
   const contourGenerationCount = contourGenerationCountProp ?? host.contourGenerationCount ?? 0;
+  const boundaryCount = boundaryCountProp ?? host.tinBoundaryCount ?? 0;
+  const canCreateFromContours = contourGenerationCount > 0 && boundaryCount > 0;
   const isImporting = isImportingProp ?? host.isImportingTin ?? false;
   const importStatus = importStatusProp ?? host.tinImportStatus ?? null;
   const defaultDisplayMode = defaultDisplayModeProp ?? host.tinDefaultDisplayMode ?? 'wireframe';
@@ -99,10 +105,20 @@ export const A2UITinSurfaces: React.FC<A2UITinSurfacesProps> = ({
           <Mountain className="h-3 w-3" /> TIN Surfaces
         </p>
         <p className="mt-1 text-[11px] leading-snug text-slate-400">
-          Draw a loaded <code>.tin</code>, LandXML, or contour-built surface on the canvas as a
+          Draw a loaded <code>.ait</code> (Ai-TIN), LandXML, or contour-built surface on the canvas as a
           <strong className="text-slate-200"> wireframe</strong> or a
-          <strong className="text-slate-200"> shaded</strong> elevation model. Each surface keeps its
-          own display style.
+          <strong className="text-slate-200"> shaded</strong> elevation model. Every contour-built surface is
+          contained to one inclusion boundary or AOI; if several exist, you will be asked which one.
+        </p>
+        <p className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[9.5px] leading-snug text-slate-500">
+          <span
+            data-testid="ait-proprietary-badge"
+            className="inline-flex items-center gap-1 rounded-full border border-cyan-400/30 bg-cyan-400/10 px-1.5 py-0.5 font-bold uppercase tracking-[0.1em] text-cyan-200"
+          >
+            <Shield className="h-2.5 w-2.5" /> LandSurv.ai proprietary
+          </span>
+          Ai-TIN (<code>.ait</code>) is our own triangulation format: exact vertices and triangle topology, not the
+          Carlson/Civil 3D <code>.tin</code> format.
         </p>
         <div className="mt-2.5 grid grid-cols-1 gap-1.5 sm:grid-cols-3">
           <button
@@ -112,12 +128,12 @@ export const A2UITinSurfaces: React.FC<A2UITinSurfacesProps> = ({
             className="inline-flex items-center justify-center gap-1.5 rounded-md border border-cyan-400/30 bg-cyan-400/10 px-2 py-1.5 text-[11px] font-semibold text-cyan-100 transition-colors hover:border-cyan-300/60 hover:bg-cyan-400/15 disabled:cursor-wait disabled:opacity-60"
           >
             <FileUp className="h-3.5 w-3.5" />
-            {isImporting ? 'Importing…' : 'Import .TIN / LandXML'}
+            {isImporting ? 'Importing…' : 'Import .AIT / LandXML'}
           </button>
           <button
             type="button"
             onClick={onCreateFromContours}
-            disabled={contourGenerationCount === 0}
+            disabled={!canCreateFromContours}
             className="inline-flex items-center justify-center gap-1.5 rounded-md border border-emerald-400/30 bg-emerald-400/10 px-2 py-1.5 text-[11px] font-semibold text-emerald-100 transition-colors hover:border-emerald-300/60 hover:bg-emerald-400/15 disabled:cursor-not-allowed disabled:opacity-40"
           >
             <Plus className="h-3.5 w-3.5" />
@@ -125,12 +141,13 @@ export const A2UITinSurfaces: React.FC<A2UITinSurfacesProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => selected && onExport(selected.id, 'landxml')}
+            onClick={() => selected && onExport(selected.id, 'ait')}
             disabled={!selected}
+            title="Export this surface as a LandSurv.ai Ai-TIN (.ait) — our proprietary triangulation format"
             className="inline-flex items-center justify-center gap-1.5 rounded-md border border-white/15 bg-white/[0.04] px-2 py-1.5 text-[11px] font-semibold text-slate-200 transition-colors hover:border-white/30 hover:bg-white/[0.08] disabled:cursor-not-allowed disabled:opacity-40"
           >
             <Download className="h-3.5 w-3.5" />
-            Export LandXML
+            Export .AIT
           </button>
         </div>
         {isImporting && (
@@ -138,9 +155,12 @@ export const A2UITinSurfaces: React.FC<A2UITinSurfacesProps> = ({
             {importStatus ?? 'Parsing surface…'}
           </p>
         )}
-        {contourGenerationCount === 0 && (
+        {!canCreateFromContours && (
           <p className="mt-2 text-[10px] text-slate-500">
-            Generate contours first to enable <strong>Create from Contours</strong>.
+            {contourGenerationCount === 0
+              ? 'Generate contours first to enable '
+              : 'Draw or select a closed inclusion boundary or AOI to enable '}
+            <strong>Create from Contours</strong>.
           </p>
         )}
       </div>
@@ -151,8 +171,8 @@ export const A2UITinSurfaces: React.FC<A2UITinSurfacesProps> = ({
             <Mountain className="mx-auto h-5 w-5 text-slate-600" />
             <p className="mt-1.5 text-[11px] font-semibold text-slate-300">No surfaces loaded</p>
             <p className="mt-0.5 text-[10.5px] leading-relaxed text-slate-500">
-              Import a <code>.tin</code> or LandXML surface, or build one from the latest contour
-              generation. It will appear here ready to draw.
+              Import an <code>.ait</code> (Ai-TIN, our proprietary mesh) or a LandXML surface, or build one from the latest
+              contour generation. It will appear here ready to draw.
             </p>
           </div>
         ) : (
@@ -198,6 +218,11 @@ export const A2UITinSurfaces: React.FC<A2UITinSurfacesProps> = ({
                         {' · '}
                         {formatDate(surface.createdAt)}
                       </span>
+                      {surface.boundaryName && (
+                        <span className="mt-0.5 block text-[9.5px] text-cyan-300/70">
+                          Bounded to {surface.boundaryKind === 'aoi' ? 'AOI' : 'inclusion boundary'} “{surface.boundaryName}”
+                        </span>
+                      )}
                     </span>
                     <span
                       className={`mt-0.5 shrink-0 rounded-full border px-1.5 py-0.5 text-[8.5px] font-bold uppercase tracking-wider ${
@@ -268,19 +293,19 @@ export const A2UITinSurfaces: React.FC<A2UITinSurfacesProps> = ({
                     <div className="ml-auto flex items-center gap-1">
                       <button
                         type="button"
+                        onClick={() => onExport(surface.id, 'ait')}
+                        className="rounded border border-cyan-400/30 bg-cyan-400/10 px-1.5 py-0.5 text-[9.5px] font-semibold text-cyan-100 hover:border-cyan-300/60 hover:text-cyan-50"
+                        title="Export this surface as a LandSurv.ai Ai-TIN (.ait) — our proprietary triangulation format"
+                      >
+                        .ait
+                      </button>
+                      <button
+                        type="button"
                         onClick={() => onExport(surface.id, 'landxml')}
                         className="rounded border border-white/10 bg-white/[0.03] px-1.5 py-0.5 text-[9.5px] font-semibold text-slate-300 hover:border-cyan-400/40 hover:text-cyan-200"
                         title="Export this surface as LandXML"
                       >
                         LandXML
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onExport(surface.id, 'native')}
-                        className="rounded border border-white/10 bg-white/[0.03] px-1.5 py-0.5 text-[9.5px] font-semibold text-slate-300 hover:border-cyan-400/40 hover:text-cyan-200"
-                        title="Export this surface as native .tin"
-                      >
-                        .tin
                       </button>
                     </div>
                   </div>

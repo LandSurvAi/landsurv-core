@@ -4,7 +4,8 @@
 // Features enlarged, professional bearing and distance inputs with Welcome Screen styling cues.
 
 import React, { useState, useEffect, useRef, useCallback, useLayoutEffect } from 'react';
-import type { BoundaryFile, BoundaryFileCall, SurveyPoint, DeedSummary, DeedTractSummary } from '../types.ts';
+import type { BoundaryFile, BoundaryFileCall, BoundaryBearingLabelMode, SurveyPoint, DeedSummary, DeedTractSummary } from '../types.ts';
+import { useCanvasDragHistory } from '../hooks/useCanvasDragHistory.ts';
 import { parseBearingToRadians, parseDistance, direct, calculateClosure } from '../utils/cogo.ts';
 import { 
   ChevronDownIcon, 
@@ -29,6 +30,7 @@ import BearingDmsInput from './BearingDmsInput.tsx';
 import { DockModeControl, type DockMode } from './DockModeControl.tsx';
 import { SectionChip } from './common/SectionChip.tsx';
 import { findBoundaryFileForTract } from '../utils/boundaryTractFiles.ts';
+import { readableTractDescription } from '../utils/boundaryDescriptions.ts';
 
 export interface BoundaryEditorProps {
     boundaryFiles: BoundaryFile[];
@@ -83,9 +85,8 @@ export interface BoundaryEditorProps {
     /** Optional controlled selection. */
     selectedFileId?: string;
     onSelectFile?: (fileId: string) => void;
-    /** Controlled flag that toggles canvas bearing/distance annotations between original and rotated bearings. */
-    showRotatedBearings?: boolean;
-    onShowRotatedBearingsChange?: (next: boolean) => void;
+    /** Update the per-tract canvas bearing-label mode on a rotated deed. */
+    onBearingLabelModeChange?: (fileId: string, mode: BoundaryBearingLabelMode) => void;
     /** Viewport space occupied by sibling UI that this fixed panel must avoid. */
     reservedRight?: number;
     reservedBottom?: number;
@@ -249,8 +250,7 @@ const BoundaryEditor: React.FC<BoundaryEditorProps> = ({
     onAlignCornersToPoints,
     selectedFileId: controlledSelectedFileId,
     onSelectFile,
-    showRotatedBearings: controlledShowRotatedBearings,
-    onShowRotatedBearingsChange,
+    onBearingLabelModeChange,
     reservedRight = 0,
     reservedBottom = 0,
     onOpenDescription,
@@ -275,6 +275,7 @@ const BoundaryEditor: React.FC<BoundaryEditorProps> = ({
 }) => {
     const mode: DockMode = dockMode ?? (isDockedProp ? 'toolshelf' : 'floating');
     const isDocked = mode !== 'floating';
+    const { beginDragHistory, endDragHistory } = useCanvasDragHistory();
     const [internalMinimized, setInternalMinimized] = useState(false);
     const isMinimized = controlledMinimized !== undefined ? controlledMinimized : internalMinimized;
     const toggleMinimize = useCallback(() => {
@@ -351,16 +352,6 @@ const BoundaryEditor: React.FC<BoundaryEditorProps> = ({
 
     const [associateInput, setAssociateInput] = useState('');
     const [showAllBoundaries, setShowAllBoundaries] = useState(false);
-
-    // Toggle for canvas rotated bearings
-    const [internalShowRotatedBearings, setInternalShowRotatedBearings] = useState(false);
-    const showRotatedBearings = controlledShowRotatedBearings !== undefined
-        ? controlledShowRotatedBearings
-        : internalShowRotatedBearings;
-    const setShowRotatedBearings = useCallback((next: boolean) => {
-        if (controlledShowRotatedBearings === undefined) setInternalShowRotatedBearings(next);
-        onShowRotatedBearingsChange?.(next);
-    }, [controlledShowRotatedBearings, onShowRotatedBearingsChange]);
 
     const panelEdgeGap = 10;
     const panelTopLimit = 56;
@@ -597,7 +588,7 @@ const BoundaryEditor: React.FC<BoundaryEditorProps> = ({
         const finalValue = coerce ? coerce(value) : value;
         const existingCall = selectedFile.calls.find(c => c.id === callId);
         if (existingCall) {
-            const current = (existingCall as Record<string, unknown>)[field as string];
+            const current = (existingCall as unknown as Record<string, unknown>)[field as string];
             if (current === finalValue) return;
             if ((current === undefined || current === '') && (finalValue === undefined || finalValue === '')) return;
         }
@@ -945,7 +936,7 @@ const BoundaryEditor: React.FC<BoundaryEditorProps> = ({
                                 <button
                                     onClick={() => onOpenAlignmentTools ? onOpenAlignmentTools() : setShowToolsDrawer(p => !p)}
                                     className="black-hole-btn black-hole-btn--red inline-flex items-center gap-1 rounded-md px-2 py-1 text-[10px] font-bold text-white"
-                                    title="Open the floating alignment, POB, and shift tools"
+                                    title="Open the alignment, POB, and shift tools"
                                 >
                                     <span>Alignment tools</span>
                                     <span className="text-[9px]">↗</span>
@@ -1244,20 +1235,30 @@ const BoundaryEditor: React.FC<BoundaryEditorProps> = ({
                                                         </div>
                                                     </div>
 
-                                                    {t.snippet && (
-                                                        <button
-                                                            type="button"
-                                                            onClick={() => onOpenDescription?.(t.tractId, t.snippet)}
-                                                            disabled={!onOpenDescription}
-                                                            className={`group flex w-full min-w-0 items-center gap-2 rounded-md border border-white/[0.08] bg-gray-950/90 px-2 py-1 text-left font-mono text-[11px] italic leading-relaxed text-gray-200 transition-colors ${onOpenDescription ? 'hover:border-cyan-400/40 hover:bg-cyan-400/[0.06] hover:text-white' : 'cursor-default'}`}
-                                                            title={onOpenDescription ? 'Open this description in the Text Editor' : t.snippet}
-                                                            aria-label={onOpenDescription ? `Open ${t.tractId} description in the Text Editor` : undefined}
-                                                        >
-                                                            <span className="min-w-0 flex-1 truncate">&ldquo;{t.snippet}&rdquo;</span>
-                                                            {onOpenDescription && (
-                                                                <PencilSquareIcon className="h-3 w-3 shrink-0 text-slate-500 transition-colors group-hover:text-cyan-300" />
+                                                    {(t.description || t.snippet) && (
+                                                        <div className="min-w-0 space-y-1">
+                                                            <p className="text-[11px] leading-snug text-slate-200 light-theme:text-gray-700">
+                                                                {readableTractDescription(t)}
+                                                            </p>
+                                                            <p className="text-[9px] leading-snug text-amber-200/60 light-theme:text-amber-700">
+                                                                AI summary — may be inaccurate. Verify against the recorded deed.
+                                                            </p>
+                                                            {t.snippet && (
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={() => onOpenDescription?.(t.tractId, t.snippet)}
+                                                                    disabled={!onOpenDescription}
+                                                                    className={`group flex w-full min-w-0 items-center gap-2 rounded-md border border-white/[0.08] bg-gray-950/90 px-2 py-1 text-left font-mono text-[10px] italic leading-relaxed text-gray-400 transition-colors ${onOpenDescription ? 'hover:border-cyan-400/40 hover:bg-cyan-400/[0.06] hover:text-white' : 'cursor-default'}`}
+                                                                    title={onOpenDescription ? 'Open this description in the Text Editor' : t.snippet}
+                                                                    aria-label={onOpenDescription ? `Open ${t.tractId} description in the Text Editor` : undefined}
+                                                                >
+                                                                    <span className="min-w-0 flex-1 truncate">&ldquo;{t.snippet}&rdquo;</span>
+                                                                    {onOpenDescription && (
+                                                                        <PencilSquareIcon className="h-3 w-3 shrink-0 text-slate-500 transition-colors group-hover:text-cyan-300" />
+                                                                    )}
+                                                                </button>
                                                             )}
-                                                        </button>
+                                                        </div>
                                                     )}
                                                 </div>
                                             );
@@ -1695,6 +1696,8 @@ const BoundaryEditor: React.FC<BoundaryEditorProps> = ({
                                                 <div className="space-y-1">
                                                     <span className="text-[10px] text-gray-300 font-extrabold uppercase tracking-wider block">ΔE (East Shift)</span>
                                                     <input
+                                                        onFocus={() => beginDragHistory('Edited boundary transform')}
+                                                        onBlur={() => endDragHistory()}
                                                         type="number"
                                                         step="0.01"
                                                         value={selectedFile.translationE ?? ''}
@@ -1709,6 +1712,8 @@ const BoundaryEditor: React.FC<BoundaryEditorProps> = ({
                                                 <div className="space-y-1">
                                                     <span className="text-[10px] text-gray-300 font-extrabold uppercase tracking-wider block">ΔN (North Shift)</span>
                                                     <input
+                                                        onFocus={() => beginDragHistory('Edited boundary transform')}
+                                                        onBlur={() => endDragHistory()}
                                                         type="number"
                                                         step="0.01"
                                                         value={selectedFile.translationN ?? ''}
@@ -1723,6 +1728,8 @@ const BoundaryEditor: React.FC<BoundaryEditorProps> = ({
                                                 <div className="space-y-1">
                                                     <span className="text-[10px] text-gray-300 font-extrabold uppercase tracking-wider block">Rotation (Deg)</span>
                                                     <input
+                                                        onFocus={() => beginDragHistory('Edited boundary transform')}
+                                                        onBlur={() => endDragHistory()}
                                                         type="number"
                                                         step="0.001"
                                                         value={selectedFile.rotationDeg ?? ''}
@@ -1736,13 +1743,25 @@ const BoundaryEditor: React.FC<BoundaryEditorProps> = ({
                                                 </div>
                                             </div>
                                             {selectedFile.rotationDeg ? (
-                                                <div className="pt-1">
-                                                    <button
-                                                        onClick={() => setShowRotatedBearings(!showRotatedBearings)}
-                                                        className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition-colors shadow-sm ${showRotatedBearings ? 'bg-sky-600 text-white border-sky-400' : 'bg-gray-800 text-gray-200 border-gray-600'}`}
-                                                    >
-                                                        {showRotatedBearings ? 'Showing Rotated Bearings on Canvas' : 'Showing Original Deed Bearings'}
-                                                    </button>
+                                                <div className="space-y-1 pt-1">
+                                                    <span className="block text-[10px] font-extrabold uppercase tracking-wider text-gray-300">Canvas Bearing Labels</span>
+                                                    <div className="grid grid-cols-3 gap-1.5">
+                                                        {([
+                                                            { mode: 'deed', label: 'Deed', title: 'Show the original bearing written in the deed' },
+                                                            { mode: 'rotated', label: 'Rotated', title: 'Show the bearing as drawn after rotation' },
+                                                            { mode: 'both', label: 'Both', title: 'Stack the rotated bearing above the deed bearing' },
+                                                        ] as const).map(option => (
+                                                            <button
+                                                                key={option.mode}
+                                                                onClick={() => onBearingLabelModeChange?.(selectedFile.id, option.mode)}
+                                                                title={option.title}
+                                                                aria-pressed={(selectedFile.bearingLabelMode ?? 'both') === option.mode}
+                                                                className={`px-2 py-1.5 rounded-lg text-xs font-bold border transition-colors shadow-sm ${(selectedFile.bearingLabelMode ?? 'both') === option.mode ? 'bg-sky-600 text-white border-sky-400' : 'bg-gray-800 text-gray-200 border-gray-600'}`}
+                                                            >
+                                                                {option.label}
+                                                            </button>
+                                                        ))}
+                                                    </div>
                                                 </div>
                                             ) : null}
                                         </div>

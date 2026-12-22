@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { XMarkIcon, AdjustmentsHorizontalIcon, CogIcon } from './icons.tsx';
 import { AgentType, type Settings, type NtripSettings, type JobInfo, type PointLabelingSettings } from '../types.ts';
 import { agentConfig, agentThemeColors } from '../constants/agents.ts';
-import { projectionStates, projectionZones } from '../utils/projections.ts';
+import { projectionDisplayCode, projectionStates, projectionZones } from '../utils/projections.ts';
 import { LINEAR_UNIT_OPTIONS, getLinearUnitAbbreviation, type LinearUnit } from '../utils/linearUnits.ts';
 import { setHolidayThemeOverride } from './InitialAgentSelection.tsx';
 import { useErrorReporter } from '../contexts/AppStateContext';
@@ -11,10 +11,15 @@ import { WebGpuBasemap, isWebGpuEnabled, getGpuPowerPreference, probeWebGpuAdapt
 import GlobalCrsPicker from './GlobalCrsPicker.tsx';
 import { useExperimentalAgentEnabled } from '../hooks/useExperimentalAgentEnabled.ts';
 import { A2UIExperimentalAgentDialog } from './A2UIExperimentalAgentDialog.tsx';
-import { EXPERIMENTAL_REDLINE_WARNING, EXPERIMENTAL_ROADING_WARNING, EXPERIMENTAL_STORMWATER_WARNING, setExperimentalAgentEnabled } from '../utils/experimentalAgents.ts';
+import { EXPERIMENTAL_AR_WARNING, EXPERIMENTAL_DRONE_WARNING, EXPERIMENTAL_REDLINE_WARNING, EXPERIMENTAL_RINEX_WARNING, EXPERIMENTAL_ROADING_WARNING, EXPERIMENTAL_STORMWATER_WARNING, setExperimentalAgentEnabled } from '../utils/experimentalAgents.ts';
 import { isScoutAnimationEnabled, setScoutAnimationEnabled } from '../utils/scoutSettings.ts';
 import { useTimelineVisibility } from './timeline/timelineVisibility.ts';
 import { detectProjectionFromBrowser } from '../utils/autoProjection.ts';
+import { DEFAULT_PASDA_SOURCE } from '../utils/pasdaImagery.ts';
+import { MapBasemapProviderSelect } from './MapBasemapProviderSelect.tsx';
+import AgentTuningPanel from './AgentTuningPanel.tsx';
+import { LsaiAwarenessSettings } from './LsaiAwarenessSettings.tsx';
+import { SettingsPlanSection } from './SettingsPlanSection.tsx';
 
 const FORCE_AGENT_OPTIONS: AgentType[] = [
     AgentType.CIVIL_DRAFTER,
@@ -52,6 +57,12 @@ const SETTINGS_SECTIONS: ReadonlyArray<{
     label: string;
     items: ReadonlyArray<{ id: string; label: string }>;
 }> = [
+    {
+        label: 'Account',
+        items: [
+            { id: 'settings-plan', label: 'Plan & Billing' },
+        ],
+    },
     {
         label: 'Intelligence',
         items: [
@@ -91,11 +102,12 @@ const SETTINGS_SECTIONS: ReadonlyArray<{
         items: [
             { id: 'settings-surfaces', label: 'Agent Surfaces' },
             { id: 'settings-danger', label: 'Danger Zone' },
-            { id: 'settings-testing', label: 'Testing & Previews' },
         ],
     },
 ];
 const SETTINGS_SECTION_ITEMS = SETTINGS_SECTIONS.flatMap(group => group.items);
+
+const VISIBLE_SETTINGS_SECTIONS = SETTINGS_SECTIONS;
 
 const AUTO_SELECTOR_OPTION = 'auto';
 const getSelectorModelValue = (modelName: string): string => modelName;
@@ -106,7 +118,8 @@ const getSelectorModelLabel = (modelName: string): string => (
     : modelName === 'claude-fable-5' ? 'Claude Fable 5'
     : modelName === 'gemini-3.7-flash' ? 'Gemini 3.7 Flash'
     : modelName === 'gemini-3.8-flash' ? 'Gemini 3.8 Flash'
-    : modelName === 'gemini-4-hydrogen' ? 'Gemini 4 Hydrogen'
+    : modelName === 'gemini-4-neon' ? 'Gemini 4 Neon'
+    : modelName === 'gemini-helium' ? 'Gemini Helium'
     : modelName === 'gemini-4-carbon' ? 'Gemini 4 Carbon'
     : modelName === 'gemini-4-argon' ? 'Gemini 4 Argon'
     : modelName === 'gemini-3.5-flash-lite' ? 'Gemini 3.5 Flash Lite'
@@ -122,7 +135,7 @@ interface SettingsPageProps {
   onSettingsChange: React.Dispatch<React.SetStateAction<Settings>>;
   onClose: () => void;
   onReset: () => void;
-    onApiKeySubmit?: (apiKey: string) => boolean;
+    onApiKeySubmit?: (apiKey: string) => boolean | Promise<boolean>;
         onProviderKeySubmit?: (provider: ByokProvider, apiKey: string) => boolean;
         isSuperUser?: boolean;
         hasApiKey?: boolean;
@@ -137,7 +150,8 @@ interface SettingsPageProps {
     autoHighThinkingModel?: string;
     autoHighThinkingOptions?: string[];
     onAutoHighThinkingModelChange?: (model: string) => void;
-    onTriggerHostCostReminder?: () => void;
+    /** Opens the plans dialog from the Plan & Billing section. */
+    onOpenPlans?: () => void;
     /** WGS84 [west, south, east, north] of the active project boundary, for CRS auto-suggest. */
     projectBboxWgs84?: [number, number, number, number] | null;
     /** Latest GPS fix, for CRS auto-suggest. */
@@ -154,12 +168,15 @@ const SettingsPage: React.FC<SettingsPageProps> = ({
     , onProviderKeySubmit
     , isSuperUser, hasApiKey
     , autoHighThinkingModel, autoHighThinkingOptions, onAutoHighThinkingModelChange
-    , onTriggerHostCostReminder
+    , onOpenPlans
     , projectBboxWgs84, gpsPosition, onGpsFixDetected, onOpenPointStudio
 }) => {
     const experimentalRoadingEnabled = useExperimentalAgentEnabled(AgentType.ROADING_AGENT);
     const experimentalStormwaterEnabled = useExperimentalAgentEnabled(AgentType.STORMWATER_AGENT);
     const experimentalRedlineEnabled = useExperimentalAgentEnabled(AgentType.REDLINE_AGENT);
+    const experimentalRinexEnabled = useExperimentalAgentEnabled(AgentType.GNSS_AGENT);
+    const experimentalDroneEnabled = useExperimentalAgentEnabled(AgentType.DRONE_AGENT);
+    const experimentalArEnabled = useExperimentalAgentEnabled(AgentType.AR_AGENT);
     const {
         enabled: timelineEnabled,
         enable: enableTimeline,
@@ -405,9 +422,11 @@ const SettingsPage: React.FC<SettingsPageProps> = ({
     enabled: false,
     apiKey: '',
     mapType: 'naip' as const,
+    pasdaSource: DEFAULT_PASDA_SOURCE,
     opacity: 1.0,
     scale: 2 as 1 | 2,
     showLabels: true,
+    tileRadiusFt: 250,
   };
   const handleGoogleMapsChange = (key: keyof NonNullable<Settings['googleMaps']>, value: any) => {
     onSettingsChange(prev => ({
@@ -517,7 +536,7 @@ const SettingsPage: React.FC<SettingsPageProps> = ({
         <div className="flex min-h-0 flex-1">
           <aside data-testid="settings-section-rail" aria-label="Settings sections" className="hidden w-64 shrink-0 flex-col border-r border-white/[0.07] bg-[#070c13] light-theme:border-gray-300 light-theme:bg-gray-50 lg:flex">
             <div className="min-h-0 flex-1 overflow-y-auto p-3 scrollbar-hide">
-              {SETTINGS_SECTIONS.map((group, groupIndex) => (
+              {VISIBLE_SETTINGS_SECTIONS.map((group, groupIndex) => (
                 <div key={group.label} className={groupIndex === 0 ? '' : 'mt-4'}>
                   <p className="px-2 pb-1.5 text-[9px] font-bold uppercase tracking-[0.18em] text-slate-500 light-theme:text-gray-500">{group.label}</p>
                   <div className="space-y-0.5">
@@ -559,7 +578,7 @@ const SettingsPage: React.FC<SettingsPageProps> = ({
                 onChange={event => jumpToSection(event.target.value)}
                 className="min-w-0 flex-1 rounded-lg border border-white/[0.08] bg-[#0a1018] px-2.5 py-1.5 text-[12px] font-medium text-slate-200 outline-none transition-colors focus:border-cyan-400/50 light-theme:border-gray-300 light-theme:bg-white light-theme:text-gray-800"
               >
-                {SETTINGS_SECTIONS.map(group => (
+                {VISIBLE_SETTINGS_SECTIONS.map(group => (
                   <optgroup key={group.label} label={group.label}>
                     {group.items.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
                   </optgroup>
@@ -569,11 +588,13 @@ const SettingsPage: React.FC<SettingsPageProps> = ({
 
             <main ref={settingsScrollRef} className="relative min-h-0 flex-1 overflow-y-auto text-gray-300 scrollbar-hide light-theme:text-gray-700">
               <div className="mx-auto w-full max-w-5xl space-y-6 p-4 pb-[calc(1.25rem_+_env(safe-area-inset-bottom))] sm:p-6 lg:p-8">
-                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                <SettingsPlanSection onOpenPlans={onOpenPlans} />
+
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
                   {[
                     { label: 'Model', value: getSelectorModelLabel(activeModel) },
                     { label: 'Units', value: `${getLinearUnitAbbreviation(settings.linearUnits)} · ${settings.coordinatePrecision ?? 2} dp` },
-                    { label: 'Projection', value: settings.projection.epsg ? `EPSG:${settings.projection.epsg}` : 'Not set' },
+                    { label: 'Projection', value: projectionDisplayCode(settings.projection.epsg) },
                     { label: 'Theme', value: settings.theme === 'light' ? 'Light' : 'Dark' },
                   ].map(item => (
                     <div key={item.label} className="rounded-xl border border-white/[0.07] bg-white/[0.025] px-3 py-2.5 light-theme:border-gray-200 light-theme:bg-gray-50">
@@ -603,10 +624,11 @@ const SettingsPage: React.FC<SettingsPageProps> = ({
                             ))}
                         </select>
                         <p className="text-xs text-gray-500 mt-1">
-                            {activeModel === AUTO_SELECTOR_OPTION && `Normal mode uses Gemini 3.5 Flash Lite for quick tasks and Gemini 4 Hydrogen for complex agents. High Thinking uses ${getSelectorModelLabel(autoHighThinkingModel || 'gemini-4-carbon')}.`}
+                            {activeModel === AUTO_SELECTOR_OPTION && `Normal mode uses Gemini 3.5 Flash Lite for quick tasks, Gemini Helium at medium reasoning for LSAI, and Gemini 4 Neon for the other complex agents. High Thinking uses ${getSelectorModelLabel(autoHighThinkingModel || 'gemini-4-neon')}.`}
                             {activeModel === 'gemini-3.7-flash' && 'Gemini 3.7 Flash via Vertex AI backend'}
                             {activeModel === 'gemini-3.8-flash' && 'Gemini 3.8 Flash via Vertex AI backend'}
-                            {activeModel === 'gemini-4-hydrogen' && 'Gemini 4 Hydrogen (standard reasoning) via Vertex AI backend'}
+                            {activeModel === 'gemini-4-neon' && 'Gemini 4 Neon (main runner) via Vertex AI backend'}
+                            {activeModel === 'gemini-helium' && 'Gemini Helium (fast standard — LSAI runs it at medium reasoning) via Vertex AI backend'}
                             {activeModel === 'gemini-4-carbon' && 'Gemini 4 Carbon (most capable) via Vertex AI backend — set its reasoning below'}
                             {activeModel === 'gemini-4-argon' && 'Gemini 4 Argon via Vertex AI backend — set its reasoning below'}
                             {activeModel.startsWith('claude-') && (settings.anthropicApiKey?.trim() ? 'Anthropic Claude via your own Anthropic key (browser-direct)' : 'Anthropic Claude via Vertex AI backend')}
@@ -621,15 +643,15 @@ const SettingsPage: React.FC<SettingsPageProps> = ({
                         </label>
                         <select
                             id="autoThinkingSelector"
-                            value={autoHighThinkingModel || 'gemini-4-carbon'}
+                            value={autoHighThinkingModel || 'gemini-4-neon'}
                             onChange={e => onAutoHighThinkingModelChange?.(e.target.value)}
                             className={`w-full bg-gray-700 border border-gray-600 rounded-md p-2 text-sm text-gray-200 focus:outline-none focus:ring-2 ${themeFocusRing} light-theme:bg-white light-theme:border-gray-300 light-theme:text-gray-900`}
                         >
-                            {(autoHighThinkingOptions || ['gemini-4-carbon', 'gemini-4-argon', 'gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.7-flash', 'claude-sonnet-5', 'claude-opus-5', 'claude-fable-5']).map(model => (
+                            {(autoHighThinkingOptions || ['gemini-4-neon', 'gemini-helium', 'gemini-4-carbon', 'gemini-4-argon', 'gemini-3.8-flash', 'gemini-3.7-flash', 'claude-sonnet-5', 'claude-opus-5', 'claude-fable-5']).map(model => (
                                 <option key={model} value={model}>{getSelectorModelLabel(model)}</option>
                             ))}
                         </select>
-                        <p className="text-xs text-gray-500 mt-1">Used when High Thinking is selected in the command bar. Gemini 4 Carbon is the default model.</p>
+                        <p className="text-xs text-gray-500 mt-1">Used when High Thinking is selected in the command bar. Gemini 4 Neon is the default; Carbon and Argon remain selectable.</p>
                     </div>
                     <div>
                         <label htmlFor="argonReasoningSelector" className="flex items-center gap-2 text-sm font-medium text-gray-400 mb-1 light-theme:text-gray-500">
@@ -645,7 +667,7 @@ const SettingsPage: React.FC<SettingsPageProps> = ({
                             <option value="fast">Fast (default) — light reasoning</option>
                             <option value="high">High Thinking — deeper reasoning</option>
                         </select>
-                        <p className="text-xs text-gray-500 mt-1">Gemini 4 Carbon and Argon run Fast by default to keep latency and thinking-token use low. Choose High Thinking only when the task needs deeper reasoning.</p>
+                        <p className="text-xs text-gray-500 mt-1">Gemini 4 Carbon and Argon run Fast by default to keep latency and thinking-token use low; Neon runs High by default. Helium runs High too, except for LSAI, which runs Medium so chat turns come back faster. Choose High Thinking only when the task needs deeper reasoning.</p>
                     </div>
                     <div>
                         <label htmlFor="aiOutputLanguage" className="block text-sm font-medium text-gray-400 mb-1 light-theme:text-gray-500">AI Output Language</label>
@@ -722,13 +744,59 @@ const SettingsPage: React.FC<SettingsPageProps> = ({
                         <p className="mt-1 text-xs text-gray-400 light-theme:text-gray-600">On by default. While off, Redline is listed as Experimental / Off, its card raises the opt-in chip, and CACP ignores its skills.</p>
                         {renderExperimentalAgentChip(AgentType.REDLINE_AGENT, experimentalRedlineEnabled)}
                     </div>
+                    <div className="border-t border-gray-600/60 pt-3 light-theme:border-gray-300">
+                        <label className="flex items-center gap-3 cursor-pointer select-none">
+                            <input
+                                type="checkbox"
+                                checked={experimentalRinexEnabled}
+                                onChange={e => setExperimentalAgentEnabled(AgentType.GNSS_AGENT, e.target.checked)}
+                                className={`w-4 h-4 ${themeAccent}`}
+                            />
+                            <span className="text-sm font-medium text-gray-200 light-theme:text-gray-800">Enable RINEX Agent (Experimental)</span>
+                        </label>
+                        <p className="mt-2 text-xs text-gray-300/80 light-theme:text-gray-600">{EXPERIMENTAL_RINEX_WARNING}</p>
+                        <p className="mt-1 text-xs text-gray-400 light-theme:text-gray-600">On by default. While off, RINEX is listed as Experimental / Off, its card raises the opt-in chip, and CACP ignores its skills.</p>
+                        {renderExperimentalAgentChip(AgentType.GNSS_AGENT, experimentalRinexEnabled)}
+                    </div>
+                    <div className="border-t border-gray-600/60 pt-3 light-theme:border-gray-300">
+                        <label className="flex items-center gap-3 cursor-pointer select-none">
+                            <input
+                                type="checkbox"
+                                checked={experimentalDroneEnabled}
+                                onChange={e => setExperimentalAgentEnabled(AgentType.DRONE_AGENT, e.target.checked)}
+                                className={`w-4 h-4 ${themeAccent}`}
+                            />
+                            <span className="text-sm font-medium text-gray-200 light-theme:text-gray-800">Enable Drone Agent (Experimental)</span>
+                        </label>
+                        <p className="mt-2 text-xs text-gray-300/80 light-theme:text-gray-600">{EXPERIMENTAL_DRONE_WARNING}</p>
+                        <p className="mt-1 text-xs text-gray-400 light-theme:text-gray-600">On by default. While off, Drone is listed as Experimental / Off, its card raises the opt-in chip, and CACP ignores its skills.</p>
+                        {renderExperimentalAgentChip(AgentType.DRONE_AGENT, experimentalDroneEnabled)}
+                    </div>
+                    <div className="border-t border-gray-600/60 pt-3 light-theme:border-gray-300">
+                        <label className="flex items-center gap-3 cursor-pointer select-none">
+                            <input
+                                type="checkbox"
+                                checked={experimentalArEnabled}
+                                onChange={e => setExperimentalAgentEnabled(AgentType.AR_AGENT, e.target.checked)}
+                                className={`w-4 h-4 ${themeAccent}`}
+                            />
+                            <span className="text-sm font-medium text-gray-200 light-theme:text-gray-800">Enable AR View Agent (Experimental)</span>
+                        </label>
+                        <p className="mt-2 text-xs text-gray-300/80 light-theme:text-gray-600">{EXPERIMENTAL_AR_WARNING}</p>
+                        <p className="mt-1 text-xs text-gray-400 light-theme:text-gray-600">On by default. While off, AR View is listed as Experimental / Off, its card raises the opt-in chip, and CACP ignores its skills.</p>
+                        {renderExperimentalAgentChip(AgentType.AR_AGENT, experimentalArEnabled)}
+                    </div>
                 </div>
             </div>
+
+            <LsaiAwarenessSettings settings={settings} onSettingChange={handleSettingChange} />
 
             {/* Developer & Testing Section */}
             <div>
                 <h3 id="settings-developer-testing" className="scroll-mt-4 text-lg font-semibold text-gray-100 mb-2 light-theme:text-gray-800">Developer / Testing</h3>
                 <div className="bg-gray-700/50 p-4 rounded-lg border border-gray-600 space-y-3 light-theme:bg-gray-100 light-theme:border-gray-300">
+                    <AgentTuningPanel mode="local" />
+                    <LsaiAwarenessSettings settings={settings} onSettingChange={handleSettingChange} developer />
                     <div>
                         <label className="flex items-center gap-3 cursor-pointer select-none">
                             <input
@@ -750,9 +818,9 @@ const SettingsPage: React.FC<SettingsPageProps> = ({
                                 onChange={e => handleSettingChange('debugGimbalHud', e.target.checked)}
                                 className={`w-4 h-4 ${themeAccent}`}
                             />
-                            <span className="text-sm font-medium text-gray-300 light-theme:text-gray-700">Show Civil Drafter Surveyors Eye HUD</span>
+                            <span className="text-sm font-medium text-gray-300 light-theme:text-gray-700">Show Civil Drafter Visual QA HUD</span>
                         </label>
-                        <p className="text-xs text-gray-500 mt-1 ml-7">Debug only. Surveyors Eye always runs behind the scenes — this toggle only surfaces its access nudge in chat.</p>
+                        <p className="text-xs text-gray-500 mt-1 ml-7">Debug only. Keeps the Visual QA quick thought — including the consolidated Refine action — in chat even after it was dismissed or the HUD was closed.</p>
                     </div>
 
                     <div>
@@ -765,7 +833,7 @@ const SettingsPage: React.FC<SettingsPageProps> = ({
                             />
                             <span className="text-sm font-medium text-gray-300 light-theme:text-gray-700">Show A2UI Decision 1 shadow inspector</span>
                         </label>
-                        <p className="text-xs text-gray-500 mt-1 ml-7">Developer only. A draggable panel reports what Decision 1 would choose, its confidence, and whether it would differ from the regex router; dock it to the tool shelf or chat from its header. Decision 1 never opens or changes a surface. For every-turn detail, set A2UI_DECISION_DEBUG_ENABLED=true on the backend.</p>
+                        <p className="text-xs text-gray-500 mt-1 ml-7">Developer only. A docked panel reports what Decision 1 would choose, its confidence, and whether it would differ from the regex router; move it to Floating or Chat from its header. Decision 1 never opens or changes a surface. For every-turn detail, set A2UI_DECISION_DEBUG_ENABLED=true on the backend.</p>
                     </div>
 
                     <div>
@@ -780,9 +848,9 @@ const SettingsPage: React.FC<SettingsPageProps> = ({
                                 }}
                                 className={`w-4 h-4 ${themeAccent}`}
                             />
-                            <span className="text-sm font-medium text-gray-300 light-theme:text-gray-700">Enable Experimental Geospatial AI / Aerial Drafting in Civil Drafter</span>
+                            <span className="text-sm font-medium text-gray-300 light-theme:text-gray-700">Google Maps Aerial Sanity Check (Aerial Synthesis Disabled)</span>
                         </label>
-                        <p className="text-xs text-gray-500 mt-1 ml-7">Developer / Experimental setting. When disabled (default), Civil Drafter drafts directly from field survey points as usual without asking about background aerial imagery. When enabled, Civil Drafter offers multi-source methodology choices (points, aerial imagery, or synthesis) and can vectorize corridors from aerial imagery.</p>
+                        <p className="text-xs text-gray-500 mt-1 ml-7">Aerial feature synthesis is currently disabled. Civil Drafter drafts strictly from field survey points and uses fast Google Maps imagery only as a visual sanity check in Visual QA.</p>
                     </div>
 
                     <div>
@@ -794,7 +862,12 @@ const SettingsPage: React.FC<SettingsPageProps> = ({
                             className={`w-full bg-gray-700 border border-gray-600 rounded-md p-2 text-sm text-gray-200 focus:outline-none focus:ring-2 ${themeFocusRing} light-theme:bg-white light-theme:border-gray-300 light-theme:text-gray-900`}
                         >
                             <option value="">Off — normal CACP routing</option>
-                            {FORCE_AGENT_OPTIONS.filter(agent => agent !== AgentType.ROADING_AGENT || experimentalRoadingEnabled).map(agent => (
+                            {FORCE_AGENT_OPTIONS.filter(agent =>
+                                (agent !== AgentType.ROADING_AGENT || experimentalRoadingEnabled) &&
+                                (agent !== AgentType.GNSS_AGENT || experimentalRinexEnabled) &&
+                                (agent !== AgentType.DRONE_AGENT || experimentalDroneEnabled) &&
+                                (agent !== AgentType.AR_AGENT || experimentalArEnabled)
+                            ).map(agent => (
                                 <option key={agent} value={agent}>{agentConfig[agent]?.label ?? agent}</option>
                             ))}
                         </select>
@@ -820,7 +893,7 @@ const SettingsPage: React.FC<SettingsPageProps> = ({
                             <option value="nye">🎆 New Year's Eve (starfield + fireworks)</option>
                             <option value="none">Off (no holiday decorations)</option>
                         </select>
-                        <p className="text-xs text-gray-500 mt-1">Override the holiday theme for testing. Auto mode shows Halloween Oct 25-Nov 1, Thanksgiving Nov 2-30, Christmas Dec 1-25, NYE Dec 26-Jan 1.</p>
+                        <p className="text-xs text-gray-500 mt-1">Override the holiday theme for testing. Auto mode follows the DevOps → Holiday calendar (defaults: Halloween Oct 25-Nov 1, Thanksgiving Nov 2-30, Christmas Dec 1-25, NYE Dec 26-Jan 1).</p>
                     </div>
 
                     <div>
@@ -952,7 +1025,23 @@ const SettingsPage: React.FC<SettingsPageProps> = ({
                             <span>
                                 <span className="block text-sm font-medium text-gray-300 light-theme:text-gray-700">Point Efficiency Mode</span>
                                 <span className="block text-xs text-gray-500 mt-0.5 light-theme:text-gray-600">
-                                    Draws points as a compressed dot cloud and skips their labels, symbols, and callouts when zoomed out or when the view holds a lot of points. Full detail returns as you zoom in. On by default.
+                                    Draws points as a compressed dot cloud and skips their labels, symbols, and callouts when zoomed out or when the view holds a lot of points. Full detail returns as you zoom in. Off by default; a large point import will offer to turn it on.
+                                </span>
+                            </span>
+                        </label>
+                    </div>
+                    <div>
+                        <label className="flex items-start gap-3 cursor-pointer">
+                            <input
+                                type="checkbox"
+                                checked={settings.pointCurveFitting === true}
+                                onChange={e => handleSettingChange('pointCurveFitting', e.target.checked)}
+                                className={`mt-0.5 h-4 w-4 rounded border-gray-500 bg-gray-700 ${themeAccent} focus:ring-2 ${themeFocusRing}`}
+                            />
+                            <span>
+                                <span className="block text-sm font-medium text-gray-300 light-theme:text-gray-700">Fit Curves from PC / POC / PT Shots</span>
+                                <span className="block text-xs text-gray-500 mt-0.5 light-theme:text-gray-600">
+                                    Draws a run of PC, POC, and PT shots as one native arc instead of short chords. Off by default: curved edges draft as polylines through every shot.
                                 </span>
                             </span>
                         </label>
@@ -1208,7 +1297,7 @@ const SettingsPage: React.FC<SettingsPageProps> = ({
                         <label htmlFor="zone-select" className="block text-sm font-medium text-gray-400 mb-1 light-theme:text-gray-500">Zone</label>
                         <select id="zone-select" value={settings.projection.epsg || ''} onChange={handleZoneChange} disabled={!settings.projection.state} className={`w-full bg-gray-700 border border-gray-600 rounded-md p-2 text-sm text-gray-200 focus:outline-none focus:ring-2 ${themeFocusRing} disabled:opacity-50 light-theme:bg-white light-theme:border-gray-300 light-theme:text-gray-900`}>
                             <option value="">Select Zone...</option>
-                            {availableZones.map(z => <option key={z.epsg} value={z.epsg}>{z.name}</option>)}
+                            {availableZones.map(z => <option key={z.epsg} value={z.epsg}>{z.name} ({projectionDisplayCode(z.epsg)})</option>)}
                         </select>
                         </div>
                     </div>
@@ -1237,33 +1326,72 @@ const SettingsPage: React.FC<SettingsPageProps> = ({
                         />
                         <span className="font-medium text-gray-200 light-theme:text-gray-800">Enable map imagery overlay on canvas</span>
                     </label>
+                    <label htmlFor="gmTileDownloadsEnabled" className="flex items-center gap-3 cursor-pointer">
+                        <input type="checkbox" id="gmTileDownloadsEnabled"
+                            checked={settings.googleMaps?.tileDownloadsEnabled ?? true}
+                            onChange={e => handleGoogleMapsChange('tileDownloadsEnabled', e.target.checked)}
+                            className="h-5 w-5 rounded bg-gray-800 border-gray-600 text-blue-500 focus:ring-blue-500"
+                        />
+                        <span className="text-sm text-gray-200 light-theme:text-gray-800">Fetch new map tiles on pan/zoom (drawn tiles stay visible when off)</span>
+                    </label>
+                    <label htmlFor="gmShowDownloadOverlay" className="flex items-center gap-3 cursor-pointer">
+                        <input type="checkbox" id="gmShowDownloadOverlay"
+                            checked={settings.googleMaps?.showDownloadOverlay ?? true}
+                            onChange={e => handleGoogleMapsChange('showDownloadOverlay', e.target.checked)}
+                            className="h-5 w-5 rounded bg-gray-800 border-gray-600 text-blue-500 focus:ring-blue-500"
+                        />
+                        <span className="text-sm text-gray-200 light-theme:text-gray-800">Show map progress halos &amp; percentage overlay on canvas</span>
+                    </label>
                     <p className="text-xs text-gray-500 light-theme:text-gray-500">
-                        Renders NAIP aerial imagery by default, reprojected to match the project CRS. Google satellite, hybrid, roadmap, and terrain are also available. Requires a project projection to be set.
+                        Renders NAIP aerial imagery by default, reprojected to match the project CRS. Google satellite, hybrid, roadmap, and terrain are also available, plus public orthoimagery, topo, and LiDAR hillshade providers from PASDA and all 50 US State + DC GIS clearinghouses. Requires a project projection to be set.
                     </p>
 
-                    <div className="rounded-md border border-cyan-500/20 bg-cyan-500/5 p-3 light-theme:border-cyan-300 light-theme:bg-cyan-50">
+                    <div className="space-y-2 rounded-md border border-cyan-500/20 bg-cyan-500/5 p-3 light-theme:border-cyan-300 light-theme:bg-cyan-50">
                         <p className="text-xs text-cyan-100/85 light-theme:text-cyan-900">
-                            Google Static Maps uses LandSurv's shared server-side key from Google Cloud Secret Manager. No personal Static Maps API key is needed.
+                            Map imagery is included with Business CAD. A Free CAD trial device may download imagery while its 20 trial inferences remain; after that, LandSurv-funded map downloads pause and drawing, editing, and exports stay free.
                         </p>
-                        <p className="mt-1 text-[11px] text-cyan-100/55 light-theme:text-cyan-800/75">
-                            Administrators can update the key in Secret Manager without redeploying the app. NAIP imagery does not use this key.
+                        <p className="text-[11px] text-cyan-100/55 light-theme:text-cyan-800/75">
+                            Google Static Maps normally uses LandSurv's shared server-side key from Google Cloud Secret Manager, so no personal key is needed. You can use your own Google Static Maps API key instead to keep Google satellite, hybrid, road, and terrain imagery after the trial inferences are used.
                         </p>
+                        <div>
+                            <label htmlFor="gmApiKey" className="block text-[11px] font-semibold uppercase tracking-wide text-cyan-100/70 light-theme:text-cyan-900/80">
+                                My Google Static Maps API key (optional)
+                            </label>
+                            <input
+                                id="gmApiKey"
+                                type="password"
+                                autoComplete="off"
+                                spellCheck={false}
+                                value={settings.googleMaps?.apiKey ?? ''}
+                                onChange={e => handleGoogleMapsChange('apiKey', e.target.value || undefined)}
+                                placeholder="AIza…"
+                                className={`mt-1 w-full rounded-md border border-cyan-500/25 bg-gray-800 p-2 text-sm text-gray-200 focus:outline-none focus:ring-2 ${themeFocusRing} light-theme:border-cyan-300 light-theme:bg-white light-theme:text-gray-900`}
+                            />
+                            <p className="mt-1 text-[10.5px] text-cyan-100/50 light-theme:text-cyan-800/70">
+                                Stored on this device only. NAIP, USGS, PASDA, and State GIS clearinghouse imagery use the LandSurv proxy and remain part of Business CAD.
+                            </p>
+                        </div>
                     </div>
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                        <div>
-                            <label htmlFor="gmMapType" className="block text-sm font-medium text-gray-400 mb-1 light-theme:text-gray-500">Map Type</label>
-                            <select id="gmMapType"
-                                value={settings.googleMaps?.mapType ?? 'naip'}
-                                onChange={e => handleGoogleMapsChange('mapType', e.target.value)}
-                                className={`w-full bg-gray-700 border border-gray-600 rounded-md p-2 text-sm text-gray-200 focus:outline-none focus:ring-2 ${themeFocusRing} light-theme:bg-white light-theme:border-gray-300 light-theme:text-gray-900`}
-                            >
-                                <option value="naip">NAIP (USDA aerial) — default</option>
-                                <option value="satellite">Satellite (Google)</option>
-                                <option value="hybrid">Hybrid (satellite + labels)</option>
-                                <option value="roadmap">Roadmap</option>
-                                <option value="terrain">Terrain</option>
-                            </select>
+                        <div className="sm:col-span-2">
+                            <label htmlFor="gmMapType" className="block text-sm font-medium text-gray-400 mb-1 light-theme:text-gray-500">Map Provider &amp; State Clearinghouse</label>
+                            <MapBasemapProviderSelect
+                                variant="settings-page"
+                                selectId="gmMapType"
+                                collectionSelectId="gmPasdaSource"
+                                googleMaps={settings.googleMaps}
+                                onChange={patch => {
+                                    onSettingsChange(prev => ({
+                                        ...prev,
+                                        googleMaps: {
+                                            ...gmDefaults,
+                                            ...(prev.googleMaps ?? {}),
+                                            ...patch,
+                                        },
+                                    }));
+                                }}
+                            />
                         </div>
                         <div>
                             <label htmlFor="gmScale" className="block text-sm font-medium text-gray-400 mb-1 light-theme:text-gray-500">Resolution (scale)</label>
@@ -1276,6 +1404,23 @@ const SettingsPage: React.FC<SettingsPageProps> = ({
                                 <option value="2">2× (Retina)</option>
                             </select>
                         </div>
+                    </div>
+
+                    <div>
+                        <label htmlFor="gmTileRadius" className="block text-sm font-medium text-gray-400 mb-1 light-theme:text-gray-500">
+                            Map tile download radius around points
+                        </label>
+                        <div className="flex items-center gap-2">
+                            <input type="number" id="gmTileRadius" min="0" step="25"
+                                value={settings.googleMaps?.tileRadiusFt ?? 250}
+                                onChange={e => handleGoogleMapsChange('tileRadiusFt', Math.max(0, Number(e.target.value) || 0))}
+                                className={`w-full bg-gray-700 border border-gray-600 rounded-md p-2 text-sm text-gray-200 focus:outline-none focus:ring-2 ${themeFocusRing} light-theme:bg-white light-theme:border-gray-300 light-theme:text-gray-900`}
+                            />
+                            <span className="shrink-0 text-sm text-gray-400 light-theme:text-gray-500">ft</span>
+                        </div>
+                        <p className="mt-1 text-xs text-gray-500 light-theme:text-gray-500">
+                            Only tiles within this distance of the project points are downloaded. Default 250 ft; 0 keeps tiles tight to the point extent. Projects with no points keep the full visible area.
+                        </p>
                     </div>
 
                     <div>
@@ -1692,28 +1837,6 @@ const SettingsPage: React.FC<SettingsPageProps> = ({
                 </div>
             </div>
 
-            {/* Developer / Testing Utilities */}
-            <div>
-                <h3 id="settings-testing" className="scroll-mt-4 text-lg font-semibold text-cyan-400 mb-2">Testing &amp; Previews</h3>
-                <div className="bg-gray-700/50 p-4 rounded-lg border border-gray-600 flex items-center justify-between">
-                    <div>
-                        <h4 className="font-semibold text-gray-200">Hosting Cost Reminder Popup</h4>
-                        <p className="text-xs text-gray-400 mt-0.5">Preview the 15-minute periodic reminder popup and test payment/Zelle links.</p>
-                    </div>
-                    <button
-                        type="button"
-                        onClick={() => {
-                            onClose();
-                            if (onTriggerHostCostReminder) {
-                                onTriggerHostCostReminder();
-                            }
-                        }}
-                        className="px-4 py-2 text-sm font-semibold text-white bg-cyan-600 hover:bg-cyan-500 rounded-md transition-colors whitespace-nowrap shadow-md"
-                    >
-                        Preview Popup
-                    </button>
-                </div>
-            </div>
               </div>
             </main>
           </div>

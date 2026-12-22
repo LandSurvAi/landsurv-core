@@ -4,7 +4,7 @@
 // - All agent-specific data (files, chat histories) is managed here. When adding new data, ensure it's handled in `handleSaveSession` and `handleLoadSession`.
 // - The `activeAgent` state determines which agent is currently in use. The `handleAgentChange` function is the primary way to switch between agents.
 
-import React, { useState, useCallback, useEffect, useRef, useMemo, useLayoutEffect, Suspense, lazy } from 'react';
+import React, { useState, useCallback, useEffect, useRef, useMemo, useLayoutEffect, Suspense, lazy, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
 import RedlinePanel, { type RedlinePatchResult } from './components/Redline/RedlinePanel.tsx';
 import { buildRedlineGhosts } from './services/redline/ghosts.ts';
@@ -29,6 +29,10 @@ import { AgentToolDock, type DockableToolItem, type ShelfDefaultTool, type Shelf
 import { AgentToolShelf } from './components/AgentToolShelf.tsx';
 import StationingChat from './components/StationingChat.tsx';
 import { A2UICenterlineList } from './components/A2UICenterlineList.tsx';
+import { A2UICalcManager, openCalcSurface } from './components/A2UICalcManager.tsx';
+import { openAreaSummarySurface } from './components/AreaSummaryPanel.tsx';
+import { calcStore } from './services/calcStore.ts';
+import { buildCalcHatches, buildCalcSheetNotes, calcHatchStylePatch, reconcileCalcHatches } from './utils/calc.ts';
 import { PointEditorChat } from './components/PointEditorChat.tsx';
 import { resolveStandardsA2UIQuery } from './services/standardsA2UI.ts';
 import { EnvironmentBanner } from './components/EnvironmentBanner.tsx';
@@ -38,6 +42,7 @@ import { ContourPanel, ProfilePanel } from './components/ContourPanel.tsx';
 // FIX: Import ContourChat for integrating contouring tools into the chat interface.
 import { ContourChat } from './components/ContourChat.tsx';
 import { ParcelPanel } from './components/ParcelPanel.tsx';
+import { ParcelDataPanel } from './components/ParcelDataPanel.tsx';
 // FIX: Import CogoPanel for the COGO Agent coordinate geometry tools.
 import { CogoPanel } from './components/CogoPanel.tsx';
 // FIX: Changed the import for DrawingCanvas to a named import to match the updated export style of the component.
@@ -90,6 +95,7 @@ import {
   extractBoundaryGeometry,
   expandFeatureTrace,
   convertNormPosToWorld,
+  computeExtent,
   type FeatureTraceInput,
   type VisionSurvey,
   type VisionAerialImage,
@@ -135,12 +141,19 @@ import { buildRoadCriticPrompt, parseRoadCriticResponse } from './utils/roadAcce
 import type { RoadAcceptanceRecord } from './types.ts';
 import { type ZoningContext, type AutoDraftImage } from './utils/autoDraftOrchestrator.ts';
 import { getStaticMap, clearStaticMapsCache } from './services/staticMapsService.ts';
-import { clearMapCache, decodeImageCached, getCachedBitmap, mapWithConcurrency } from './utils/mapTileCache.ts';
+import { clearMapCache, decodeImageCached, getCachedBitmap, mapWithConcurrency, planMapTiles, type CachedMapTile } from './utils/mapTileCache.ts';
 import { fetchImageBlobViaProxy } from './utils/corsProxy.ts';
 import { pointRangeBbox, centerRadiusBbox, planDownloadTiles, type MapBbox } from './utils/mapDownloadPlan.ts';
+import { collectAllFilePoints } from './utils/mapScopeGeometry.ts';
+import { DEFAULT_PASDA_SOURCE } from './utils/pasdaImagery.ts';
+import type { MapTileScopeKind } from './utils/mapImageryStatus.ts';
 import { buildSymbolMatchers, resolveSymbol } from './utils/symbolResolver.ts';
 import { parseSymbolCommand, type SymbolVisibilityCommand } from './utils/symbolCommandParser.ts';
 import { parseLocalChatCommand } from './utils/chatCommandParser.ts';
+import { measureAreaLocally } from './utils/areaCommand.ts';
+import planTableParser from './utils/planTableParser.ts';
+import { attemptAutoFixPoints, validateCoordinates } from './utils/coordinateValidation.ts';
+import { clearCutSheetData, hideAllPointLists, showAllPointLists, toggleFullscreen } from './utils/canvasOperations.ts';
 import {
   buildMoundPointListName,
   formatProceduralDimension,
@@ -148,11 +161,21 @@ import {
   parseMoundPointIntent,
 } from './utils/proceduralPoints.ts';
 import { convertLinearUnits, getLinearUnitAbbreviation } from './utils/linearUnits.ts';
+import { COMMAND_DOCK_LAYOUT_EVENT } from './utils/layoutEvents.ts';
 import RawReplayCanvas from './components/rawReplay/RawReplayCanvas.tsx';
-import RawReplayToolPanel from './components/rawReplay/RawReplayToolPanel.tsx';
+import RawReplayToolPanel, { type RawReplayToolTab } from './components/rawReplay/RawReplayToolPanel.tsx';
 import { useRawReplayController } from './components/rawReplay/useRawReplayController.ts';
+import { buildRawReplayCanvasPreview, EMPTY_RAW_REPLAY_CANVAS_PREVIEW } from './components/rawReplay/canvasPreview.ts';
 import Project3DView from './components/rawReplay/Project3DView.tsx';
+import {
+    isSceneContextDocument,
+    normalizeSceneEnvironment,
+    type RawReplaySceneEnvironmentSnapshot,
+    type SceneContextDocument,
+} from './utils/sceneContext.ts';
 import { RAW_UNIT_TO_LINEAR_UNIT, type RawImportOptions, type RawSurvey } from './services/rawReplay/types.ts';
+import { analyzeSurfaceElevations, neighborAverageElevation } from './services/rawReplay/surfaceQuality.ts';
+import { resolveRawReplaySceneSettingsCommand } from './services/rawReplay/sceneSettingsCommands.ts';
 import { applyAnnotationStyleCommand } from './utils/annotationStyleCommand.ts';
 import { normalizeCadLayerColor, normalizeCadLayerLinetype, parseCadLayerChatCommand } from './services/cadLayerChatCommands.ts';
 import CadLayerPicker from './components/CadLayerPicker.tsx';
@@ -167,20 +190,69 @@ import { insertPinnedPointsIntoHull, partitionPointsByPolygon } from './utils/sh
 import {
   buildTinFromPoints,
   buildTinFromContours,
-  tinSurfaceToLandXml,
-  tinSurfaceToNativeTin,
+  tinSurfaceToAit,
+  type TinExportFormat,
   tinSurfaceFileBaseName,
   tinSurfaceBounds,
   tinSurfaceDisplayMode,
 } from './services/TinService.ts';
-import { clipTinToPolygon, tinBoundaryPolygonFromLines } from './utils/tinClip.ts';
+import {
+  buildLandXml,
+  centerlineToLandXmlAlignment,
+  importLandXmlCgPoints,
+  importLandXmlParcels,
+  landXmlAlignmentToCenterline,
+  landXmlSurfaceToTinSurface,
+  landXmlUnitsForLinearUnit,
+  LANDXML_DISCLAIMER,
+  suggestLandXmlPointListName,
+  surveyLinesToParcel,
+  surveyPointsToCgPoints,
+  tinSurfaceToLandXmlSurface,
+  type LandXmlAlignment,
+  type LandXmlDocument,
+  type LandXmlIssueCount,
+  type LandXmlParcel,
+  type LandXmlParseResult,
+} from './services/landXml/index.ts';
+import { buildPennDotMappingReport, isPennDotStandard } from './services/pennDotStandard.ts';
+import { getLinearUnitLabel } from './utils/linearUnits.ts';
+import type { ExportResultSummary } from './types.ts';
+import {
+  clipTinToPolygon,
+  tinBoundaryChoices,
+  tinBoundaryPolygon,
+  tinSurfaceRespectsBoundary,
+  type TinBoundaryChoice,
+} from './utils/tinClip.ts';
+import {
+  contourBoundaryOptions,
+  contourBoundaryQuestionText,
+  contourBoundaryScopeOptions,
+  matchContourBoundaryChoice,
+  type ContourBoundaryChoice,
+} from './utils/contourBoundaryChoice.ts';
 import { importTinSurfaceFromSessionFileAsync } from './services/tinImportClient.ts';
 import { runSteepSlopeAnalysis, steepSlopeRunToSurveyLines } from './services/SteepSlopeService.ts';
-import { ESRI_STATE_SERVICES } from './utils/esriStateServices.ts';
+import { ESRI_STATE_SERVICES, getBreaklineSourceForContourService } from './utils/esriStateServices.ts';
+import { buildGisOverlay } from './services/gisOverlayService.ts';
+import { convertEsriJsonToGeoJson, isEsriFeatureSetJson } from './utils/kmlGpxParser.ts';
+import { ingestUniversalGisFile } from './services/universalGisFileIngest.ts';
+import {
+  describeActiveBasemap,
+  resolveImageryTargetFromQuery,
+  type ResolvedMapBasemapTarget,
+} from './utils/stateImagerySources.ts';
+import { getStateGisPortal, isBboxNearState } from './constants/stateGisDirectory.ts';
 import { readContourElevation, readContourClass } from './utils/esriContourAttributes.ts';
-import { esriSpatialReferenceWkid } from './utils/esriSpatialReference.ts';
+import { esriServiceNativeWkid, esriSpatialReferenceWkid } from './utils/esriSpatialReference.ts';
 import { USGS_NATIONAL_CONTOUR_SOURCES, nationalContourFetchOptions, type ContourFetchOptions } from './utils/usgsNationalContours.ts';
-import { detectContourSourceIntent, CONTOUR_SOURCE_OPTIONS, CONTOUR_AGENT_QUICK_THOUGHTS, GIS_CONTOUR_SOURCE_OPTIONS, USGS_CONTOUR_LAYER_OPTIONS } from './services/contourSourceIntent.ts';
+import {
+  detectContourSourceIntent,
+  CONTOUR_SOURCE_OPTIONS,
+  CONTOUR_AGENT_QUICK_THOUGHTS,
+  getContourSourceOptionsForState,
+} from './services/contourSourceIntent.ts';
 import { CONTOUR_CHIP_META } from './services/contourChips.ts';
 import { runClawDirectives, parseClawDirectives } from './utils/clawClient.ts';
 import { sanitizeZoningAnswer, extractZoningJsonBlock } from './utils/zoningRender.ts';
@@ -189,7 +261,8 @@ import { buildDeedSummaryFromDescriptions, hasParsedBoundaryGeometry, type Descr
 import { setBootstrapStatus } from './utils/zoningBootstrap.ts';
 import { extractStreamingPointsAndLines } from './utils/streamingJsonParser.ts';
 import { isDemoApiKey } from './services/proxyGenAI.ts';
-import { resolveFreeCadTrialGate } from './services/freeCadMetering.ts';
+import { hasActiveKeyOrEntitlement, resolveFreeCadTrialGate } from './services/freeCadMetering.ts';
+import { isMapImageryTrialLocked, MAP_IMAGERY_LOCKED_MESSAGE } from './services/mapImageryAccess.ts';
 import { setBearingDistanceMode } from './services/annotationPreferences.ts';
 import { buildPointLabelAnnotations, describeLabelAllResult } from './services/annotationStudio.ts';
 import { APP_VERSION as APP_VERSION_CONST } from './utils/appVersion.ts';
@@ -199,6 +272,7 @@ import { triggerDownload } from './utils/download.ts';
 import { isOssBuild } from './utils/ossMode.ts';
 import { useExperimentalAgentEnabled } from './hooks/useExperimentalAgentEnabled.ts';
 import { useParametricAssociations } from './hooks/useParametricAssociations.ts';
+import { useCalcTimelineRecording } from './hooks/useCalcTimelineRecording.ts';
 import { getExperimentalAgentDetails, isExperimentalAgentEnabled, setExperimentalAgentEnabled } from './utils/experimentalAgents.ts';
 import { isAgentRetired } from './utils/retiredAgents.ts';
 import { A2UIDecisionInspector } from './components/A2UIDecisionInspector.tsx';
@@ -223,6 +297,7 @@ const LoadingFallback = () => (
   </div>
 );
 import { RawAgentContent } from './components/landing/RawAgentContent.tsx';
+import { RawReplayAgentContent } from './components/landing/RawReplayAgentContent.tsx';
 import { DeedAgentContent } from './components/landing/DeedAgentContent.tsx';
 import { PlanAgentContent } from './components/landing/PlanAgentContent.tsx';
 import { DxfAgentContent } from './components/landing/DxfAgentContent.tsx';
@@ -246,11 +321,13 @@ import { CivilDrafterContent } from './components/landing/CivilDrafterContent.ts
 import { RoadingAgentContent } from './components/landing/RoadingAgentContent.tsx';
 import { StormwaterAgentContent } from './components/landing/StormwaterAgentContent.tsx';
 import { DirtVolumeAgentContent } from './components/landing/DirtVolumeAgentContent.tsx';
+import { PlanimetricLandingContent } from './components/landing/PlanimetricLandingContent.tsx';
 import { Civil3DLandingPage } from './components/Civil3DLandingPage.tsx';
 
 // Import all modal and panel components
 import { Sidebar } from './components/Sidebar.tsx';
 import InitialAgentSelection from './components/InitialAgentSelection.tsx';
+import { bboxToWgs84, projectionDisplayCode, projectionProj4Key, proj4DefinitionForProjection } from './utils/projections.ts';
 import { PdfViewerPanel } from './components/PdfViewerPanel.tsx';
 import NotificationCenter from './components/NotificationCenter.tsx';
 import NotificationScopeMarker from './components/NotificationScopeMarker.tsx';
@@ -273,6 +350,7 @@ import DroneProcessingPanel from './components/DroneProcessingPanel.tsx';
 import ARView from './components/ARView.tsx';
 import { RinexSubdomainPage } from './components/RinexSubdomainPage.tsx';
 import { LegalSubdomainPage } from './components/LegalSubdomainPage.tsx';
+import { CorporateSubdomainPage } from './components/CorporateSubdomainPage.tsx';
 import { TosSubdomainPage } from './components/TosSubdomainPage.tsx';
 import { CacpSubdomainPage } from './components/CacpSubdomainPage.tsx';
 import { GatewaySubdomainPage } from './components/GatewaySubdomainPage.tsx';
@@ -282,11 +360,14 @@ import { DataProcessingAddendumSubdomainPage } from './components/DataProcessing
 import { SubprocessorsSubdomainPage } from './components/SubprocessorsSubdomainPage.tsx';
 import { StandardsSubdomainPage } from './components/StandardsSubdomainPage.tsx';
 import { DocumentationSubdomainPage } from './components/DocumentationSubdomainPage.tsx';
+import { ProjectionsSubdomainPage } from './components/ProjectionsSubdomainPage.tsx';
 import { OpenSourceSubdomainPage } from './components/OpenSourceSubdomainPage.tsx';
 import { Roadmap2026Page } from './components/Roadmap2026Page.tsx';
 import InvestorInquiryForm from './components/InvestorInquiryForm.tsx';
 import HelpModal from './components/HelpModal.tsx';
-import { MapStatusFlyout } from './components/MapStatusFlyout.tsx';
+import { A2UIMapSurface } from './components/A2UIMapSurface.tsx';
+import RawReplayGroundUpscaleControl from './components/rawReplay/RawReplayGroundUpscaleControl.tsx';
+import HeaderDropdownPortal from './components/HeaderDropdownPortal.tsx';
 import type { MapImageryStatus } from './utils/mapImageryStatus.ts';
 import AboutPage from './components/AboutPage.tsx';
 import ForwardThinkingPage from './components/ForwardThinkingPage.tsx';
@@ -294,8 +375,8 @@ import DisclaimerPage from './components/DisclaimerPage.tsx';
 import LegalPage from './components/LegalPage.tsx';
 import LegalAgreementGate from './components/LegalAgreementGate.tsx';
 import { hasSignedLegalAgreement, getSignatureRecord } from './components/SignatureForm.tsx';
-import FreeCadTrialBadge from './components/FreeCadTrialBadge.tsx';
 import FreeCadTrialUseNotice from './components/FreeCadTrialUseNotice.tsx';
+import FreeCadExhaustionNotice from './components/FreeCadExhaustionNotice.tsx';
 import FreeCadNoSignatureGate from './components/FreeCadNoSignatureGate.tsx';
 import FreeCadAgentExplainer from './components/FreeCadAgentExplainer.tsx';
 import type { WelcomeMode } from './components/WelcomeScreen.tsx';
@@ -319,6 +400,11 @@ import {
   loadFreeCadDraft,
   scheduleFreeCadDraftSave,
 } from './services/freeCadDraft.ts';
+import {
+  clearProjectBrowserStorage,
+  resetProjectSettings,
+  resetSessionSingletonsAndCaches,
+} from './services/sessionReset.ts';
 import FloatingPanel from './components/FloatingPanel.tsx';
 import { DockModeControl, type DockMode } from './components/DockModeControl.tsx';
 import FloodPanel from './components/FloodPanel.tsx';
@@ -341,7 +427,9 @@ import { ContourGenerationPanel } from './components/ContourGenerationPanel.tsx'
 import { ContourEsriPanel } from './components/ContourEsriPanel.tsx';
 import ContourManagementPanel from './components/ContourManagementPanel.tsx';
 import ContourBlendReviewDialog from './components/ContourBlendReviewDialog.tsx';
+import TinBoundaryPickerDialog from './components/TinBoundaryPickerDialog.tsx';
 import { A2UITinSurfaces } from './components/A2UITinSurfaces.tsx';
+import { A2UITutorials, type TutorialOpenSource } from './components/A2UITutorials.tsx';
 import { A2UIContourChip } from './components/A2UIContourChips.tsx';
 import { A2UIPointTools } from './components/A2UIPointTools.tsx';
 import { PointStudioSurface } from './components/PointStudioSurface.tsx';
@@ -352,9 +440,8 @@ import ClaudeSettingsPanel from './components/ClaudeSettingsPanel.tsx';
 import { ProfileGenerationPanel } from './components/ProfileGenerationPanel.tsx';
 import type { ProfileGenerateParams } from './components/ProfileGenerationPanel.tsx';
 import ErrorConsole from './components/ErrorConsole.tsx';
-import ApiKeyOrPayModal, { type CheckoutSelection, type CurrentKeyDetails } from './components/ApiKeyOrPayModal.tsx';
-import { UpgradeModal } from './components/UpgradeModal.tsx';
-import { HostCostReminderModal } from './components/HostCostReminderModal.tsx';
+import ApiKeyOrPayModal, { type CurrentKeyDetails } from './components/ApiKeyOrPayModal.tsx';
+import { UpgradeModal, type CheckoutSelection, type TeamWaitlistSubmission } from './components/UpgradeModal.tsx';
 import { executeCheckoutRecaptcha } from './utils/recaptcha.ts';
 import { extractClarifyingQuestion } from './utils/clarifyingQuestion.ts';
 import AppLockOverlay from './components/AppLockOverlay.tsx';
@@ -367,7 +454,13 @@ import type { C3DSyncSnapshot, SyncApplyPlan, SyncBaseline, C3DLineRecord } from
 import { ReleaseStagesModal } from './components/ReleaseStagesModal.tsx';
 import { QuickConverter } from './components/QuickConverter.tsx';
 
-import DxfExportModal from './components/DxfExportModal.tsx';
+import OpenStandardsExportModal, {
+  type ExportDialogPennDotConfig,
+  type ExportDialogSubmission,
+  type ExportDialogWarning,
+  type ExportContentGroups,
+} from './components/OpenStandardsExportModal.tsx';
+import LandXmlImportModal, { type LandXmlImportSummary } from './components/LandXmlImportModal.tsx';
 import ProjectionSelectionModal from './components/ProjectionSelectionModal.tsx';
 import UserFriendlyErrorBoundary from './components/UserFriendlyErrorBoundary.tsx';
 import { TechnologiesPageContent } from './components/TechnologiesPageContent.tsx';
@@ -383,15 +476,24 @@ import { loadGemini3Config } from './services/gemini3Config.ts';
 import {
   loadCivilDrafterContextConfig,
   getCivilDrafterContextConfig,
+  getEffectiveCivilDrafterTuning,
   DEFAULT_CIVIL_DRAFTER_CONTEXT_CONFIG,
-  resolveSurveyorsEyeFrameSize,
+  resolveVisualQaFrameSize,
   EMPTY_CIVIL_DRAFTER_CONTEXT_VOLUME,
   type CivilDrafterContextVolume,
 } from './services/civilDrafterContextConfig.ts';
 import { loadClaudeConfig, setClaudeConfig, type ClaudeModel } from './services/claudeConfig.ts';
-import { generateDxf } from './utils/dxf.ts';
+import { collectDxfCurveIssues, generateDxf } from './utils/dxf.ts';
 import { parseDxfGeometry } from './utils/dxfGeometryParser.ts';
-import { applyChainSurfaceTypes, breaklineTypeForLine, buildBreaklineChainInventory, expandChainsToLines, expandWidthCodedChains, isBreaklinePointDescription, isBreaklineRequest, orderPointsAlongFeature, repairBankCorridorChains, repairRoadCorridorChains, type DrafterChain } from './utils/linework.ts';
+import { applyChainSurfaceTypes, breaklineTypeForLine, buildBreaklineChainInventory, expandChainsToLines, expandWidthCodedChains, filterUnrequestedEmbankmentChains, isBreaklinePointDescription, isBreaklineRequest, isPureEmbankmentBankDescription, isRoadOrDrivewayOnlyRequest, orderPointsAlongFeature, repairBankCorridorChains, repairRoadCorridorChains, shouldInjectBreaklineInventory, type DrafterChain } from './utils/linework.ts';
+import { draftFeaturesFromPoints, formatPointDraftingReply } from './utils/pointFeatureDrafter.ts';
+import {
+  applyVisualQaPatch,
+  buildVisualQaContext,
+  buildVisualQaPrompt,
+  cleanupOverlappingLines,
+  parseVisualQaResponse,
+} from './utils/visualQa.ts';
 import { buildCenterlineFromVertices } from './services/roadingSkillHandlers.ts';
 import {
   applyRoadCenterlineStyles,
@@ -431,18 +533,18 @@ import { parseClFile, calculateCenterlineLength, calculatePointFromStationOffset
 // FIX: Import the new `calculateClosure` function to enable robust, client-side closure calculations.
 import { parseBearingToRadians, parseDistance, inverse, direct, directCurve, calculateChordDistance, calculateClosure, formatBearing, swapBearingDirection, rotateBearing } from './utils/cogo.ts';
 // FIX: Import the new `generateProfile` function to enable client-side profile calculations.
-import { generateContours, generateProfile, generateContoursAsIsoPaths, isoPathsToSurveyLines, surveyLinesToIsoPaths, buildPolygonFromSegments, pointInPolygon, getSegPairs, clipSegmentToPolygon, clipSegmentOutsidePolygon } from './utils/contouring.ts';
+import { generateContours, generateProfile, generateContoursAsIsoPaths, isoPathsToSurveyLines, surveyLinesToIsoPaths, pointInPolygon, clipSegmentToPolygon, clipSegmentOutsidePolygon } from './utils/contouring.ts';
 import { applyContourBlends, previewContourBlend } from './utils/contourBlending.ts';
 import { generateContourLabelsFromIsoPaths, generateContourLabelsFromLines, strikeContourLabels } from './utils/contourLabels.ts';
 import { DEFAULT_CONTOUR_LINE_LAYERS, resolveContourLineLayersViaCacp, type ContourLineLayerAssignment } from './services/contourLayerResolver.ts';
 // FIX: Import `CustomSymbol`, `ContourSettings` and `ContourLabel` to be used with new features.
-import { type ChatMessage, MessageRole, type SurveyPoint, type SurveyLine, type CutSheetRow, type CutSheetInfo, AgentType, type SessionFile, type SessionState, type Centerline, JobInfo, Settings, PdfHighlight, type PointList, WmsService, ActiveWmsLayer, DxfExportOptions, VisualPanel, type OfflineMapArea, type ChatMessageAction, SettingsContext, AgentContext, UIContext, HighlightContext, Chat, Modality, Part, ProjectionSetting, type CustomSymbol, type AnnotationRule, type ContourSettings, type ContourLabel, type StreetLabel, type ProfilePoint, type ProfileInfo, type ClosureReport, type GisFeature, type DeedMetadata, type TitleSearchData, type BoundaryFile, type BoundaryFileCall, type AnnotationDimension, type CanvasHatch, type RasterUnderlay, type RasterAsset, type ToolWorkflowId, type HatchBoundaryLoop, type EsriServiceInfo, type InclusionBoundary, type AoiBoundary, type DraftingStyleEntry, type ContourGeneration, type ContourBlendStats, type GenerationBlock, type IsoPath, type ParcelLabel, type MapAreaFeature, type MapAreaLabel, type SoilMapUnit, type AnnotationCategoryStyle, type AnnotationTextStyle, type CanvasTextAnnotation, DEFAULT_ANNOTATION_TEXT_STYLES, type DeedSummary, type AppNotification, type TinSurface, type SteepSlopeBand, type SteepSlopeRunResult, DEFAULT_ANNOTATION_CATEGORIES, type ParcelLabelFormatter, type ParcelCadTextStyle, DEFAULT_PARCEL_LABEL_FORMATTER, type StandardsComplianceCheckSelection, type StandardsComplianceReport, type ComplianceSourceMode, type SessionSaveOptions } from './types.ts';
+import { type ChatMessage, MessageRole, type SurveyPoint, type SurveyLine, type CutSheetRow, type CutSheetInfo, AgentType, type SessionFile, type SessionState, type Centerline, JobInfo, Settings, PdfHighlight, type PointList, WmsService, ActiveWmsLayer, DxfExportOptions, VisualPanel, type OfflineMapArea, type ChatMessageAction, SettingsContext, AgentContext, UIContext, HighlightContext, Chat, Modality, Part, ProjectionSetting, type CustomSymbol, type AnnotationRule, type ContourSettings, type ContourLabel, type StreetLabel, type ProfilePoint, type ProfileInfo, type ClosureReport, type GisFeature, type DeedMetadata, type TitleSearchData, type BoundaryFile, type BoundaryBearingLabelMode, type BoundaryFileCall, type AnnotationDimension, type CanvasHatch, type RasterUnderlay, type RasterAsset, type ToolWorkflowId, type HatchBoundaryLoop, type EsriServiceInfo, type InclusionBoundary, type AoiBoundary, type DraftingStyleEntry, type ContourGeneration, type ContourBlendStats, type GenerationBlock, type IsoPath, type ParcelLabel, type MapAreaFeature, type MapAreaLabel, type SoilMapUnit, type AnnotationCategoryStyle, type AnnotationTextStyle, type CanvasTextAnnotation, DEFAULT_ANNOTATION_TEXT_STYLES, type DeedSummary, type AppNotification, type TinSurface, type SteepSlopeBand, type SteepSlopeRunResult, DEFAULT_ANNOTATION_CATEGORIES, type ParcelLabelFormatter, type ParcelCadTextStyle, DEFAULT_PARCEL_LABEL_FORMATTER, type StandardsComplianceCheckSelection, type StandardsComplianceReport, type ComplianceSourceMode, type SessionSaveOptions } from './types.ts';
 import { DEFAULT_PARCEL_CAD_TEXT_STYLES } from './utils/parcelLabelFormatter.ts';
 // FIX: Corrected import of startGeminiChat. Renamed import 'startChat' to 'startGeminiChat' to match export.
-import { startGeminiChat, selectContextSources, getModelForAgent, getAutoModelForAgent, summarizeDeed, investigateDeedClosure, isClaudeModel, isOpenAIModel, isGrokModel, extractZoningDistrictsFromMap, runVisualStandardsComplianceAudit, processAndCorrectCoordinates, AUTO_FAST_MODEL, AUTO_HIGH_THINKING_MODELS, DEFAULT_GEMINI_MODEL, DEFAULT_HIGH_THINKING_GEMINI_MODEL, type DeedClosureReview, type DeedClosureHypothesis } from './services/geminiService.ts';
+import { startGeminiChat, selectContextSources, getModelForAgent, getAutoModelForAgent, summarizeDeed, investigateDeedClosure, isClaudeModel, isOpenAIModel, isGrokModel, extractZoningDistrictsFromMap, runVisualStandardsComplianceAudit, runFastVisualQaPass, type FastVisualQaFrame, processAndCorrectCoordinates, AUTO_FAST_MODEL, AUTO_HIGH_THINKING_MODELS, DEFAULT_GEMINI_MODEL, DEFAULT_HIGH_THINKING_GEMINI_MODEL, type DeedClosureReview, type DeedClosureHypothesis } from './services/geminiService.ts';
 import { GisService } from './services/gisService.ts';
 import { interAgentComm } from './services/InterAgentCommunication.ts';
-import type { AgentMessage } from './services/InterAgentCommunication.ts';
+import type { AgentMessage, AgentResponse } from './services/InterAgentCommunication.ts';
 import { PointAgent } from './services/PointAgent.ts';
 import { connectGatewayRelay, disconnectGatewayRelay } from './services/gatewayRelayClient.ts';
 import { agentRegistry } from './services/AgentRegistry.ts';
@@ -452,10 +554,13 @@ import { useClSkills } from './services/clSkillHandlers.ts';
 import { useStationingSkills } from './services/stationingSkillHandlers.ts';
 import { useDomainSkillHandlers } from './services/domainSkillHandlers.ts';
 import { useDeedSkillHandlers } from './services/deedSkillHandlers.ts';
-import { knowledgeBase, extractDeedMetadataFacts, extractRowFactsFromLines, extractZoningFacts } from './services/KnowledgeBase.ts';
+import { knowledgeBase, extractDeedMetadataFacts, extractRowFactsFromLines, extractZoningFacts, recordParcelFacts } from './services/KnowledgeBase.ts';
+import type { CalcObject, Parcel } from './types.ts';
+import { parcelAgentRow, parcelContainingPoint, parcelDataCoverage } from './utils/parcelRecord.ts';
 import { LsvzPersistence } from './services/LsvzPersistence.ts';
 import { lsvzOrchestrator } from './services/LsvzOrchestrator.ts';
 import { buildAgentWelcome } from './services/agentWelcome.ts';
+import { consumeRawReplayLaunch } from './services/rawReplayLaunch.ts';
 import {
   buildCallInAnnouncement,
   buildReleaseAnnouncement,
@@ -506,7 +611,23 @@ import { A2UICacpManifestExplorer } from './components/A2UICacpManifestExplorer.
 import { A2UIAoiSurface } from './components/A2UIAoiSurface.tsx';
 import { GimbalVisionA2UISurface } from './components/GimbalVisionA2UISurface.tsx';
 import { gimbalVisionStore } from './services/gimbalVisionStore.ts';
+import { markupPenStore } from './services/markupPenStore.ts';
+import {
+  buildMarkupAttachment,
+  buildMarkupPromptText,
+  buildMarkupSummary,
+  formatMarkupTimelineDetail,
+  formatMarkupTimelineLabel,
+  isMarkupAgent,
+} from './utils/markupPen.ts';
+import type { MarkupSubmission, MarkupSubmitTarget, MarkupViewContext } from './types.ts';
 import { closeA2UISurface, openA2UISurface } from './services/a2uiSurfaces.ts';
+import { openHelpIndex } from './services/helpSurfaces.ts';
+import {
+  RawReplaySurfaceOverviewSurface,
+  RAW_REPLAY_SURFACE_OVERVIEW_OPEN_EVENT,
+  type RawReplaySurfaceOverviewOpenMode,
+} from './components/rawReplay/RawReplaySurfaceOverviewSurface.tsx';
 import { clearSoilLimitationsChartCache } from './services/soilLimitationsService.ts';
 import type { SheetViewCommand, SheetViewSnapshot, SheetViewTitleblockField } from './services/sheetViewProtocol.ts';
 import { applyLegendPatchToHatches, legendStore, type LegendDrawingLayer } from './services/legendStudio.ts';
@@ -514,10 +635,22 @@ import { buildCacpReviewContext, isNotableCacpEntry, retryCacpReviewItem, startC
 import { resolveA2UISurfaceIntent } from './services/a2uiSurfaceIntent.ts';
 import { regexIntentToCatalogId } from './services/a2uiDecisionCatalog.ts';
 import { evaluateA2UIDecisionShadow } from './services/a2uiDecisionClient.ts';
-import { buildPointListSurfaceData, buildSpreadsheetA2UIPayload, createBlankSpreadsheetSpec, spreadsheetToCsv } from './utils/a2uiSpreadsheet.ts';
+import { buildPointListSurfaceData, buildSpreadsheetA2UIPayload, createBlankSpreadsheetSpec, isParcelRecordSpreadsheetSpec, spreadsheetToCsv } from './utils/a2uiSpreadsheet.ts';
 import { wgs84ToProjected } from './utils/projectLocation.ts';
 import { buildProjectLocationClusters, clusterSetSignature, describeProjectLocationClusters } from './utils/projectClusters.ts';
 import { buildAoiFromInclusionLines, buildAoiFromVertices, isAoiPolylineId } from './utils/aoiBoundary.ts';
+import {
+  assignMissingInclusionPolylineIds,
+  buildInclusionRings,
+  convertSelectedLinesToInclusion,
+  createInclusionPolylineId,
+  createSurveyPointLookup,
+  inclusionAreaProjected,
+  inclusionBoundsProjected,
+  inclusionBoundsWgs84,
+  resolveInclusionSegments,
+  resolveLineEndpoint,
+} from './utils/inclusionBoundary.ts';
 import { projectionSettingForEpsg, recommendProjectionForClusters } from './utils/projectionRecommendation.ts';
 import { detectProjectionFromBrowser } from './utils/autoProjection.ts';
 import { detectProjectLocationIntent, projectLocationIntentLabel, type ProjectLocationIntentKind } from './services/projectLocationIntent.ts';
@@ -526,7 +659,7 @@ import { resolveProjectClusterLocations, recordProjectLocationFacts } from './se
 import type { ProjectLocationAction } from './components/LsaiProjectLocationPanel.tsx';
 import { decodePlusCode, isShortPlusCode } from './utils/plusCode.ts';
 import { isAddPointCommand, parsePointLocation } from './utils/pointLocationInput.ts';
-import type { A2UICacpReviewContext, A2UIContourChipId, A2UIGpsRoverSnapshot, A2UIPayload, A2UISpreadsheetSpec, A2UIWorkspaceToolId, CountyGisStatus, CountyParcelAttempt, ProjectLocationCluster, ProjectLocationClusterSet, RoadPaintMarkingId, RoadPaintSpec } from './types.ts';
+import type { A2UICacpReviewContext, A2UIContourChipId, A2UIGpsRoverSnapshot, A2UIPayload, A2UIPointEfficiencyPromptSpec, A2UISpreadsheetSpec, A2UIWorkspaceToolId, CountyGisStatus, CountyParcelAttempt, ProjectLocationCluster, ProjectLocationClusterSet, RoadPaintMarkingId, RoadPaintSpec } from './types.ts';
 import type { GisResolution } from './services/gisServiceResolver.ts';
 import { exampleHighwayCl } from './assets/example.highway.cl.ts';
 import { CacpBadge } from './components/CacpBadge.tsx';
@@ -534,7 +667,8 @@ import { hashKey } from './utils/hashKey';
 import { isConfirmedForKey, confirmKey, clearConfirmed, migrateLegacyConfirm } from './utils/apiKeyConfirmation';
 import { shouldSuppressApiKeyModalForSurface } from './utils/apiKeyModalGuard.ts';
 import { fetchApiKeyEntitlements } from './services/apiAuth.ts';
-import { getProviderApiKey, setProviderApiKey, clearProviderApiKey, resolveKeyProvider, PROVIDER_LABELS, type ByokProvider, type KnownKeyProvider } from './services/providerKeys.ts';
+import { detectKeyProvider, getProviderApiKey, setProviderApiKey, clearProviderApiKey, resolveKeyProvider, PROVIDER_LABELS, type ByokProvider, type KnownKeyProvider } from './services/providerKeys.ts';
+import { getAnalyticsClientId, setAnalyticsUser, trackDeedCompletion, trackEvent, trackScreenView } from './utils/analytics.ts';
 
 // ============================================================================
 // REFACTORING: New Context Providers (Strangler Pattern)
@@ -548,7 +682,7 @@ import { useUndoShortcuts } from './hooks/useUndoShortcuts.ts';
 import HistoryPanel from './components/HistoryPanel.tsx';
 import { UndoHistoryQuickPicker } from './components/UndoHistoryQuickPicker.tsx';
 import { useHistorySkills } from './services/historySkillHandlers.ts';
-import { isDrawFollowUpRequest, resolveDraftingDelegateTarget, resolveIntentHandoff, shouldHandoffLsvzDrafting } from './services/cacpIntentRouter.ts';
+import { isDrawFollowUpRequest, resolveDraftingDelegateTarget, resolveIntentHandoff, routeIntent, shouldHandoffLsvzDrafting } from './services/cacpIntentRouter.ts';
 import { AppStateProvider, useAppState } from './contexts/AppStateContext.tsx';
 import { CadManagerProvider, useCadManager } from './contexts/CadManagerContext.tsx';
 import {
@@ -575,17 +709,30 @@ import { useVerticalPanelResize } from './hooks/useVerticalPanelResize.ts';
 import { useChatPanelResize } from './hooks/useChatPanelResize.ts';
 import { useGeolocation } from './hooks/useGeolocation.ts';
 import { useGpsRoverMapScope } from './hooks/useGpsRoverMapScope.ts';
-import { useInitialLoader } from './hooks/useInitialLoader.ts';
+import { markAppReadyAfterPaint } from './utils/bootIntro.ts';
 import { useSubdomainRouting } from './hooks/useSubdomainRouting.ts';
 import { useUsageTimer } from './hooks/useUsageTimer.ts';
+import { registerByokKey, getStoredByokKeyHash } from './services/byokRegistration.ts';
 import {
   consumeFreeDeed,
   refreshDeedCreditStatus,
+  submitDeveloperClaim,
   trackDeedProcessing,
   FREE_DEED_LIMIT,
   type DeedCreditSnapshot,
 } from './services/deedCredits.ts';
+import {
+  applyDeveloperSessionStatus,
+  disableDeveloperSession,
+  isDeveloperSession as isDeveloperSessionCached,
+  refreshDeveloperSession,
+} from './services/developerSession.ts';
 import { uploadDeedArtifact } from './services/deedArtifact.ts';
+import {
+  getEffectiveDeedProcessingTuning,
+  setDeedProcessingTuning,
+  type DeedProcessingTuning,
+} from './services/deedProcessingTuning.ts';
 import { useCheckoutRouting } from './hooks/useCheckoutRouting.tsx';
 
 // ============================================================================
@@ -604,15 +751,33 @@ import {
 import { 
 } from './constants/agents.ts';
 import { DEFAULT_SETTINGS, COMPATIBLE_VERSIONS, isVersionCompatible } from './utils/sessionDefaults.ts';
+import { buildAoiManifestSummary } from './utils/lsaiAwarenessManifest.ts';
+import {
+  AWARENESS_INTENT_EVENT,
+  AWARENESS_KILL_SWITCH_EVENT,
+  aoiAnswerChanged,
+  buildAoiAwarenessOffers,
+  buildAoiHeldEvent,
+  buildAwarenessEvent,
+  buildColdStartObservation,
+  buildIntentOffers,
+  isAwarenessEnabled,
+  isAwarenessEventEnabled,
+  lsaiAwarenessStore,
+  normalizeAwarenessSettings,
+  recordAwarenessMetric,
+  registerLsaiAwarenessHandlers,
+  runLsaiAwarenessPass,
+  type AoiAwarenessContext,
+} from './services/lsaiAwareness.ts';
+import type { LsaiAwarenessEvent, LsaiAwarenessObservation } from './types.ts';
 import { mergeSettingsWithDefaults, migrateMessage } from './utils/sessionMigration.ts';
 // FIX: Added ProfileIcon to the imports for the new Profile Agent.
-import { HomeIcon, SheetViewIcon, DownloadIcon, EraserIcon, CutSheetIcon, BrainCircuitIcon, CourthouseIcon, ChevronDownIcon, ChevronLeftIcon, FullscreenIcon, ExitFullscreenIcon, ChatBubbleIcon, LsvzIcon, CpuChipIcon, ArrowUpTrayIcon, RoadIcon, ChevronUpIcon, TableCellsIcon, BookOpenIcon, MapPinIcon, ClipboardDocumentListIcon, LogClockIcon, SparklesIcon, Bars3Icon, DocumentDuplicateIcon, CrosshairsIcon, CameraIcon, DroneIcon, InfoIcon, CurrencyDollarIcon, SunIcon, MoonIcon, GlobeAltIcon, BugAntIcon, QuestionMarkCircleIcon, DxfAnalyzerIcon, PlumbBobIcon, ScaleIcon, ChevronRightIcon, GisAgentIcon, ChevronDoubleRightIcon, PencilSquareIcon, ContourIcon, SlopeIcon, FloodIcon, StructuresIcon, SoilsIcon, ExclamationTriangleIcon, ProfileIcon, LayersIcon, EnvelopeIcon, MonitorIcon, SatelliteIcon, XMarkIcon, AdjustmentsHorizontalIcon, CogIcon, GridIcon, UndoIcon, RedoIcon, MapIcon, ZoomExtentsIcon, AttributeScaleIcon, ZoomToPointIcon, ListBulletIcon, CogoIcon, CivilDrafterIcon, FolderIcon, PlusIcon, CodeBracketIcon, ARIcon } from './components/icons.tsx';
+import { HomeIcon, SheetViewIcon, DownloadIcon, EraserIcon, CutSheetIcon, BrainCircuitIcon, CourthouseIcon, ChevronDownIcon, ChevronLeftIcon, FullscreenIcon, ExitFullscreenIcon, ChatBubbleIcon, LsvzIcon, CpuChipIcon, ArrowUpTrayIcon, RoadIcon, ChevronUpIcon, TableCellsIcon, BookOpenIcon, MapPinIcon, ClipboardDocumentListIcon, LogClockIcon, SparklesIcon, Bars3Icon, DocumentDuplicateIcon, CrosshairsIcon, CameraIcon, DroneIcon, InfoIcon, CurrencyDollarIcon, SunIcon, MoonIcon, GlobeAltIcon, BugAntIcon, QuestionMarkCircleIcon, DxfAnalyzerIcon, PlumbBobIcon, ScaleIcon, ChevronRightIcon, GisAgentIcon, ChevronDoubleRightIcon, PencilSquareIcon, ContourIcon, SlopeIcon, FloodIcon, StructuresIcon, SoilsIcon, ExclamationTriangleIcon, ProfileIcon, EnvelopeIcon, MonitorIcon, SatelliteIcon, XMarkIcon, AdjustmentsHorizontalIcon, CogIcon, UndoIcon, RedoIcon, MapIcon, ZoomExtentsIcon, AttributeScaleIcon, ZoomToPointIcon, ListBulletIcon, CogoIcon, CivilDrafterIcon, FolderIcon, PlusIcon, CodeBracketIcon, ARIcon } from './components/icons.tsx';
 import { StyleLibraryIcon, C3DLinkIcon, AnnotateManagerIcon, FieldBookToolIcon, ClosureReportIcon, FileManagerIcon, HatchManagerIcon, LinetypeManagerIcon, PdfReviewerIcon, SymbolManagerIcon, TextEditorToolIcon, ToolbarLayersIcon, ToolbarStandardsIcon, WmsManagerIcon } from './components/toolbarIcons.tsx';
 import { suggestedQuestionsText } from './assets/suggested_questions.ts';
 import { userSuggestedQuestionsText } from './assets/user_suggested_questions.ts';
 import { deedSuggestedQuestionsText } from './assets/deed_suggested_questions.ts';
-import { exampleFileName, exampleFileContent } from './assets/example.raw.ts';
-import { gulfSampleFileName, gulfSampleFileContent } from './assets/gulfSample.raw.ts';
 import { exampleDeedContent } from './assets/example.deed.ts';
 import JSZip from 'jszip';
 import proj4 from 'proj4';
@@ -633,7 +798,7 @@ import StandardsComplianceSummaryPanel from './components/StandardsComplianceSum
 // Keeps LSVZ context strictly bounded (under ~2 KB) with counts, bounding boxes,
 // layer breakdowns, and file headers so the LSVZ Orchestrator never overflows
 // model input tokens and instead dispatches CACP skills for heavy operations.
-const getLightweightLsvzManifest = (sessionState: Partial<Omit<SessionState, 'version' | 'savedAt' | 'lsvzChatHistory'>>): string => {
+const getLightweightLsvzManifest = (sessionState: Partial<Omit<SessionState, 'version' | 'savedAt' | 'lsvzChatHistory'>> & { aoiAreas?: Record<string, number> }): string => {
     const pointListsSummary = (sessionState.pointLists || []).map(l => {
         const pts = l.points || [];
         let minN = Infinity, maxN = -Infinity, minE = Infinity, maxE = -Infinity;
@@ -673,6 +838,16 @@ const getLightweightLsvzManifest = (sessionState: Partial<Omit<SessionState, 've
         linesByLayer[layer] = (linesByLayer[layer] || 0) + 1;
     }
 
+    const aoiSummary = buildAoiManifestSummary(
+        sessionState.aoiBoundaries,
+        sessionState.activeAoiBoundaryId,
+        sessionState.aoiAreas,
+    );
+
+    const parcelSessionRecords = sessionState.parcels || [];
+    const parcelOwners = [...new Set(parcelSessionRecords.map(parcel => parcel.owner).filter((owner): owner is string => Boolean(owner)))];
+    const parcelCoverage = parcelDataCoverage(parcelSessionRecords);
+
     const manifest = {
         jobInfo: sessionState.jobInfo,
         projection: sessionState.settings?.projection ?? null,
@@ -683,6 +858,26 @@ const getLightweightLsvzManifest = (sessionState: Partial<Omit<SessionState, 've
             totalCount: (sessionState.lines || []).length,
             byLayer: linesByLayer,
         },
+        parcelsSummary: parcelSessionRecords.length > 0 ? {
+            count: parcelSessionRecords.length,
+            owners: parcelOwners,
+            dataCoverage: parcelCoverage,
+            sources: [...new Set(parcelSessionRecords.flatMap(parcel => parcel.sources.map(source => source.label)))],
+            sample: parcelSessionRecords.slice(0, 25).map(parcel => ({
+                parcelId: parcel.parcelId,
+                owner: parcel.owner,
+                acreage: parcel.legal?.acreage ?? null,
+                assessedValue: parcel.values?.assessed ?? null,
+                marketValue: parcel.values?.market ?? parcel.values?.total ?? null,
+                annualTax: parcel.taxes?.annual ?? null,
+                legalDescription: parcel.legal?.description ?? null,
+                saleDate: parcel.latestSale?.date ?? null,
+                salePrice: parcel.latestSale?.price ?? null,
+            })),
+            note: parcelSessionRecords.length > 25
+                ? 'Call lsvz_query_parcels for the complete owner, legal, value, and tax roster.'
+                : null,
+        } : null,
         centerlines: (sessionState.centerlines || []).map(cl => ({
             id: cl.id,
             name: cl.name,
@@ -696,12 +891,13 @@ const getLightweightLsvzManifest = (sessionState: Partial<Omit<SessionState, 've
             hidden: Boolean(bf.hidden),
         })),
         closureReports: (sessionState.closureReports || []).slice(0, 5).map(cr => ({
-            fileName: cr.fileName,
-            precisionRatio: cr.precisionRatio,
-            areaAcres: cr.areaAcres,
-            perimeter: cr.perimeter,
+            fileName: cr.name,
+            precisionRatio: cr.precision,
+            areaAcres: cr.area,
+            perimeter: cr.totalDistance,
         })),
         inclusionBoundariesCount: (sessionState.inclusionBoundaries || []).length,
+        aoiSummary,
         hatchesCount: (sessionState.hatches || []).length,
         steepSlopeRunsCount: (sessionState.steepSlopeRuns || []).length,
         roadCorridorsCount: (sessionState.roadCorridors || []).length,
@@ -748,8 +944,10 @@ function uniqueTextFileName(name: string, taken: Set<string>): string {
 const A2UI_DOCK_TITLES: Record<string, string> = {
     'draw-menu': 'Draw & Edit',
     'command-help': 'Command Help',
-    'surveyors-eye': 'Surveyors Eye',
+    'visual-qa': 'Visual QA',
     'area-of-interest': 'Area of Interest',
+    'surface-overview': 'Surface Review',
+    'point-efficiency-prompt': 'Point Efficiency',
     'point-entry': 'Add Point',
     'point-upload': 'Point Upload',
     'deed-upload': 'Deed Upload',
@@ -774,6 +972,7 @@ const A2UI_DOCK_TITLES: Record<string, string> = {
     'settings': 'Project Settings',
     'text-editor': 'Text Editor',
     'spreadsheet': 'Spreadsheet',
+    'parcel-data': 'Parcel Data',
     'cacp-manifests': 'CACP Manifests',
     'cacp-review': 'CACP Traffic Review',
     'closure-investigation': 'Closure Investigation',
@@ -841,8 +1040,10 @@ const useMediaQuery = (query: string): boolean => {
 };
 
 const AUTO_MODEL_OPTION = 'auto';
-// Gemini 4 Hydrogen is the standard reasoning model; Gemini 4 Carbon is the
-// explicit High Thinking tier, but its own reasoning defaults to Fast.
+// Gemini 4 Neon is the main runner and the default High Thinking model.
+// LSAI is the one Auto exception: it runs Gemini Helium at Medium thinking
+// so chat turns come back faster. Carbon, Argon, and the rest remain selectable
+// in Settings; Carbon and Argon keep Fast as their own default when chosen explicitly.
 const CURRENT_GEMINI_MODEL = DEFAULT_GEMINI_MODEL;
 const AUTO_FAST_GEMINI_MODEL = AUTO_FAST_MODEL;
 const FABLE_5_MODEL_ID = 'claude-fable-5';
@@ -859,6 +1060,10 @@ const LEGACY_GEMINI_MODEL_IDS = new Set([
   'gemini-3.7-flash-lite',
 ]);
 const REMOVED_MODEL_IDS = new Set(['glm-5.2-fp8', 'nvidia-nemotron-v3-ultra', ...LEGACY_GEMINI_MODEL_IDS]);
+// Renamed model IDs map to their current names when restoring saved sessions.
+const LEGACY_MODEL_ALIASES: Record<string, string> = {
+  'gemini-4-hydrogen': 'gemini-helium',
+};
 const autoHighThinkingOptions: string[] = [
   DEFAULT_AUTO_HIGH_THINKING_MODEL,
   ...AUTO_HIGH_THINKING_MODELS.filter(model => model !== DEFAULT_AUTO_HIGH_THINKING_MODEL),
@@ -878,7 +1083,8 @@ const getModelDisplayLabel = (modelName: string): string => (
   : modelName === 'claude-sonnet-5' ? 'Claude Sonnet 5'
   : modelName === 'claude-opus-5' ? 'Claude Opus 5'
   : modelName === FABLE_5_MODEL_ID ? 'Claude Fable 5'
-  : modelName === CURRENT_GEMINI_MODEL ? 'Gemini 4 Hydrogen'
+  : modelName === CURRENT_GEMINI_MODEL ? 'Gemini 4 Neon'
+  : modelName === 'gemini-helium' ? 'Gemini Helium'
   : modelName === 'gemini-3.7-flash' ? 'Gemini 3.7 Flash'
   : modelName === 'gemini-3.8-flash' ? 'Gemini 3.8 Flash'
   : modelName === 'gemini-4-carbon' ? 'Gemini 4 Carbon'
@@ -903,6 +1109,7 @@ const availableModels = [
 const normalizeSelectedModel = (model: string | null | undefined): string => {
   if (!model) return AUTO_MODEL_OPTION;
   if (model === AUTO_MODEL_OPTION) return model;
+  if (LEGACY_MODEL_ALIASES[model]) return LEGACY_MODEL_ALIASES[model];
   if (LEGACY_GEMINI_MODEL_IDS.has(model)) return CURRENT_GEMINI_MODEL;
   if (availableModels.includes(model)) return model;
   if (model.startsWith('gemini-')) return CURRENT_GEMINI_MODEL;
@@ -911,8 +1118,13 @@ const normalizeSelectedModel = (model: string | null | undefined): string => {
 
 interface DrawingCanvasHandles {
   zoomExtents: () => void;
+  /** Renders the current view + ink for the Markup Pen. */
+  captureMarkupSnapshot?: (strokes: import('./types.ts').MarkupStroke[]) =>
+    (import('./types.ts').MarkupSnapshot & { view?: import('./types.ts').MarkupViewContext }) | null;
   /** Zoom canvas to a specific bounding box (project coordinates). Avoids the "zoom to all geometry" problem when large GIS layers are loaded. */
   zoomToBbox: (minE: number, maxE: number, minN: number, maxN: number, padding?: number) => void;
+  /** Center the current view on a world point without changing zoom. */
+  panToWorld: (easting: number, northing: number, centerFraction?: number) => void;
   redraw: () => void;
   finishDrawing: () => void;
   /** Arm the Fusion-style reference projection picker for the open sketch. */
@@ -936,6 +1148,12 @@ interface DrawingCanvasHandles {
   isPointInView?: (easting: number, northing: number) => boolean;
   isBboxInView?: (minE: number, maxE: number, minN: number, maxN: number) => boolean;
   getMapOverlayTiles?: () => Array<{ image: CanvasImageSource; bbox: [number, number, number, number]; quad?: any; opacity?: number }>;
+  /** Approve and download the held-back surrounding area at the current zoom level. */
+  loadAvailableMapArea?: () => void;
+  /** Arm the non-blocking 2-point Define Area box picker on the canvas. */
+  startDefineMapAreaPick?: () => void;
+  /** Cancel an in-progress Define Area pick. */
+  cancelDefineMapAreaPick?: () => void;
   getSelectedLineGeometry?: () => import('./types.ts').SurveyLine[];
   beginSelectionMode?: () => void;
   /** Arm a one-click baseline start pick, returning a snapped world point. */
@@ -944,7 +1162,7 @@ interface DrawingCanvasHandles {
     onCancel?: () => void,
   ) => void;
   beginOtOriginPick?: () => void;
-  beginOtLineAlign?: () => void;
+  beginOtLineAlign: () => void;
   startHatchMode?: (options?: {
     mode?: 'pick-area' | 'select-object';
     patternName?: string;
@@ -994,8 +1212,19 @@ const generateSitemapXml = (): string => {
         { url: 'https://about.landsurv.ai', title: 'About LandSurv.ai' },
         { url: 'https://civil3d.landsurv.ai', title: 'Civil 3D Cloud Integration' },
         { url: 'https://release.landsurv.ai', title: 'Release Log' },
+        { url: 'https://projections.landsurv.ai', title: 'Projections & NSRS 2027' },
         { url: 'https://technologies.landsurv.ai', title: 'Technologies & Licenses' },
+        { url: 'https://planimetric.landsurv.ai', title: 'Planimetric Feature Extraction' },
         { url: 'https://lsvz.landsurv.ai', title: '.lsvz File Format Documentation' },
+        { url: 'https://gateway.landsurv.ai', title: 'AI Gateway & REST API' },
+        { url: 'https://docs.landsurv.ai', title: 'Documentation Portal' },
+        { url: 'https://documentation.landsurv.ai', title: 'Technical Documentation & Guides' },
+        { url: 'https://standards.landsurv.ai', title: 'Industry Standards & Specifications' },
+        { url: 'https://opensource.landsurv.ai', title: 'Open Source Initiative' },
+        { url: 'https://cacp.landsurv.ai', title: 'CACP — Cross-Agent Communications Protocol' },
+        { url: 'https://connector-download.landsurv.ai', title: 'Civil 3D Connector Download' },
+        { url: 'https://2026.landsurv.ai', title: '2026 Platform Review' },
+        { url: 'https://pwa.landsurv.ai', title: 'LandSurv.ai PWA' },
         { url: 'https://sitemap.landsurv.ai', title: 'Sitemap' },
         { url: 'https://agents.landsurv.ai', title: 'LandSurv.ai Agents' },
         { url: 'https://legal.landsurv.ai', title: 'Legal & Compliance' },
@@ -1004,11 +1233,11 @@ const generateSitemapXml = (): string => {
         { url: 'https://dpa.landsurv.ai', title: 'Data Processing Addendum' },
         { url: 'https://subprocessors.landsurv.ai', title: 'Subprocessors' },
         { url: 'https://tos.landsurv.ai', title: 'Terms of Service' },
-        { url: 'https://donate.landsurv.ai', title: 'Support LandSurv.ai' },
     ];
 
     const agentLinks = [
         { url: 'https://raw.landsurv.ai', title: 'RAW Crawler Agent' },
+        { url: 'https://raw-replay.landsurv.ai', title: 'Raw Replay' },
         { url: 'https://deed.landsurv.ai', title: 'Boundary Agent (formerly Deed Reader & Plotter)' },
         { url: 'https://plan.landsurv.ai', title: 'Civil Plan Expert Agent' },
         { url: 'https://dxf.landsurv.ai', title: 'DXF Agent' },
@@ -1025,13 +1254,24 @@ const generateSitemapXml = (): string => {
         { url: 'https://cogo.landsurv.ai', title: 'COGO Agent' },
         { url: 'https://gpx.landsurv.ai', title: 'GPX Data Tools' },
         { url: 'https://rinex.landsurv.ai', title: 'RINEX Agent' },
+        { url: 'https://steepslopes.landsurv.ai', title: 'Steep Slope Agent' },
+        { url: 'https://cadmanager.landsurv.ai', title: 'CAD Manager' },
+        { url: 'https://ar.landsurv.ai', title: 'AR Field Agent' },
         { url: 'https://civildrafter.landsurv.ai', title: 'Civil Drafter Agent' },
         { url: 'https://roading.landsurv.ai', title: 'Roading Agent' },
         { url: 'https://stormwater.landsurv.ai', title: 'Stormwater Agent' },
-        { url: 'https://dirtvolume.landsurv.ai', title: 'Dirt Volume Agent' },
+        { url: 'https://earthworkquantities.landsurv.ai', title: 'Earth Volume Agent' },
     ];
 
-    const allLinks = [...mainLinks, ...agentLinks];
+    const localizedLinks = [
+        { url: 'https://landsurv.ai/ar/', title: 'Arabic Landing Pages' },
+        { url: 'https://landsurv.ai/ar/dubai-coordinates', title: 'Dubai Coordinates' },
+        { url: 'https://landsurv.ai/ar/coordinate-conversion', title: 'Coordinate Conversion' },
+        { url: 'https://landsurv.ai/ar/survey-plan', title: 'Survey Plan' },
+        { url: 'https://landsurv.ai/ar/student-toolkit', title: 'Student Toolkit' },
+    ];
+
+    const allLinks = [...mainLinks, ...agentLinks, ...localizedLinks];
     const today = new Date().toISOString().split('T')[0];
 
     const urls = allLinks.map(link => `
@@ -1060,6 +1300,8 @@ const landingPageConfig = {
     'sitemap': { title: "Sitemap", content: SitemapPageContent },
     'agents': { title: "LandSurv.ai Agents", content: AgentsPageContent },
     'raw': { title: "RAW Crawler Agent", content: RawAgentContent },
+    // Raw Replay owns its subdomain and renders the welcome-style surface itself.
+    'raw-replay': { title: "Raw Replay", component: RawReplayAgentContent, isFullPage: true },
     'deed': { title: "Boundary Agent (formerly Deed Reader & Plotter)", content: DeedAgentContent },
     'plan': { title: "Civil Plan Expert Agent", content: PlanAgentContent },
     'dxf': { title: "DXF Agent", content: DxfAgentContent },
@@ -1086,18 +1328,22 @@ const landingPageConfig = {
     // Connector download page
     'connector-download': { title: "LandsurvConnector Download", component: ConnectorDownloadPage, isFullPage: true },
     // DevOps console — proprietary admin surface, not shipped in the OSS/local-mode build.
-    ...(isOssBuild() ? {} : { 'devops': { title: "DevOps Console", component: DevOpsConsolePage, isFullPage: true } }),
+    ...(isOssBuild() ? {} : { 'devops': { title: "Operations console · LandSurv.ai", component: DevOpsConsolePage, isFullPage: true, fillViewport: true } }),
     // CAD Manager subdomain
     'cadmanager': { title: "CAD Manager - Description Key Builder", content: CadManagerContent },
     'roading': { title: "Roading Agent", content: RoadingAgentContent },
     'stormwater': { title: "Stormwater Agent", content: StormwaterAgentContent },
-    'dirtvolume': { title: "Dirt Volume Agent", content: DirtVolumeAgentContent },
+    'earthworkquantities': { title: "Earth Volume Agent", content: DirtVolumeAgentContent },
     // Civil Drafter subdomain
     'civildrafter': { title: "Civil Drafter Agent", content: CivilDrafterContent },
+    // Planimetric feature-extraction product subdomain
+    'planimetric': { title: "Planimetric Feature Extraction", content: PlanimetricLandingContent },
     // 2026 Roadmap subdomain
     '2026': { title: "LandSurv.ai 2026 Roadmap", component: Roadmap2026Page, isFullPage: true },
     // Legal & Compliance subdomain
     'legal': { title: "Legal & Compliance", component: LegalSubdomainPage, isFullPage: true },
+    // Corporate information subdomain — LSAI, Inc. formation facts and trademark attribution
+    'corporate': { title: "Corporate Information", component: CorporateSubdomainPage, isFullPage: true },
     // Security and compliance trust-center subdomain
     'compliance': { title: "Security & Compliance Trust Center", component: ComplianceSubdomainPage, isFullPage: true },
     // Typo alias support for legacy links.
@@ -1121,6 +1367,8 @@ const landingPageConfig = {
     'staging-documentation': { title: "LandSurv.ai Documentation (Staging)", component: DocumentationSubdomainPage, isFullPage: true },
     'docs': { title: "LandSurv.ai Documentation", component: DocumentationSubdomainPage, isFullPage: true },
     'staging-docs': { title: "LandSurv.ai Documentation (Staging)", component: DocumentationSubdomainPage, isFullPage: true },
+    // Projections, SPCS2022, and NSRS modernization documentation
+    'projections': { title: "Projections & the 2027 NSRS", component: ProjectionsSubdomainPage, isFullPage: true },
     // Open Source Initiative & Licenses portal
     'opensource': { title: "Open Source Initiative", component: OpenSourceSubdomainPage, isFullPage: true },
     'staging-opensource': { title: "Open Source Initiative (Staging)", component: OpenSourceSubdomainPage, isFullPage: true },
@@ -1147,7 +1395,7 @@ const bytesToBase64 = (bytes: Uint8Array): string => {
     return btoa(binary);
 };
 
-/** Read a browser File into a SessionFile, preserving binary .tin bytes as base64. */
+/** Read a browser File into a SessionFile, preserving unrecognized binary bytes as base64. */
 const readSessionFileFromBrowserFile = async (file: File): Promise<SessionFile> => {
     const buffer = new Uint8Array(await file.arrayBuffer());
     const text = new TextDecoder('utf-8', { fatal: false }).decode(buffer);
@@ -1157,9 +1405,10 @@ const readSessionFileFromBrowserFile = async (file: File): Promise<SessionFile> 
 };
 
 /** Unique File Manager/download name for a surface export. */
-const uniqueTinExportName = (tin: TinSurface, format: 'landxml' | 'native'): string => {
+const uniqueTinExportName = (tin: TinSurface, format: TinExportFormat): string => {
     const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
-    return `${tinSurfaceFileBaseName(tin)}_${stamp}.${format === 'native' ? 'tin' : 'xml'}`;
+    const extension = format === 'ait' ? 'ait' : 'xml';
+    return `${tinSurfaceFileBaseName(tin)}_${stamp}.${extension}`;
 };
 
 // FIX: Changed to a named export to resolve the module resolution error in index.tsx.
@@ -1181,7 +1430,7 @@ function collectVisibleCircleEntities(lines: SurveyLine[], points: SurveyPoint[]
 
 const AppContent = () => {
   const APP_VERSION = APP_VERSION_CONST;
-  const { mode } = useReplaySession();
+  const { mode, ready: replayReady } = useReplaySession();
   
   // ============================================================================
   // REFACTORING: Use FileStateContext (Strangler Pattern - Phase 1)
@@ -1202,6 +1451,8 @@ const AppContent = () => {
     addGeneratedFiles,
     addPlanFiles,
     addImageFiles,
+    resetAllFiles,
+    hasAnyFiles,
   } = useFileState();
   
   // ============================================================================
@@ -1266,6 +1517,7 @@ const AppContent = () => {
     redlineChat, setRedlineChat,
     redlineChatHistory, setRedlineChatHistory,
     fieldbookNotes, setFieldbookNotes,
+    resetAllChats,
   } = useChatState();
   
   // REFACTORING NOTE: UI state moved to UIStateContext
@@ -1290,6 +1542,7 @@ const AppContent = () => {
     isDisclaimerVisible, setIsDisclaimerVisible,
     isLegalPageVisible, setIsLegalPageVisible,
     isDxfExportModalOpen, setIsDxfExportModalOpen,
+    exportDialogRequest, openExportDialog, closeExportDialog,
     isMobileMenuOpen, setIsMobileMenuOpen,
     projectionPrompt, setProjectionPrompt,
     confirmationModal, setConfirmationModal,
@@ -1309,7 +1562,7 @@ const AppContent = () => {
     toolShelfWidth, setToolShelfWidth,
     isResizingToolShelf, setIsResizingToolShelf,
     fabPosition, setFabPosition,
-    navigationHistory, pushNavigation, goBack, canGoBack,
+    navigationHistory, pushNavigation, goBack, clearNavigationHistory, canGoBack,
     isToolsDrawerOpen, setIsToolsDrawerOpen,
   } = useUIState();
   
@@ -1362,6 +1615,7 @@ const AppContent = () => {
     suggestedQuestions, setSuggestedQuestions,
     nextAvailablePointNumber, setNextAvailablePointNumber,
     orientationTuple, setOrientationTuple,
+    resetCanvasState,
     canUndo, canRedo, undo, redo, pushHistory,
   } = useCanvasState();
 
@@ -1422,10 +1676,47 @@ const AppContent = () => {
   }, [isTimelineSketchFlowEnabled, timeline.beginImport]);
 
   /** Record an inspectable, non-geometric step without opening a transaction. */
-  const recordTimelineEvent = useCallback((label: string, icon: TimelineIcon, detail?: string) => {
+  const recordTimelineEvent = useCallback((label: string, icon: TimelineIcon, detail?: string, calcId?: string) => {
     if (!isTimelineSketchFlowEnabled) return;
-    timeline.recordEvent({ kind: 'event', label, icon, detail });
+    timeline.recordEvent({ kind: 'event', label, icon, detail, calcId });
   }, [isTimelineSketchFlowEnabled, timeline.recordEvent]);
+
+  // Saving a Calc (a named group of measured areas) is its own history step,
+  // even though it adds no geometry. The store tells us which surface saved it.
+  useCalcTimelineRecording(recordTimelineEvent);
+
+  // Steep-slope generation is one reasoned step, not a pile of direct edits.
+  // Open a feature before the run mutates `lines`/`steepSlopeRuns`, then close
+  // it once React has applied both so the entry owns the fills and the run.
+  const pendingTimelineSteepSlopeRef = useRef(false);
+  const steepSlopeRunDetail = useCallback((run: SteepSlopeRunResult, tin: TinSurface): string => {
+    const bands = run.settings.bands
+      .map(band => `${band.minPercent}–${Number.isFinite(band.maxPercent) ? band.maxPercent : '+'}%`)
+      .join(' / ');
+    const components = run.components.length;
+    return `${tin.name} · ${run.keptTriangleCount}/${run.analyzedTriangleCount} triangles kept · ${components} component${components === 1 ? '' : 's'}${bands ? ` · ${bands}` : ''}`;
+  }, []);
+  const beginSteepSlopeTimelineFeature = useCallback((detail: string): boolean => {
+    if (!isTimelineSketchFlowEnabled) return false;
+    if (timeline.activeTransaction) return false;
+    timeline.beginFeature('Steep slope analysis', { icon: 'slope', detail });
+    pendingTimelineSteepSlopeRef.current = true;
+    return true;
+  }, [isTimelineSketchFlowEnabled, timeline]);
+  useEffect(() => {
+    if (!pendingTimelineSteepSlopeRef.current) return;
+    const transaction = timeline.activeTransaction;
+    if (!transaction || transaction.kind !== 'manual-feature') {
+      pendingTimelineSteepSlopeRef.current = false;
+      return;
+    }
+    const start = transaction.startSnapshot;
+    // Both slices land together; waiting for both avoids committing a partial
+    // run if React ever splits the two setters across renders.
+    if (lines === start.lines || steepSlopeRuns === start.steepSlopeRuns) return;
+    pendingTimelineSteepSlopeRef.current = false;
+    timeline.commitFeature();
+  }, [lines, steepSlopeRuns, timeline.activeTransaction, timeline.commitFeature]);
   useEffect(() => {
     if (!pendingTimelineImportRef.current) return;
     const transaction = timeline.activeTransaction;
@@ -1497,11 +1788,15 @@ const AppContent = () => {
   const [floatingA2UIFallback, setFloatingA2UIFallback] = useState<ChatMessage | null>(null);
   /** Surfaces launched outside the conversation still use the same chat/float/dock card. */
   const [standaloneA2UIMessage, setStandaloneA2UIMessage] = useState<ChatMessage | null>(null);
+  // Offer Point Efficiency Mode once per session after a large point import.
+  const pointEfficiencyPromptShownRef = useRef(false);
+  const [pointEfficiencyPrompt, setPointEfficiencyPrompt] = useState<A2UIPointEfficiencyPromptSpec | null>(null);
   const [isSpreadsheetEditorOpen, setIsSpreadsheetEditorOpen] = useState<boolean>(false);
   const [agentChatOpenSignal, setAgentChatOpenSignal] = useState(0);
   // A completed file load retires the answer preview that Quick Thought would
   // otherwise keep floating over the canvas.
   const [quickThoughtDismissSignal, setQuickThoughtDismissSignal] = useState(0);
+  const [markupFocusSignal, setMarkupFocusSignal] = useState(0);
   
   // REFACTORING NOTE: Application-level state moved to AppStateContext
   const {
@@ -1534,6 +1829,14 @@ const AppContent = () => {
   const [isSessionSaveModalOpen, setIsSessionSaveModalOpen] = useState(false);
   const [isNewProjectPromptOpen, setIsNewProjectPromptOpen] = useState(false);
   const [isSavingBeforeNewProject, setIsSavingBeforeNewProject] = useState(false);
+  // Bumped on every session reset so stateful workspace mounts (DrawingCanvas,
+  // CanvasTerminal, AgentToolDock, SheetView) remount with clean internal state.
+  const [sessionResetNonce, setSessionResetNonce] = useState(0);
+  useEffect(() => {
+    // Stale project caches are cleared on boot, but the last-used projection is
+    // a device preference and must survive a reload into the Welcome screen.
+    clearProjectBrowserStorage({ preserveFreeCadDraft: true, preserveProjection: true });
+  }, []);
   // Multi-deed batch pipeline state. Persisted in the .lsvz manifest so a
   // batch review can resume after save/load; consumed by the deed batch flow.
   const [deedBatchJob, setDeedBatchJob] = useState<import('./types.ts').DeedBatchJob | null>(null);
@@ -1576,6 +1879,16 @@ const AppContent = () => {
   // CAD Manager state for C3D sync
   const cadManagerContext = useCadManager();
   const cadManagerState = cadManagerContext.state;
+  const cadManagerManifestState = useMemo(() => ({
+    standard: cadManagerState.standard,
+    confirmedAliases: Object.entries(cadManagerState.aliases).map(([raw, master]) => ({
+      raw,
+      master,
+      masterDescription: master,
+      confidence: 1,
+      learnedAt: new Date().toISOString(),
+    })),
+  }), [cadManagerState.standard, cadManagerState.aliases]);
   const cadStandardsLoaded = Boolean(cadManagerContext.state.standard?.codes?.length);
   
   // --- CORE STATE MANAGEMENT ---
@@ -1596,7 +1909,7 @@ const AppContent = () => {
   // On first agent click (after splash + API key) we block the user with a
   // signature form. Persisted in localStorage so it appears only once per device.
   const [showLegalGate, setShowLegalGate] = useState(false);
-  const pendingLegalLaunchRef = useRef<'blank' | 'sample' | 'sample-uae' | 'existing' | 'deed' | null>(null);
+  const pendingLegalLaunchRef = useRef<'blank' | 'sample' | 'existing' | 'resume' | 'deed' | null>(null);
   const [hasLegalSignature, setHasLegalSignature] = useState<boolean>(() => {
     try { return hasSignedLegalAgreement(); } catch { return false; }
   });
@@ -1608,10 +1921,22 @@ const AppContent = () => {
   const [trialSnapshot, setTrialSnapshot] = useState<FreeCadTrialSnapshot | null>(() => getCachedTrialSnapshot());
   const [freeCadBlockNotice, setFreeCadBlockNotice] = useState<string | null>(null);
   const [freeCadExplainer, setFreeCadExplainer] = useState<{ title: string; message: string; actionLabel?: string; action?: 'upgrade' | 'legal' } | null>(null);
+  const [freeCadExhaustionNotice, setFreeCadExhaustionNotice] = useState(false);
   const [trialUseNotice, setTrialUseNotice] = useState<{ key: number; remaining: number } | null>(null);
   const [showFreeCadTrialGate, setShowFreeCadTrialGate] = useState(false);
-  const pendingFreeCadActionRef = useRef<{ kind: 'deed' } | { kind: 'agent'; agent: AgentType } | null>(null);
+  const pendingFreeCadActionRef = useRef<
+    | { kind: 'deed' }
+    | { kind: 'agent'; agent: AgentType }
+    | { kind: 'callback'; run: () => void }
+    | null
+  >(null);
   const isFreeCadActive = cadEntryMode === 'free' && !hasLegalSignature;
+  // The gate keeps Free CAD framing unless Raw Replay itself opened it.
+  const pendingGateAction = pendingFreeCadActionRef.current;
+  const trialGateSurface: 'free-cad' | 'raw-replay' =
+    pendingGateAction?.kind === 'agent' && pendingGateAction.agent === AgentType.RAW_REPLAY
+      ? 'raw-replay'
+      : 'free-cad';
 
   const openLegalGateForBusiness = useCallback(() => {
     pendingLegalLaunchRef.current = 'blank';
@@ -1674,6 +1999,8 @@ const AppContent = () => {
     text: string;
     mode?: 'titleblock' | 'sheet-notes';
     title?: string;
+    /** Append to the sheet's Calc appendix so soil notes stay intact. */
+    merge?: boolean;
   } | null>(null);
   // Latest compiled soil-limitations block. Sheet View uses it to refresh an
   // already-placed soil block so sheet text never lags the current report.
@@ -1759,6 +2086,9 @@ const AppContent = () => {
     scale_and_sheet_metadata: true,
     legend_symbol_consistency: true,
     revision_block: true,
+    zoning_table_and_dimensional_compliance: false,
+    site_location_map: false,
+    impervious_coverage_chart: false,
   };
   const [standardsComplianceControlFile, setStandardsComplianceControlFile] = useState<SessionFile | null>(null);
   const [standardsComplianceSubjectFile, setStandardsComplianceSubjectFile] = useState<SessionFile | null>(null);
@@ -1798,6 +2128,9 @@ const AppContent = () => {
   const [parcelLabels, setParcelLabels] = useState<ParcelLabel[]>([]);
   // FEMA flood-zone / SSURGO soil-map-unit centroid annotations.
   const [areaLabels, setAreaLabels] = useState<MapAreaLabel[]>([]);
+  // Area labels (soil/flood MTEXT callouts) live in App state; register them so
+  // undoing a soil/flood fetch removes the labels along with the hatches.
+  useHistorySlice('areaLabels', areaLabels, setAreaLabels);
   // One-shot guards so loading a saved session keeps its hatches (including
   // manual per-hatch edits) instead of immediately rebuilding from areas.
   const skipFloodAreaRebuildRef = useRef(false);
@@ -1812,6 +2145,63 @@ const AppContent = () => {
   // Text lives in App state, so opt it into the canvas undo stack. This is
   // required for per-item Redline rollback and the batch undo label.
   useHistorySlice('textAnnotations', textAnnotations, setTextAnnotations);
+
+  // Station labels and the deed/owner-name annotations are dragged directly on
+  // the canvas but live outside CanvasStateContext (stationing in settings, the
+  // names on deedFile). Expose only the draggable layout fields as history
+  // slices so those drags undo cleanly without making every settings edit —
+  // theme, scales, precision — an undo step.
+  const stationingLabelLayout = useMemo(
+    () => ({
+      labelOffsetPxByBaseline: settings.stationing?.labelOffsetPxByBaseline ?? null,
+      labelRotationByBaseline: settings.stationing?.labelRotationByBaseline ?? null,
+    }),
+    [settings.stationing?.labelOffsetPxByBaseline, settings.stationing?.labelRotationByBaseline],
+  );
+  const applyStationingLabelLayout = useCallback<React.Dispatch<React.SetStateAction<typeof stationingLabelLayout>>>((action) => {
+    setSettings(prev => {
+      const current = {
+        labelOffsetPxByBaseline: prev.stationing?.labelOffsetPxByBaseline ?? null,
+        labelRotationByBaseline: prev.stationing?.labelRotationByBaseline ?? null,
+      };
+      const patch = typeof action === 'function' ? action(current) : action;
+      const nextStationing = { ...prev.stationing };
+      if (patch.labelOffsetPxByBaseline) nextStationing.labelOffsetPxByBaseline = patch.labelOffsetPxByBaseline;
+      else delete nextStationing.labelOffsetPxByBaseline;
+      if (patch.labelRotationByBaseline) nextStationing.labelRotationByBaseline = patch.labelRotationByBaseline;
+      else delete nextStationing.labelRotationByBaseline;
+      return { ...prev, stationing: nextStationing };
+    });
+  }, [setSettings]);
+  useHistorySlice('stationingLabels', stationingLabelLayout, applyStationingLabelLayout);
+
+  const deedLabelOffsets = useMemo(
+    () => ({
+      deedMetadataOffset: deedFile?.deedMetadataOffset ?? null,
+      ownerNameOffset: deedFile?.ownerNameOffset ?? null,
+    }),
+    [deedFile?.deedMetadataOffset, deedFile?.ownerNameOffset],
+  );
+  // setDeedFile takes a value (not an updater), so keep the latest deed in a
+  // ref and build the next file from it when history restores this slice.
+  const deedFileRef = useRef(deedFile);
+  deedFileRef.current = deedFile;
+  const applyDeedLabelOffsets = useCallback<React.Dispatch<React.SetStateAction<typeof deedLabelOffsets>>>((action) => {
+    const prev = deedFileRef.current;
+    if (!prev) return;
+    const current = {
+      deedMetadataOffset: prev.deedMetadataOffset ?? null,
+      ownerNameOffset: prev.ownerNameOffset ?? null,
+    };
+    const patch = typeof action === 'function' ? action(current) : action;
+    const next = { ...prev };
+    if (patch.deedMetadataOffset) next.deedMetadataOffset = patch.deedMetadataOffset;
+    else delete next.deedMetadataOffset;
+    if (patch.ownerNameOffset) next.ownerNameOffset = patch.ownerNameOffset;
+    else delete next.ownerNameOffset;
+    setDeedFile(next);
+  }, [setDeedFile]);
+  useHistorySlice('deedLabelOffsets', deedLabelOffsets, applyDeedLabelOffsets);
 
   // Read-only redline review layer. Ghosts are derived from unapplied items and
   // never enter canvas geometry, exports, or the session's entity arrays.
@@ -1968,6 +2358,23 @@ const AppContent = () => {
     requestToolShelfTab(panelId);
     setIsToolShelfVisible(true);
   }, [requestToolShelfTab, setIsToolShelfVisible]);
+  /** Last panel that asked for the user's attention; the chip flashes on this token. */
+  const [toolShelfPanelAlert, setToolShelfPanelAlert] = useState<{ panelId: string; token: number } | null>(null);
+  /** Open/roll the shelf, select the panel, and flash its chip. */
+  const alertToolShelfPanel = useCallback((panelId: string) => {
+    openToolShelfPanel(panelId);
+    setToolShelfPanelAlert(previous => ({ panelId, token: (previous?.token ?? 0) + 1 }));
+  }, [openToolShelfPanel]);
+  // Integration point for workflows and agents that are not inside this React
+  // tree (for example, a CACP response that wants to point at a panel).
+  useEffect(() => {
+    const handlePanelAlert = (event: Event) => {
+      const panelId = (event as CustomEvent<{ panelId?: unknown }>).detail?.panelId;
+      if (typeof panelId === 'string' && panelId.trim()) alertToolShelfPanel(panelId.trim());
+    };
+    window.addEventListener('landsurv:panel-alert', handlePanelAlert as EventListener);
+    return () => window.removeEventListener('landsurv:panel-alert', handlePanelAlert as EventListener);
+  }, [alertToolShelfPanel]);
   /** The shelf owns the canvas right edge only while the canvas workspace is visible. */
   const showToolShelf =
     activeVisualPanel === 'canvas' && isToolShelfVisible && !isInitialScreen && !showWelcome;
@@ -1981,8 +2388,7 @@ const AppContent = () => {
   }, []);
   /** Whether the Boundary Dialog is minimized when docked in chat. Defaults to false (visible by default). */
   const [isBoundaryDialogMinimized, setIsBoundaryDialogMinimized] = useState<boolean>(false);
-  /** Unified tri-state docking state for agent tool dialogs. Defaults to the tool shelf. */
-  const [toolDockModes, setToolDockModes] = useState<Record<string, DockMode>>({
+  const DEFAULT_TOOL_DOCK_MODES: Record<string, DockMode> = {
     cogo: 'toolshelf',
     shrinkwrap: 'toolshelf',
     inclusion: 'toolshelf',
@@ -2002,8 +2408,10 @@ const AppContent = () => {
     gpsStakeout: 'toolshelf',
     gnss: 'toolshelf',
     drone: 'toolshelf',
-    'a2ui-decision-inspector': 'floating',
-  });
+    'a2ui-decision-inspector': 'toolshelf',
+  };
+  /** Unified tri-state docking state for agent tool dialogs. Defaults to the tool shelf. */
+  const [toolDockModes, setToolDockModes] = useState<Record<string, DockMode>>(() => ({ ...DEFAULT_TOOL_DOCK_MODES }));
   const getToolDockMode = useCallback(
     (key: string): DockMode => toolDockModes[key] ?? 'toolshelf',
     [toolDockModes],
@@ -2054,6 +2462,19 @@ const AppContent = () => {
     if (mode === 'floating') setIsChatPanelVisible(false);
     if (mode === 'chat') setAgentChatOpenSignal(n => n + 1);
   }, [setIsChatPanelVisible, setIsToolShelfVisible]);
+  // The Decision 1 Inspector docks in the Toolshelf by default. When it is
+  // switched on, bring its shelf tab forward so enabling it is visible; a
+  // Floating or Chat placement the user chose later always wins.
+  const decisionInspectorWasEnabledRef = useRef(false);
+  useEffect(() => {
+    const enabled = settings.debugA2UIDecisionInspector === true;
+    const becameEnabled = enabled && !decisionInspectorWasEnabledRef.current;
+    decisionInspectorWasEnabledRef.current = enabled;
+    if (!becameEnabled) return;
+    if ((toolDockModes['a2ui-decision-inspector'] ?? 'toolshelf') !== 'toolshelf') return;
+    requestToolShelfTab('a2ui-decision-inspector');
+    setIsToolShelfVisible(true);
+  }, [requestToolShelfTab, setIsToolShelfVisible, settings.debugA2UIDecisionInspector, toolDockModes]);
   const toggleToolDock = useCallback((key: string, nextDocked?: boolean) => {
     const current = toolDockModes[key] ?? 'toolshelf';
     const target: DockMode = nextDocked === undefined
@@ -2107,6 +2528,21 @@ const AppContent = () => {
     const key = `${payload.agent}:${payload.widgetType}`;
     handleSetA2UIDockMode(message, floatingA2UIKey === key ? 'chat' : 'floating');
   }, [floatingA2UIKey, handleSetA2UIDockMode]);
+  const handleDismissA2UISurface = useCallback((payload: A2UIPayload) => {
+    if (payload.kind === 'point-efficiency-prompt') setPointEfficiencyPrompt(null);
+    const key = `${payload.agent}:${payload.widgetType}`;
+    setStandaloneA2UIMessage(current =>
+      current?.a2ui && `${current.a2ui.agent}:${current.a2ui.widgetType}` === key ? null : current,
+    );
+    setDockedA2UIKey(current => (current === key ? null : current));
+    setDockedA2UIFallback(current =>
+      current?.a2ui && `${current.a2ui.agent}:${current.a2ui.widgetType}` === key ? null : current,
+    );
+    setFloatingA2UIKey(current => (current === key ? null : current));
+    setFloatingA2UIFallback(current =>
+      current?.a2ui && `${current.a2ui.agent}:${current.a2ui.widgetType}` === key ? null : current,
+    );
+  }, []);
   const handleReturnA2UIToChat = useCallback(() => {
     setDockedA2UIKey(null);
     setFloatingA2UIKey(null);
@@ -2124,11 +2560,6 @@ const AppContent = () => {
    *  newly-computed tracts can be auto-selected and so the canvas can render the
    *  active file in a distinct color (blue) vs inactive (amber). */
   const [activeBoundaryFileId, setActiveBoundaryFileId] = useState<string>('');
-  /** When true, the BFOverlay bearing labels for the active boundary use the
-   *  rotated (as-drawn) bearing instead of the original deed bearing. Toggled
-   *  from BoundaryEditor and only meaningful when the active file has a
-   *  non-zero rotationDeg. */
-  const [showRotatedBearings, setShowRotatedBearings] = useState<boolean>(false);
   /** Lightweight document-level summary produced immediately after deed upload
    *  by the cheap `summarizeDeed()` pass. Drives the "Pending Tracts" list in
    *  the DeedSummaryPanel � each entry gets a per-tract Compute Preview button
@@ -2143,6 +2574,18 @@ const AppContent = () => {
   /** Set of summary `tractId`s whose DEED_READER parse is currently in flight,
    *  so the panel can disable the button + show a spinner. */
   const [computingTractIds, setComputingTractIds] = useState<Set<string>>(new Set());
+  /** Deed parse speed chosen right on the Deed Summary card. Persisted per
+   *  browser; geminiService reads it when it builds the DEED_READER chat. */
+  const [deedProcessingTuning, setDeedProcessingTuningState] = useState<DeedProcessingTuning>(
+    () => getEffectiveDeedProcessingTuning(),
+  );
+  const handleDeedProcessingTuningChange = useCallback((patch: Partial<DeedProcessingTuning>) => {
+    const next = setDeedProcessingTuning(patch);
+    setDeedProcessingTuningState(next);
+    // Drop the current deed chat so the next parse is built with the new
+    // model/thinking level instead of reusing the old configuration.
+    setDeedChat(null);
+  }, [setDeedChat]);
   /** TractId of the most-recently-requested per-tract parse � used to tag the
    *  resulting BoundaryFile(s) with `sourceTractId` so the summary panel can
    *  mark that row as ? computed. Cleared after the next BF batch arrives. */
@@ -2236,9 +2679,51 @@ const AppContent = () => {
   const [isBoundaryAlignmentOpen, setIsBoundaryAlignmentOpen] = useState(false);
   const [boundaryAlignmentDockMode, setBoundaryAlignmentDockMode] = useState<'floating' | 'toolshelf'>('floating');
 
-  // Floating Data Visibility panel (canvas toolbar Layers button)
-  const [dataVisibilityPos, setDataVisibilityPos] = useState<{ x: number; y: number } | null>(null);
-  const dataVisibilityDragState = React.useRef<{ dragging: boolean; startX: number; startY: number; startPosX: number; startPosY: number }>({ dragging: false, startX: 0, startY: 0, startPosX: 0, startPosY: 0 });
+  // Data Visibility is a first-class A2UI surface. It opens in the tool shelf by
+  // default and shares the Floating / Chat / Toolshelf placement contract with
+  // the other workspace tools (canvas toolbar Layers button).
+  const [dataVisibilityDockMode, setDataVisibilityDockMode] = useState<DockMode>('toolshelf');
+  const openDataVisibilityPanel = useCallback(() => {
+    setDataVisibilityDockMode('toolshelf');
+    setIsLayerPanelOpen(true);
+    openToolShelfPanel('layer-manager');
+  }, [openToolShelfPanel, setIsLayerPanelOpen]);
+  const closeDataVisibilityPanel = useCallback(() => {
+    setIsLayerPanelOpen(false);
+    setOpenToolShelfPanelIds(previous => previous.filter(id => id !== 'layer-manager'));
+  }, [setIsLayerPanelOpen]);
+  const handleDataVisibilityDockModeChange = useCallback((mode: DockMode) => {
+    setDataVisibilityDockMode(mode);
+    if (mode === 'toolshelf') {
+      setIsLayerPanelOpen(true);
+      openToolShelfPanel('layer-manager');
+      return;
+    }
+    // Only one home at a time: leaving the shelf closes its tab.
+    setOpenToolShelfPanelIds(previous => previous.filter(id => id !== 'layer-manager'));
+    if (mode === 'chat') {
+      setIsLayerPanelOpen(false);
+      setAgentChatOpenSignal(signal => signal + 1);
+      return;
+    }
+    setIsLayerPanelOpen(true);
+    setIsChatPanelVisible(false);
+  }, [openToolShelfPanel, setAgentChatOpenSignal, setIsChatPanelVisible, setIsLayerPanelOpen]);
+  // The canvas Layers button lights up whenever Data Visibility has a visible
+  // home: its tool-shelf tab (with the shelf open) or its floating window.
+  const isDataVisibilityOpen =
+    (isToolShelfVisible && openToolShelfPanelIds.includes('layer-manager')) ||
+    (dataVisibilityDockMode === 'floating' && isLayerPanelOpen);
+  const toggleDataVisibilityPanel = useCallback(() => {
+    if (isDataVisibilityOpen) closeDataVisibilityPanel();
+    else openDataVisibilityPanel();
+  }, [closeDataVisibilityPanel, isDataVisibilityOpen, openDataVisibilityPanel]);
+  // Closing the shelf tab closes the surface, so the toolbar button stays honest.
+  useEffect(() => {
+    if (!isLayerPanelOpen || dataVisibilityDockMode !== 'toolshelf') return;
+    if (openToolShelfPanelIds.includes('layer-manager')) return;
+    setIsLayerPanelOpen(false);
+  }, [dataVisibilityDockMode, isLayerPanelOpen, openToolShelfPanelIds, setIsLayerPanelOpen]);
 
   // Active drawing layer � used when manually drawing polylines
   const [activeDrawingLayer, setActiveDrawingLayer] = useState<string>('');
@@ -2251,6 +2736,28 @@ const AppContent = () => {
   // Hatches live in App state rather than CanvasStateContext; register them so
   // add/edit/delete participate in the same automatic undo/redo stack.
   useHistorySlice('hatches', hatches, setHatches);
+
+  // Calc take-offs own generated CAD hatches: keep the pattern, colour,
+  // boundary, and show/hide state in step with the Calc that produced them.
+  const calcHatchSourceCalcs = useSyncExternalStore(
+    calcStore.subscribe,
+    () => calcStore.getSnapshot().calcs,
+    () => calcStore.getSnapshot().calcs,
+  );
+  // Calcs are authored through the module store, so register them as an
+  // external history slice to make hatch-style edits undoable.
+  const applyCalcHistory = useCallback<React.Dispatch<React.SetStateAction<CalcObject[]>>>((action) => {
+    const current = calcStore.getSnapshot().calcs;
+    const next = typeof action === 'function'
+      ? (action as (previous: CalcObject[]) => CalcObject[])(current)
+      : action;
+    calcStore.replaceCalcs(next);
+  }, []);
+  useHistorySlice('calcs', calcHatchSourceCalcs, applyCalcHistory);
+  useEffect(() => {
+    const generated = buildCalcHatches(calcHatchSourceCalcs);
+    setHatches(previous => reconcileCalcHatches(previous, generated));
+  }, [calcHatchSourceCalcs]);
 
   // Imported image / PDF plan underlays (anchor-aligned rasters beneath linework)
   const [rasterUnderlays, setRasterUnderlays] = useState<RasterUnderlay[]>([]);
@@ -2298,25 +2805,48 @@ const AppContent = () => {
   // Parcel auto-grounding is best-effort. Cache failures per cluster so a draw
   // turn does not hammer an unavailable county service on every message.
   const autoParcelGroundingRef = useRef<{ key: string; ok: boolean; at: number } | null>(null);
-  // Synthesis QA (Gimbal Vision pass 2) — last post-draft verification report.
+  // Synthesis QA (Visual QA pass 2) — last post-draft verification report.
   const [synthesisQa, setSynthesisQa] = useState<SynthesisQaReport | null>(null);
   // Desktop agent rail collapse state. When the menu is closed, the workspace
   // Back/Home controls slide out into the canvas header bar.
   const [isAgentSidebarCollapsed, setIsAgentSidebarCollapsed] = useState(true);
+  // An expanded command drawer is the active workspace surface; it must paint
+  // above the agent rail instead of being clipped under it.
+  const [isCommandDockExpanded, setIsCommandDockExpanded] = useState(false);
+  // Layout effect so the listener is already attached when the command bar's
+  // passive effects announce the drawer state on first mount.
+  useLayoutEffect(() => {
+    const handleCommandDockLayout = (event: Event) => {
+      const detail = (event as CustomEvent<{ expanded?: boolean }>).detail;
+      setIsCommandDockExpanded(Boolean(detail?.expanded));
+    };
+    window.addEventListener(COMMAND_DOCK_LAYOUT_EVENT, handleCommandDockLayout);
+    return () => window.removeEventListener(COMMAND_DOCK_LAYOUT_EVENT, handleCommandDockLayout);
+  }, []);
   const headerWorkspaceNavVisible = !isDesktop || isAgentSidebarCollapsed;
   const [isVisionScanning, setIsVisionScanning] = useState(false);
   // Gimbal access nudge: when true the chat Quick Thought offers the full A2UI
   // panel. It is raised when a load/scan produces something to review and
   // cleared only when the user dismisses the nudge.
-  const [showVisionHUD, setShowVisionHUD] = useState(false);
+  // The Visual QA quick thought is the persistent home for the on-demand
+  // Refine pass / AI Redraft tools, so it starts available when the Civil
+  // Drafter is active instead of waiting for the first automatic frame.
+  const [showVisionHUD, setShowVisionHUD] = useState(true);
   const [showAutoDraftPanel, setShowAutoDraftPanel] = useState(false);
   const [isHeaderZoomMenuOpen, setIsHeaderZoomMenuOpen] = useState(false);
   const [isHeaderZoomToPointOpen, setIsHeaderZoomToPointOpen] = useState(false);
-  // Canvas address lookup: geocode a US address and zoom the canvas to it.
+  // Canvas address lookup: geocode an address (worldwide) and zoom the canvas to it.
   const [isAddressLookupOpen, setIsAddressLookupOpen] = useState(false);
   const [addressLookupQuery, setAddressLookupQuery] = useState('');
   const [addressLookupError, setAddressLookupError] = useState<string | null>(null);
   const [isAddressLookupLoading, setIsAddressLookupLoading] = useState(false);
+  const [addressLookupSuggestions, setAddressLookupSuggestions] = useState<Array<{ lon: number; lat: number; label: string }>>([]);
+  const [addressLookupSuggestionIndex, setAddressLookupSuggestionIndex] = useState(-1);
+  const addressLookupRequestRef = useRef(0);
+  const [addressLookupBubble, setAddressLookupBubble] = useState<{
+    label: string;
+    bbox: [number, number, number, number];
+  } | null>(null);
   const [isHeaderFindPointsOpen, setIsHeaderFindPointsOpen] = useState(false);
   const [headerZoomPointNumber, setHeaderZoomPointNumber] = useState('');
   const [headerFindPointsQuery, setHeaderFindPointsQuery] = useState('');
@@ -2341,7 +2871,7 @@ const AppContent = () => {
   // the exact defects the reviewer found (the cross-turn half of multi-take).
   const lastRoadTakeReviewRef = useRef<RoadTakeReport | null>(null);
   const lastGimbalInspectionRef = useRef<GimbalRoadInspection | null>(null);
-  // Latest take report shown in the Gimbal Vision HUD.
+  // Latest take report shown in the Visual QA HUD.
   const [roadTakeReview, setRoadTakeReview] = useState<RoadTakeReport | null>(null);
   // First-pass mathematical road model handed to the redraw, and the second
   // gimbal inspection that checks the redraw against it.
@@ -2352,6 +2882,9 @@ const AppContent = () => {
   const [gimbalDraftSurvey, setGimbalDraftSurvey] = useState<VisionSurvey | null>(null);
   const [gimbalTargetSurvey, setGimbalTargetSurvey] = useState<VisionSurvey | null>(null);
   const [isGimbalInspecting, setIsGimbalInspecting] = useState(false);
+  const fetchGoogleMapSanityCheckRef = useRef<
+    ((pts: ReadonlyArray<SurveyPoint>, drawn: ReadonlyArray<SurveyLine>) => Promise<{ base64: string; mimeType: string; dataUrl: string } | null>) | null
+  >(null);
   // Full 8-turn road acceptance run (HUD scorecard + defect pins) and its
   // persisted audit history (last 20 runs).
   const [roadAcceptance, setRoadAcceptance] = useState<RoadAcceptanceResult<SurveyLine> | null>(null);
@@ -2426,6 +2959,11 @@ const AppContent = () => {
   // County parcel (tax-boundary) GIS fetch state � Boundary Agent feature.
   const [isFetchingParcels, setIsFetchingParcels] = useState(false);
   const [lastFetchedParcels, setLastFetchedParcels] = useState<import('./services/parcelGisService.ts').ParcelFeatureSummary[]>([]);
+  const [parcelRecords, setParcelRecords] = useState<Parcel[]>([]);
+  // Parcel Data report selection, spotlighted on the canvas map.
+  const [focusedParcel, setFocusedParcel] = useState<Parcel | null>(null);
+  // Arms the canvas so a click inside a parcel opens its data sheet.
+  const [isParcelPickMode, setIsParcelPickMode] = useState(false);
   const [lastParcelEnrichment, setLastParcelEnrichment] = useState<import('./services/parcelGisService.ts').ParcelEnrichmentSummary | null>(null);
   const [isParcelPanelVisible, setIsParcelPanelVisible] = useState(false);
   const [parcelDockMode, setParcelDockMode] = useState<DockMode>('toolshelf');
@@ -2446,7 +2984,7 @@ const AppContent = () => {
   // OLD: const goToHighlight = useCallback(...);
 
 
-  const canvas2dRef = useRef<DrawingCanvasHandles>(null);
+  const canvas2dRef = useRef<DrawingCanvasHandles | null>(null);
   /** The mounted terminal publishes its deterministic command runner here so
    *  A2UI help/menu links execute exactly like typed commands. */
   const canvasCommandRunnerRef = useRef<((raw: string) => void) | null>(null);
@@ -2456,6 +2994,51 @@ const AppContent = () => {
   const runCanvasCommand = useCallback((raw: string) => {
     canvasCommandRunnerRef.current?.(raw);
   }, []);
+
+  /** Parcel Data selection: spotlight the record and, when requested, frame it. */
+  const handleParcelFocus = useCallback((parcel: Parcel | null, options?: { zoom?: boolean }) => {
+    setFocusedParcel(parcel);
+    if (!options?.zoom) return;
+    let minE = Infinity;
+    let maxE = -Infinity;
+    let minN = Infinity;
+    let maxN = -Infinity;
+    for (const ring of parcel?.boundary?.rings ?? []) {
+      for (const vertex of ring.vertices) {
+        if (!Number.isFinite(vertex.x) || !Number.isFinite(vertex.y)) continue;
+        minE = Math.min(minE, vertex.x);
+        maxE = Math.max(maxE, vertex.x);
+        minN = Math.min(minN, vertex.y);
+        maxN = Math.max(maxN, vertex.y);
+      }
+    }
+    if (!Number.isFinite(minE) || !Number.isFinite(minN)) return;
+    canvas2dRef.current?.zoomToBbox(minE, maxE, minN, maxN, 0.35);
+  }, []);
+
+  /** Canvas parcel-line selection: focus the matching record in Parcel Data. */
+  const handleCanvasParcelSelection = useCallback((parcelId: string) => {
+    const match = parcelRecords.find(parcel => parcel.parcelId === parcelId);
+    if (match) setFocusedParcel(match);
+  }, [parcelRecords]);
+
+  /** Canvas parcel pick: open the data sheet and spotlight the parcel under the click. */
+  const handleCanvasParcelPick = useCallback((world: { easting: number; northing: number }) => {
+    const parcel = parcelContainingPoint(parcelRecords, { x: world.easting, y: world.northing });
+    if (!parcel) return;
+    setFocusedParcel(parcel);
+    openToolShelfPanel('parcel-data');
+  }, [parcelRecords, openToolShelfPanel]);
+
+  // Escape leaves the canvas parcel picker without changing the viewport.
+  useEffect(() => {
+    if (!isParcelPickMode) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setIsParcelPickMode(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isParcelPickMode]);
 
   const handleAddRasterUnderlay = useCallback((asset: RasterAsset) => {
     const viewport = canvas2dRef.current?.getViewportBboxWorld?.();
@@ -2601,17 +3184,15 @@ const AppContent = () => {
   const ENABLED_BUILTIN_STORAGE_KEY = 'landsurv.enabledBuiltinSymbolIds.v1';
   const [enabledBuiltinSymbolIds, setEnabledBuiltinSymbolIds] = useState<Set<string>>(() => {
     try {
-      const raw = localStorage.getItem(ENABLED_BUILTIN_STORAGE_KEY);
-      if (!raw) return new Set();
-      const arr = JSON.parse(raw);
-      return Array.isArray(arr) ? new Set(arr.filter((s): s is string => typeof s === 'string')) : new Set();
+      localStorage.removeItem(ENABLED_BUILTIN_STORAGE_KEY);
     } catch {
       return new Set();
     }
+    return new Set();
   });
   useEffect(() => {
     try {
-      localStorage.setItem(ENABLED_BUILTIN_STORAGE_KEY, JSON.stringify([...enabledBuiltinSymbolIds]));
+      localStorage.removeItem(ENABLED_BUILTIN_STORAGE_KEY);
     } catch { /* quota / privacy mode � ignore */ }
   }, [enabledBuiltinSymbolIds]);
 
@@ -2729,10 +3310,19 @@ const AppContent = () => {
   const [isSteepSlopePanelVisible, setIsSteepSlopePanelVisible] = useState<boolean>(false);
   const [isSteepSlopePanelMinimized, setIsSteepSlopePanelMinimized] = useState<boolean>(false);
   const [tinSurfaces, setTinSurfaces] = useState<TinSurface[]>([]);
+  useHistorySlice('tinSurfaces', tinSurfaces, setTinSurfaces);
+  const [isLandXmlImportOpen, setIsLandXmlImportOpen] = useState(false);
   const [showRawReplay, setShowRawReplay] = useState(false);
-  // First upload offers points vs. replay in Quick Thought. Keeping the file
-  // loaded but the replay closed lets the points be used first.
-  const [rawIntakeOpen, setRawIntakeOpen] = useState(false);
+  const [rawReplayRequestedTab, setRawReplayRequestedTab] = useState<{ tab: RawReplayToolTab; nonce: number } | null>(null);
+  // Live 2D canvas replay view. Follow the active shot and start with project
+  // surfaces hidden so the progressive survey trace reads clearly; both are
+  // user-toggleable below the scene.
+  const [rawCanvasFollow, setRawCanvasFollow] = useState(true);
+  const [rawCanvasShowSurface, setRawCanvasShowSurface] = useState(false);
+  const [rawCanvasShowSurfaceLines, setRawCanvasShowSurfaceLines] = useState(false);
+  // Horizontal center of the visible 2D pane (0.5 in canvas-only, right of the
+  // divider in split view). RawReplayCanvas reports it as the divider moves.
+  const [rawCanvasCenterFraction, setRawCanvasCenterFraction] = useState(0.79);
   const [showProject3D, setShowProject3D] = useState(false);
   const [isAutoDraftTinHidden, setIsAutoDraftTinHidden] = useState<boolean>(false);
   const [isImportingTin, setIsImportingTin] = useState(false);
@@ -2740,6 +3330,14 @@ const AppContent = () => {
   const [tinImportStatus, setTinImportStatus] = useState<string | null>(null);
   const [creatingTinGenerationId, setCreatingTinGenerationId] = useState<string | null>(null);
   const [recentlyCreatedTinGenerationId, setRecentlyCreatedTinGenerationId] = useState<string | null>(null);
+  // A contour-built surface must be contained to one closed boundary. When the
+  // drawing has more than one, the choice is staged here before any mesh is built.
+  const [tinBoundaryPrompt, setTinBoundaryPrompt] = useState<{
+    generationId: string;
+    generationName: string;
+    choices: TinBoundaryChoice[];
+    selectedId: string;
+  } | null>(null);
   // Multi-generation contour objects (v26.05.19.3) � each ContourGeneration stores
   // IsoPaths (mathematical representation) + settings for auto-regen and blend.
   const [contourGenerations, setContourGenerations] = useState<ContourGeneration[]>([]);
@@ -2846,11 +3444,65 @@ const AppContent = () => {
   // it unchanged; the active AOI simply outranks the active inclusion.
   const [aoiBoundaries, setAoiBoundaries] = useState<AoiBoundary[]>([]);
   const [activeAoiBoundaryId, setActiveAoiBoundaryId] = useState<string | null>(null);
+  // Small north-up wireframes for the AOI surface. Coordinates are normalized
+  // into a 0..1 square so the thumbnail needs no projection code.
+  const aoiFootprints = useMemo<Record<string, Array<[[number, number], [number, number]]>>>(() => {
+    if (aoiBoundaries.length === 0) return {};
+    const lookup = createSurveyPointLookup(points);
+    const linesByPolyline = new Map<string, SurveyLine[]>();
+    for (const line of lines) {
+      if (!line.polylineId) continue;
+      const bucket = linesByPolyline.get(line.polylineId);
+      if (bucket) bucket.push(line);
+      else linesByPolyline.set(line.polylineId, [line]);
+    }
+    const footprints: Record<string, Array<[[number, number], [number, number]]>> = {};
+    for (const aoi of aoiBoundaries) {
+      const aoiLines = linesByPolyline.get(aoi.polylineId);
+      if (!aoiLines || aoiLines.length === 0) continue;
+      const segments: Array<[[number, number], [number, number]]> = [];
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      for (const line of aoiLines) {
+        const from = resolveLineEndpoint(line, 'from', lookup);
+        const to = resolveLineEndpoint(line, 'to', lookup);
+        if (!from || !to) continue;
+        segments.push([[from.x, from.y], [to.x, to.y]]);
+        minX = Math.min(minX, from.x, to.x);
+        maxX = Math.max(maxX, from.x, to.x);
+        minY = Math.min(minY, from.y, to.y);
+        maxY = Math.max(maxY, from.y, to.y);
+      }
+      if (segments.length === 0) continue;
+      const width = Math.max(maxX - minX, 1e-9);
+      const height = Math.max(maxY - minY, 1e-9);
+      const scale = 1 / Math.max(width, height);
+      const offsetX = (1 - width * scale) / 2;
+      const offsetY = (1 - height * scale) / 2;
+      footprints[aoi.id] = segments.map(([a, b]): [[number, number], [number, number]] => [
+        [offsetX + (a[0] - minX) * scale, offsetY + (a[1] - minY) * scale],
+        [offsetX + (b[0] - minX) * scale, offsetY + (b[1] - minY) * scale],
+      ]);
+    }
+    return footprints;
+  }, [aoiBoundaries, lines, points]);
+  // Enclosed area per AOI, in square feet like every other area tool.
+  const aoiAreas = useMemo<Record<string, number>>(() => {
+    if (aoiBoundaries.length === 0) return {};
+    const areas: Record<string, number> = {};
+    for (const aoi of aoiBoundaries) {
+      const area = inclusionAreaProjected(resolveInclusionSegments(lines, points, aoi.polylineId));
+      if (area > 0) areas[aoi.id] = area;
+    }
+    return areas;
+  }, [aoiBoundaries, lines, points]);
   const activeAoiBoundaryRef = useRef<AoiBoundary | null>(null);
   // Ref mirror so existing useCallback handlers (Contour / Flood / Parcel) can
   // narrow `type:'inclusion'` lines to the active clip boundary without forcing
   // all those callbacks to re-create when the active boundary changes.
   const activeInclusionBoundaryRef = useRef<InclusionBoundary | null>(null);
+  // A boundary picked in the chat question is remembered through the
+  // inside/outside follow-up so the next message does not re-ask which one.
+  const pendingContourBoundaryRef = useRef<{ choice: ContourBoundaryChoice; at: number } | null>(null);
   useEffect(() => {
     const activeAoi = aoiBoundaries.find(b => b.id === activeAoiBoundaryId) || null;
     const activeInclusion = inclusionBoundaries.find(b => b.id === activeInclusionBoundaryId) || null;
@@ -2863,31 +3515,40 @@ const AppContent = () => {
   const activeAoiBounds = useMemo(() => {
     const active = aoiBoundaries.find(b => b.id === activeAoiBoundaryId);
     if (!active) return null;
-    const pointMap = new Map(points.map(p => [p.pointNumber, p]));
-    let minE = Infinity, maxE = -Infinity, minN = Infinity, maxN = -Infinity;
-    let found = false;
-    for (const line of lines) {
-      if (line.type !== 'inclusion' || line.polylineId !== active.polylineId || line.hidden) continue;
-      const from = line.fromPt ?? (pointMap.has(line.from)
-        ? { x: pointMap.get(line.from)!.easting, y: pointMap.get(line.from)!.northing }
-        : null);
-      const to = line.toPt ?? (pointMap.has(line.to)
-        ? { x: pointMap.get(line.to)!.easting, y: pointMap.get(line.to)!.northing }
-        : null);
-      for (const c of [from, to]) {
-        if (!c || !Number.isFinite(c.x) || !Number.isFinite(c.y)) continue;
-        minE = Math.min(minE, c.x); maxE = Math.max(maxE, c.x);
-        minN = Math.min(minN, c.y); maxN = Math.max(maxN, c.y);
-        found = true;
-      }
-    }
-    return found ? { minE, maxE, minN, maxN } : null;
+    const segments = resolveInclusionSegments(
+      lines.filter(line => !line.hidden),
+      points,
+      active.polylineId,
+    );
+    const bounds = inclusionBoundsProjected(segments);
+    return bounds
+      ? { minE: bounds[0], maxE: bounds[2], minN: bounds[1], maxN: bounds[3] }
+      : null;
   }, [activeAoiBoundaryId, aoiBoundaries, lines, points]);
 
   // Capture closures that run later (Gimbal scans) read the AOI extent from a
   // ref instead of forcing the giant chat callback to re-create on every edit.
   const activeAoiBoundsRef = useRef(activeAoiBounds);
   useEffect(() => { activeAoiBoundsRef.current = activeAoiBounds; }, [activeAoiBounds]);
+
+  // True whenever the session has active agents OR any user-authored/fetched
+  // project data on the canvas, even before an AI agent turn has run.
+  const hasSessionProjectData = Boolean(
+    isSessionActive ||
+    points.length > 0 ||
+    lines.length > 0 ||
+    centerlines.length > 0 ||
+    boundaryFiles.length > 0 ||
+    parcelRecords.length > 0 ||
+    parcelLabels.length > 0 ||
+    hatches.length > 0 ||
+    dimensions.length > 0 ||
+    textAnnotations.length > 0 ||
+    rasterUnderlays.length > 0 ||
+    tinSurfaces.length > 0 ||
+    contourGenerations.length > 0 ||
+    hasAnyFiles(),
+  );
 
   // Compute the review proposal from the same engine Apply uses. This is pure:
   // it never writes to lines or generation state.
@@ -2900,8 +3561,9 @@ const AppContent = () => {
       generationId: contourBlendDraft.generationId,
       boundaryPolylineId: contourBlendDraft.boundaryPolylineId,
       maxJoinDistance: contourBlendDraft.maxJoinDistance,
+      points,
     });
-  }, [contourBlendDraft, contourGenerations, inclusionBoundaries, lines]);
+  }, [contourBlendDraft, contourGenerations, inclusionBoundaries, lines, points]);
 
   // Blend curves are derived from generation paths, so boundary geometry edits
   // must retrigger the blend even when generation metadata is unchanged.
@@ -2920,11 +3582,12 @@ const AppContent = () => {
       contourGenerations,
       inclusionBoundaries,
       contourLineLayersRef.current ?? DEFAULT_CONTOUR_LINE_LAYERS,
+      points,
     );
     if (blended.lines !== linesRef.current) setLines(blended.lines);
     setContourBlendStats(blended.stats);
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [contourGenerations, inclusionBoundaries, inclusionBlendGeometryKey]);
+  }, [contourGenerations, inclusionBoundaries, inclusionBlendGeometryKey, points]);
 
   // Auto-regenerate all ContourGenerations when survey points change (v26.05.19.3).
   // Uses refs to avoid circular deps � only triggered by point set changes.
@@ -3049,7 +3712,49 @@ const AppContent = () => {
   useSubdomainRouting(setPageMode, setLandingContent, landingPageConfig);
 
   // Check for checkout page routing
-  const { isCheckoutPage, page: checkoutPage } = useCheckoutRouting();
+  const { isCheckoutPage, page: checkoutPage, shouldOpenUpgradeDialog } = useCheckoutRouting();
+
+  // Boot intro readiness for boots that skip the welcome card: landing pages,
+  // checkout, sitemap, and direct workspace launches (after any blocking session
+  // restore and replay boot have finished). WelcomeScreen reports its own paint.
+  useEffect(() => {
+    if (pageMode === null) return;
+    if (isSessionLoading) return;
+    const nonWelcomeRoute = pageMode === 'landing' || pageMode === 'xml_sitemap' || isCheckoutPage;
+    if (showWelcome && !nonWelcomeRoute) return;
+    if (mode !== 'live' && !replayReady) return;
+    markAppReadyAfterPaint();
+  }, [pageMode, isSessionLoading, isCheckoutPage, showWelcome, mode, replayReady]);
+
+  // GA4: report in-app screens and informational subdomains as page_views. The
+  // static shell emits one view per hard load; without this every agent/tool or
+  // landing-page change is invisible and "Pages and screens" only shows the
+  // entry document.
+  useEffect(() => {
+    if (pageMode === 'app') {
+      const screen = activeAgent ? String(activeAgent) : 'home';
+      const label = activeAgent ? (agentConfig[activeAgent]?.label ?? screen) : 'Home';
+      trackScreenView(`agent:${screen}`, {
+        title: `${label} · LandSurv.ai`,
+        path: `/app/${screen.toLowerCase().replace(/_/g, '-')}`,
+        contentGroup: 'agent',
+        agent: screen,
+        agent_label: label,
+      });
+      return;
+    }
+
+    if (pageMode === 'landing' && landingContent?.title) {
+      const host = typeof window !== 'undefined' ? window.location.hostname : 'landsurv.ai';
+      trackScreenView(`landing:${host}`, {
+        title: `${landingContent.title} · LandSurv.ai`,
+        path: `/landing/${host}`,
+        contentGroup: 'landing',
+        host,
+        landing_title: landingContent.title,
+      });
+    }
+  }, [activeAgent, pageMode, landingContent]);
 
   // REFACTORING: Use custom hook for usage timer and API key enforcement (Phase 2)
   const { 
@@ -3065,13 +3770,37 @@ const AppContent = () => {
     isInitialized: usageTimerInitialized,
     addCredits,
     unlockWithApiKey,
+    unlockWithSuperUserPassword,
     unlockWithServiceKey,
     resetTimer
   } = useUsageTimer();
 
   const [showApiKeyModal, setShowApiKeyModal] = useState(false);
   const [showUpgradeModal, setShowUpgradeModal] = useState(false);
-  const [showHostCostReminder, setShowHostCostReminder] = useState(false);
+
+  // `/upgrade` and `/purchase` — and the cancel page's "Try Again" — must land on
+  // the plans dialog. The dialog is hidden while the welcome screen is open, so
+  // opening it dismisses the welcome instead of leaving the visitor on a dead end.
+  const openUpgradeModal = useCallback(() => {
+    setShowWelcome(false);
+    setUpgradeModalNotice(null);
+    setShowUpgradeModal(true);
+  }, [setShowWelcome]);
+
+  useEffect(() => {
+    if (!shouldOpenUpgradeDialog) return;
+    openUpgradeModal();
+  }, [shouldOpenUpgradeDialog, openUpgradeModal]);
+  // Server-authoritative plan entitlement. Only used to exempt paid devices from
+  // the Free CAD prompt meter; the workspace itself is not gated on this fetch.
+  const [planEntitlement, setPlanEntitlement] = useState<{
+    planId: 'free' | 'byok' | 'solo_pro' | 'team' | 'legacy_lsai';
+    status: string;
+    currentPeriodEnd: string | null;
+    source?: 'stripe' | 'legacy_key' | 'grandfather' | 'byok_trial' | 'superuser' | 'none';
+    grandfather?: { active: boolean; endsAt: string | null };
+    byokTrial?: { active: boolean; endsAt: string | null };
+  } | null>(null);
   // Free-deed allowance (5 per device, metered by the fingerprint ledger).
   const [deedCreditSnapshot, setDeedCreditSnapshot] = useState<DeedCreditSnapshot | null>(null);
   const [upgradeModalNotice, setUpgradeModalNotice] = useState<{ title: string; message: string } | null>(null);
@@ -3096,6 +3825,7 @@ const AppContent = () => {
   const [apiKeyEntitlements, setApiKeyEntitlements] = useState<{ accessProfile?: 'standard' | 'restricted'; deniedFeatures?: string[]; permissions?: string[] } | null>(null);
   const [claudeSettingsModel, setClaudeSettingsModel] = useState<ClaudeModel | null>(null);
   const [currentKeyDetails, setCurrentKeyDetails] = useState<CurrentKeyDetails | null>(null);
+  const [keyDetailsRefresh, setKeyDetailsRefresh] = useState(0);
 
   const appUserId = useMemo(() => {
     if (typeof window === 'undefined') return 'anonymous';
@@ -3140,9 +3870,89 @@ const AppContent = () => {
     (currentKeyDetails?.keyType === 'LandSurv Enabling Key' && currentKeyDetails?.status !== 'expired')
   );
 
-  // Free-tier time lock: only pauses free users who do not have an active LSAI enabling key.
-  // Free CAD is a drawing trial, so the 4hr on/off cycle never pauses it.
-  const isFreeTierTimeLocked = Boolean(isLocked && !hasLsaiEnablingKey && !isFreeCadActive);
+  // GA4 user-level reporting: the browser id is stable and contains no PII.
+  useEffect(() => {
+    if (!appUserId || appUserId === 'anonymous') return;
+    setAnalyticsUser(appUserId, {
+      access_tier: hasLsaiEnablingKey ? 'enabling_key' : 'free',
+    });
+  }, [appUserId, hasLsaiEnablingKey]);
+
+  useEffect(() => {
+    let cancelled = false;
+    let lastUserId: string | null = null;
+
+    const loadEntitlement = () => {
+      const userId = typeof localStorage !== 'undefined' ? localStorage.getItem('landsurv_user_id') : null;
+      if (!userId) {
+        lastUserId = null;
+        return;
+      }
+      lastUserId = userId;
+      const byokKeyHash = getStoredByokKeyHash();
+      // After a storage wipe the device id is new. If checkout stored the email
+      // on this device (a refused retry does), send it so the plan the customer
+      // still pays for is displayed; the server never re-keys from this hint.
+      const lastPurchasedEmail = typeof localStorage !== 'undefined'
+        ? (localStorage.getItem('landsurv_last_purchased_email') || '').trim().toLowerCase()
+        : '';
+      const emailQuery = lastPurchasedEmail ? `&customerEmail=${encodeURIComponent(lastPurchasedEmail)}` : '';
+      fetch(`/api/billing/entitlements?userId=${encodeURIComponent(userId)}${emailQuery}`, {
+        cache: 'no-store',
+        headers: byokKeyHash ? { 'x-byok-key-hash': byokKeyHash } : undefined,
+      })
+        .then((response) => (response.ok ? response.json() : null))
+        .then((data) => {
+          if (cancelled || !data || lastUserId !== userId) return;
+          setPlanEntitlement({
+            planId: data.planId,
+            status: String(data.status || 'none'),
+            currentPeriodEnd: typeof data.currentPeriodEnd === 'string' ? data.currentPeriodEnd : null,
+            source: typeof data.source === 'string' ? data.source : 'none',
+            grandfather: data.grandfather,
+            byokTrial: data.byokTrial,
+          });
+        })
+        .catch(() => { /* entitlement is a hint; the server still enforces metering */ });
+    };
+
+    loadEntitlement();
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') loadEntitlement();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, []);
+
+  // A paying subscriber must never spend the Free CAD prompt allowance, even
+  // before the rest of the UI has adopted the plan model.
+  const hasActivePaidPlan = Boolean(
+    planEntitlement
+    && ['byok', 'solo_pro', 'team', 'legacy_lsai'].includes(planEntitlement.planId)
+    && planEntitlement.status !== 'past_due'
+  );
+
+  // True whenever the user holds EITHER an LSAI Enabling Key / paid entitlement
+  // OR their own BYOK AI provider key (Google, OpenAI, xAI, Anthropic).
+  // Suppresses all non-keyholder annoyance notifications and timer pauses.
+  const hasActiveUserOrLsaiKey = hasActiveKeyOrEntitlement({
+    isSuperUser,
+    hasLandSurvKey,
+    hasLsaiEnablingKey,
+    hasServiceAccess: hasServiceAccess || hasActivePaidPlan,
+    computeCredits,
+    userApiKey: settings.userApiKey,
+    openaiApiKey: settings.openaiApiKey,
+    xaiApiKey: settings.xaiApiKey,
+    anthropicApiKey: settings.anthropicApiKey,
+  });
+
+  // Free-tier time lock: only pauses keyless non-trial users.
+  // Never locks anyone using their own key, an LSAI key, or Free CAD.
+  const isFreeTierTimeLocked = Boolean(isLocked && !hasActiveUserOrLsaiKey && !isFreeCadActive);
 
   const isServiceEnabled = hasLsaiEnablingKey;
   const isInferenceEnabled = Boolean(
@@ -3241,8 +4051,44 @@ const AppContent = () => {
 
   const [isAccessStatusExpanded, setIsAccessStatusExpanded] = useState(false);
 
+  const formatPlanDate = (value: string | null): string => {
+    if (!value) return '—';
+    const parsed = new Date(value);
+    return Number.isNaN(parsed.getTime())
+      ? '—'
+      : parsed.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
+  };
+
+  /** Plan name + renewal date (D19) once the server reports a paid plan. */
+  const planStatusLabel = useMemo(() => {
+    if (!planEntitlement || planEntitlement.planId === 'free') return null;
+    const daysLeft = (value: string | null | undefined) => {
+      if (!value) return null;
+      const end = new Date(value).getTime();
+      if (Number.isNaN(end)) return null;
+      return Math.max(0, Math.ceil((end - Date.now()) / (24 * 60 * 60 * 1000)));
+    };
+    if (planEntitlement.source === 'grandfather') {
+      const days = daysLeft(planEntitlement.grandfather?.endsAt);
+      return `Business CAD (BYOK) · grandfathered${days !== null ? ` · ${days} days left` : ''}`;
+    }
+    if (planEntitlement.source === 'byok_trial') {
+      const days = daysLeft(planEntitlement.byokTrial?.endsAt);
+      return `Business CAD (BYOK) trial${days !== null ? ` · ${days} days left` : ''}`;
+    }
+    const name = planEntitlement.planId === 'byok'
+      ? 'Business CAD (BYOK)'
+      : planEntitlement.planId === 'legacy_lsai' ? 'Business CAD · legacy key' : 'Business CAD';
+    if (planEntitlement.status === 'past_due') return `${name} · payment failed`;
+    if (planEntitlement.planId === 'team') return `Team · renews ${formatPlanDate(planEntitlement.currentPeriodEnd)}`;
+    if (planEntitlement.planId === 'byok') return `Business CAD (BYOK) · renews ${formatPlanDate(planEntitlement.currentPeriodEnd)}`;
+    if (planEntitlement.planId === 'legacy_lsai') return name;
+    return `Business CAD · renews ${formatPlanDate(planEntitlement.currentPeriodEnd)}`;
+  }, [planEntitlement]);
+
   const activeKeyStatusLabel = useMemo(() => {
     if (isSuperUser) return '👑 SUPERUSER';
+    if (planStatusLabel) return planStatusLabel;
     if (hasServiceAndInference) {
       if (isDemoApiKey(settings.userApiKey) || settings.userApiKey?.startsWith('lsa_')) {
         return '🔑 LandSurv Enabling Key (Active)';
@@ -3250,7 +4096,7 @@ const AppContent = () => {
       return '🟢 Service & Inference Active';
     }
     if (!hasApiKey) {
-      if (computeCredits > 0) return `⚡ Credits: ${computeCredits.toLocaleString()}`;
+      if (computeCredits > 0) return '🟢 Hosted inference active';
       return '⚠️ No API Key';
     }
     if (isDemoApiKey(settings.userApiKey)) {
@@ -3263,24 +4109,35 @@ const AppContent = () => {
       return '? Purchased key';
     }
     return '🔑 Using your API Key';
-  }, [computeCredits, demoKeyInfo, formatDuration, hasApiKey, isSuperUser, settings.userApiKey, hasServiceAndInference]);
+  }, [computeCredits, demoKeyInfo, formatDuration, hasApiKey, isSuperUser, settings.userApiKey, hasServiceAndInference, planStatusLabel]);
 
   const activeKeyStatusDetail = useMemo(() => {
     if (isSuperUser) return 'superuser mode | all access limits bypassed';
+    if (planEntitlement && planEntitlement.planId !== 'free') {
+      if (planEntitlement.status === 'past_due') return 'update your card in Manage billing';
+      if (planEntitlement.planId === 'byok') return 'your API key · no hosted inference';
+      if (planEntitlement.planId === 'team') return 'shared standards coming soon';
+      if (planEntitlement.planId === 'legacy_lsai') return 'continuous access';
+      return 'Unlimited · fair use';
+    }
     if (hasServiceAndInference) {
       return 'service and inference enabled | continuous 24/7 access';
     }
     if (!hasApiKey) {
-      if (computeCredits > 0) return `inference: ${computeCredits.toLocaleString()} hosted units | click to manage`;
-      return 'inference unavailable until a key or hosted units are added';
+      if (computeCredits > 0) return 'inference: hosted balance active | click to manage';
+      return 'inference unavailable until a key or plan is added';
     }
     if (isDemoApiKey(settings.userApiKey)) return 'inference: hosted (purchased key) | click to open Settings';
     return 'inference: your API key | BYOK | click to open Settings';
-  }, [computeCredits, hasApiKey, isSuperUser, settings.userApiKey, hasServiceAndInference]);
+  }, [computeCredits, hasApiKey, isSuperUser, settings.userApiKey, hasServiceAndInference, planEntitlement]);
 
   const activeKeyStatusTone = isSuperUser
     ? 'text-red-400 border-red-500/50'
-    : hasServiceAndInference
+    : planEntitlement?.status === 'past_due'
+      ? 'text-red-400 border-red-500/50'
+      : planEntitlement && planEntitlement.planId !== 'free'
+        ? 'text-emerald-400 border-emerald-500/50'
+        : hasServiceAndInference
       ? 'text-emerald-400 border-emerald-500/50'
       : !hasApiKey
         ? (computeCredits > 0 ? 'text-emerald-300 border-emerald-500/50' : 'text-[#ff9b91] border-[#ff9b91]/50')
@@ -3291,8 +4148,14 @@ const AppContent = () => {
   // The experimental Gemini 3 controls apply when a Gemini 3.x model is active
   // (directly or via Auto high-thinking). Reachable only from context-aware
   // model settings � not surfaced as a chat-header button on any agent.
-  const canConfigureGemini3 = currentModelName.startsWith('gemini-3') || currentModelName.startsWith('gemini-4')
-    || (isAutoRoutingForActive && (autoHighThinkingModel.startsWith('gemini-3') || autoHighThinkingModel.startsWith('gemini-4')));
+  const canConfigureGemini3 = currentModelName.startsWith('gemini-3')
+    || currentModelName.startsWith('gemini-4')
+    || currentModelName === 'gemini-helium'
+    || (isAutoRoutingForActive && (
+      autoHighThinkingModel.startsWith('gemini-3')
+      || autoHighThinkingModel.startsWith('gemini-4')
+      || autoHighThinkingModel === 'gemini-helium'
+    ));
 
   // Never auto-open model controls. Close Gemini controls when they no longer
   // apply; users can open them explicitly from the chat header.
@@ -3436,7 +4299,10 @@ const AppContent = () => {
       next &&
       (next !== AgentType.ROADING_AGENT || isExperimentalAgentEnabled(AgentType.ROADING_AGENT)) &&
       (next !== AgentType.STORMWATER_AGENT || isExperimentalAgentEnabled(AgentType.STORMWATER_AGENT)) &&
-      (next !== AgentType.REDLINE_AGENT || isExperimentalAgentEnabled(AgentType.REDLINE_AGENT))
+      (next !== AgentType.REDLINE_AGENT || isExperimentalAgentEnabled(AgentType.REDLINE_AGENT)) &&
+      (next !== AgentType.GNSS_AGENT || isExperimentalAgentEnabled(AgentType.GNSS_AGENT)) &&
+      (next !== AgentType.DRONE_AGENT || isExperimentalAgentEnabled(AgentType.DRONE_AGENT)) &&
+      (next !== AgentType.AR_AGENT || isExperimentalAgentEnabled(AgentType.AR_AGENT))
     ) {
       setInitializedAgents(prev => new Set(prev).add(next));
       setActiveAgent(next);
@@ -3463,7 +4329,10 @@ const AppContent = () => {
       // the simulation beneath a fresh intake.
       if (isRawReplay) {
         setIsToolShelfVisible(false);
-        if (!rawIntakeOpen) setShowRawReplay(Boolean(rawFile));
+        setShowRawReplay(Boolean(rawFile));
+        // The raw-upload Quick Thought card is the single upload prompt. Drop
+        // the generic opening chips so they cannot offer a second upload path.
+        if (!rawFile) setSuggestedQuestions([]);
       }
       setLsvzChatHistory(prev => {
         if (isRawReplay && !rawFile) {
@@ -3529,7 +4398,7 @@ const AppContent = () => {
         },
       ]);
     }
-  }, [activeAgent, settings.forceAgent, rawFile, rawIntakeOpen, setIsToolShelfVisible]);
+  }, [activeAgent, settings.forceAgent, rawFile, setIsToolShelfVisible]);
 
   // ── CACP agent focus ──────────────────────────────────────────────────────
   // CACP owns the delegation stack for visible agent hand-offs. When an agent
@@ -3540,6 +4409,9 @@ const AppContent = () => {
       if (focus.agent === AgentType.ROADING_AGENT && !isExperimentalAgentEnabled(AgentType.ROADING_AGENT)) return;
       if (focus.agent === AgentType.STORMWATER_AGENT && !isExperimentalAgentEnabled(AgentType.STORMWATER_AGENT)) return;
       if (focus.agent === AgentType.REDLINE_AGENT && !isExperimentalAgentEnabled(AgentType.REDLINE_AGENT)) return;
+      if (focus.agent === AgentType.GNSS_AGENT && !isExperimentalAgentEnabled(AgentType.GNSS_AGENT)) return;
+      if (focus.agent === AgentType.DRONE_AGENT && !isExperimentalAgentEnabled(AgentType.DRONE_AGENT)) return;
+      if (focus.agent === AgentType.AR_AGENT && !isExperimentalAgentEnabled(AgentType.AR_AGENT)) return;
       setInitializedAgents(prev => (prev.has(focus.agent) ? prev : new Set(prev).add(focus.agent)));
       setActiveAgent(focus.agent);
     });
@@ -3609,15 +4481,25 @@ const AppContent = () => {
   const headerHelpRef = useRef<HTMLDivElement | null>(null);
   const headerHelpMenuRef = useRef<HTMLDivElement | null>(null);
   const [headerHelpMenuPos, setHeaderHelpMenuPos] = useState<{ top: number; right: number } | null>(null);
-  const [isMapFlyoutOpen, setIsMapFlyoutOpen] = useState(false);
-  const [mapFlyoutPos, setMapFlyoutPos] = useState<{ top: number; right: number } | null>(null);
-  const mapButtonRef = useRef<HTMLButtonElement | null>(null);
   const [mapImageryStatus, setMapImageryStatus] = useState<MapImageryStatus | null>(null);
+  const [rawReplayMapStatus, setRawReplayMapStatus] = useState<MapImageryStatus | null>(null);
+  const [rawReplaySceneContext, setRawReplaySceneContext] = useState<SceneContextDocument | null>(null);
+  const [rawReplaySceneEnvironment, setRawReplaySceneEnvironment] = useState<RawReplaySceneEnvironmentSnapshot | null>(null);
+  const [mapTileDownloadProgress, setMapTileDownloadProgress] = useState<{ completed: number; total: number; label?: string } | null>(null);
+  const [isDownloadingMapTiles, setIsDownloadingMapTiles] = useState(false);
+  const [selectedMapTile, setSelectedMapTile] = useState<{ key: string; label: string; projectBbox: MapBbox } | null>(null);
   const handleMapStatusChange = useCallback((status: MapImageryStatus | null) => {
     setMapImageryStatus(status);
   }, []);
   const [isHeaderFileOpen, setIsHeaderFileOpen] = useState(false);
+  // Owner-only dev session: an approved "it's me" claim marks this device as
+  // the operator's. It enables the Decision 1 inspector and pulses the File menu red.
+  const [developerSessionActive, setDeveloperSessionActive] = useState(() => isDeveloperSessionCached());
   const headerFileRef = useRef<HTMLDivElement | null>(null);
+  const headerFileMenuRef = useRef<HTMLDivElement | null>(null);
+  const insertMenuPanelRef = useRef<HTMLDivElement | null>(null);
+  const c3dDrawingsMenuAnchorRef = useRef<HTMLDivElement | null>(null);
+  const c3dDrawingsMenuPanelRef = useRef<HTMLDivElement | null>(null);
     const canvasToolbarDockRef = useRef<HTMLDivElement | null>(null);
 
   // The header Help menu is portaled to <body> so it paints above the tool
@@ -3695,7 +4577,11 @@ const AppContent = () => {
   useEffect(() => {
     if (!isInsertMenuOpen) return;
     const handlePointerDown = (event: MouseEvent) => {
-      if (insertMenuRef.current && !insertMenuRef.current.contains(event.target as Node)) {
+      const target = event.target as Node;
+      if (
+        insertMenuRef.current && !insertMenuRef.current.contains(target)
+        && !insertMenuPanelRef.current?.contains(target)
+      ) {
         setIsInsertMenuOpen(false);
       }
     };
@@ -3723,7 +4609,11 @@ const AppContent = () => {
   useEffect(() => {
     if (!isHeaderFileOpen) return;
     const handlePointerDown = (event: MouseEvent) => {
-      if (headerFileRef.current && !headerFileRef.current.contains(event.target as Node)) {
+      const target = event.target as Node;
+      if (
+        headerFileRef.current && !headerFileRef.current.contains(target)
+        && !headerFileMenuRef.current?.contains(target)
+      ) {
         setIsHeaderFileOpen(false);
       }
     };
@@ -3919,6 +4809,35 @@ const AppContent = () => {
         });
         const verifyData = verifyResponse.ok ? await verifyResponse.json() : null;
         const user = verifyData?.user || {};
+
+        // A shared guest key stays locked until the recipient binds an email.
+        // Show the claim card instead of pretending the key is active.
+        if (verifyData?.requiresRecipientEmail) {
+          if (!cancelled) {
+            setCurrentKeyDetails({
+              source: 'service',
+              keyType: 'Shared LandSurv Guest Key',
+              keyId: typeof user.keyId === 'string' ? user.keyId : null,
+              keyName: 'Shared guest key',
+              ownerUserId: null,
+              ownerEmail: null,
+              keyPurpose: 'share',
+              tier: 'trial',
+              status: 'unknown',
+              createdAt: null,
+              expiresAt: typeof user.expiresAt === 'string' ? user.expiresAt : null,
+              activatedAt: typeof user.activatedAt === 'string' ? user.activatedAt : null,
+              permissions: ['demo:read', 'demo:ai', 'demo:deed-parse'],
+              requiresRecipientEmail: true,
+              recipientEmail: null,
+              isStoredLocally: true,
+            });
+            setDemoKeyInfo(null);
+            setApiKeyEntitlements(null);
+          }
+          return;
+        }
+
         const keyId = typeof user.keyId === 'string' ? user.keyId : (typeof user.id === 'string' ? user.id : null);
         const lastPurchasedEmail = typeof localStorage !== 'undefined'
           ? (localStorage.getItem('landsurv_last_purchased_email') || localStorage.getItem('landsurv_customer_email'))
@@ -3934,7 +4853,7 @@ const AppContent = () => {
         if (!cancelled) {
           setCurrentKeyDetails({
             source: 'service',
-            keyType: 'LandSurv Enabling Key',
+            keyType: user.keyPurpose === 'share' ? 'Shared LandSurv Guest Key' : 'LandSurv Enabling Key',
             keyId,
             keyName: typeof user.name === 'string' ? user.name : 'LandSurv Enabling Key',
             ownerUserId: typeof user.userId === 'string' ? user.userId : (typeof user.id === 'string' ? user.id : appUserId || null),
@@ -3947,6 +4866,9 @@ const AppContent = () => {
             status: verifyResponse.ok ? 'active' : 'unknown',
             accessProfile: typeof user.accessProfile === 'string' ? user.accessProfile : entitlements?.accessProfile || 'standard',
             permissions: Array.isArray(user.permissions) ? user.permissions : ['demo:ai', 'read', 'write'],
+            recipientEmail: typeof user.recipientEmail === 'string' ? user.recipientEmail : null,
+            recipientClaimedAt: typeof user.recipientClaimedAt === 'string' ? user.recipientClaimedAt : null,
+            requiresRecipientEmail: false,
             isStoredLocally: true,
           });
         }
@@ -3976,7 +4898,7 @@ const AppContent = () => {
     return () => {
       cancelled = true;
     };
-  }, [settings.userApiKey, isSuperUser, appUserId, appUserEmail, hasLegalSignature]);
+  }, [settings.userApiKey, isSuperUser, appUserId, appUserEmail, hasLegalSignature, keyDetailsRefresh]);
 
   useEffect(() => {
     if (!demoKeyInfo?.expiresAt) return;
@@ -4023,6 +4945,33 @@ const AppContent = () => {
     };
   }, []);
 
+  // Owner-only dev session. Re-check on startup and whenever the tab regains
+  // focus, so an "it's me" claim approved in DevOps lands without a reload.
+  useEffect(() => {
+    let cancelled = false;
+    const sync = () => {
+      void refreshDeveloperSession().then(active => {
+        if (!cancelled) setDeveloperSessionActive(active);
+      });
+    };
+    sync();
+    window.addEventListener('focus', sync);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('focus', sync);
+    };
+  }, []);
+
+  // The dev session always runs with the Decision 1 inspector enabled. The
+  // operator can still close the panel afterwards; the flag re-arms only when
+  // the session turns on again.
+  useEffect(() => {
+    if (!developerSessionActive) return;
+    setSettings(prev =>
+      prev.debugA2UIDecisionInspector ? prev : { ...prev, debugA2UIDecisionInspector: true }
+    );
+  }, [developerSessionActive, setSettings]);
+
   // REMOVED: Auto-open API key modal when 4hr timer trips.
   // Instead, the app does nothing when the timer trips; the 15-minute host cost reminder dialog
   // is shown only when the user attempts inference without a key.
@@ -4034,35 +4983,25 @@ const AppContent = () => {
     }
   }, [shouldSuppressApiKeyModal]);
 
-  // Periodic host cost reminder (every 15 minutes, independent of the 4h on / 4h off lock)
-  // Shows a polite popup that hosting costs money, linking to Upgrade/Payments and the Zelle open-source contribution card.
-  // Suppressed for superusers, service-enabled users, users with an active LandSurv Enabling Key, or users with service access.
+  // Raw Replay is free now and always. While a field record is open, a periodic
+  // header notification keeps that promise visible without interrupting the
+  // workspace; the dedupe key folds repeats into one entry with a count.
   useEffect(() => {
-    if (shouldSuppressApiKeyModal) return;
-    if (isSuperUser || hasServiceAccess || hasLsaiEnablingKey || hasLandSurvKey || isServiceEnabled) return;
-
-    const FIFTEEN_MINUTES_MS = 15 * 60 * 1000;
+    if (showWelcome || activeAgent !== AgentType.RAW_REPLAY) return;
+    const RAW_REPLAY_FREE_REMINDER_MS = 15 * 60 * 1000;
     const interval = window.setInterval(() => {
-      // Don't show if user is already looking at payment or key dialog, or welcome screen, or has an enabling key/access
-      setShowHostCostReminder((prev) => {
-        if (prev || showApiKeyModal || showUpgradeModal || showWelcome || isSuperUser || hasServiceAccess || hasLsaiEnablingKey || hasLandSurvKey || isServiceEnabled) {
-          return false;
-        }
-        return true;
+      addNotification({
+        kind: 'raw-replay-free-forever',
+        severity: 'success',
+        title: 'Raw Replay is free forever',
+        message: "Are you enjoying this? Raw Replay is and always will be free to use — only the AI assistant's answers cost anything.",
+        dedupeKey: 'raw-replay-free-forever',
       });
-    }, FIFTEEN_MINUTES_MS);
-
+    }, RAW_REPLAY_FREE_REMINDER_MS);
     return () => {
       window.clearInterval(interval);
     };
-  }, [shouldSuppressApiKeyModal, isSuperUser, hasServiceAccess, hasLsaiEnablingKey, hasLandSurvKey, isServiceEnabled, showApiKeyModal, showUpgradeModal, showWelcome]);
-
-  // Immediately close and dismiss host cost reminder if an enabling key or service access becomes active
-  useEffect(() => {
-    if (isSuperUser || hasServiceAccess || hasLsaiEnablingKey || hasLandSurvKey || isServiceEnabled) {
-      setShowHostCostReminder(false);
-    }
-  }, [isSuperUser, hasServiceAccess, hasLsaiEnablingKey, hasLandSurvKey, isServiceEnabled]);
+  }, [showWelcome, activeAgent, addNotification]);
 
   // When settings.userApiKey changes, check if it's already confirmed for this specific key.
   useEffect(() => {
@@ -4125,8 +5064,30 @@ const AppContent = () => {
     return provider;
   };
 
-  const handleApiKeySubmit = (apiKey: string): boolean => {
+  const handleApiKeySubmit = async (apiKey: string): Promise<boolean> => {
     const trimmed = apiKey.trim();
+
+    // Every provider key has a known prefix, so an unrecognized shape cannot be
+    // one: it can only be the operator password, which the server verifies.
+    // The password is never compared in the browser.
+    if (!detectKeyProvider(trimmed)) {
+      const superUserUnlocked = await unlockWithSuperUserPassword(trimmed);
+      if (superUserUnlocked) {
+        setShowApiKeyModal(false);
+        setSettings(prev => ({ ...prev, userApiKey: undefined }));
+        setHasConfirmedApiKey(true);
+        if (isFreeCadActive) openLegalGateForBusiness();
+        addNotification({
+          kind: 'api-key',
+          severity: 'info',
+          title: 'Superuser mode enabled',
+          message: 'Operator session verified by the server.',
+        });
+        return true;
+      }
+      return false;
+    }
+
     if (trimmed.startsWith('lsa_')) {
       void unlockWithServiceKey(trimmed);
     }
@@ -4135,34 +5096,29 @@ const AppContent = () => {
       setShowApiKeyModal(false);
       if (isFreeCadActive) openLegalGateForBusiness();
 
-      const isSuperUserPassword = apiKey.trim() === 's3cur3s3cur3';
+      const provider = applyKeyToSettings(apiKey);
       const isLandSurvKey = isDemoApiKey(apiKey);
-      if (!isSuperUserPassword) {
-        const provider = applyKeyToSettings(apiKey);
-        if (isLandSurvKey) {
-          setHasConfirmedApiKey(true);
-          addNotification({
-            kind: 'api-key',
-            severity: 'info',
-            title: 'Enabling key saved',
-            message: 'Your LandSurv Enabling Key is active and ready to use.',
-          });
-        } else {
-          setPendingKeyProvider(provider);
-          setHasConfirmedApiKey(false);
-          setShowApiKeyConfirmation(true);
-        }
+      if (isLandSurvKey) {
+        setHasConfirmedApiKey(true);
+        addNotification({
+          kind: 'api-key',
+          severity: 'info',
+          title: 'Enabling key saved',
+          message: 'Your LandSurv Enabling Key is active and ready to use.',
+        });
       } else {
-        setSettings(prev => ({ ...prev, userApiKey: undefined }));
-        setHasConfirmedApiKey(true); // Allow bypass access
+        setPendingKeyProvider(provider);
+        setHasConfirmedApiKey(false);
+        setShowApiKeyConfirmation(true);
       }
     }
     return success;
   };
 
-  const handleServiceKeySubmit = useCallback(async (serviceKey: string): Promise<boolean> => {
+  const handleServiceKeySubmit = useCallback(async (serviceKey: string): Promise<boolean | 'claim_required'> => {
     const trimmed = serviceKey.trim();
     if (!trimmed) return false;
+    setKeyDetailsRefresh(prev => prev + 1);
     applyKeyToSettings(trimmed);
     if (typeof localStorage !== 'undefined') {
       localStorage.setItem('landsurv_service_key', trimmed);
@@ -4170,9 +5126,19 @@ const AppContent = () => {
       localStorage.setItem('landsurv_service_disable_free_cycle_timer', 'true');
     }
     const result = await unlockWithServiceKey(trimmed);
+    if (result === 'claim_required') {
+      addNotification({
+        kind: 'api-key',
+        severity: 'info',
+        title: 'Shared key needs your email',
+        message: 'Enter your email address in the key panel to claim this 72-hour guest key.',
+      });
+      return 'claim_required';
+    }
     if (result !== 'invalid') {
       setShowApiKeyModal(false);
       setHasConfirmedApiKey(true);
+      if (isFreeCadActive) openLegalGateForBusiness();
       addNotification({
         kind: 'api-key',
         severity: 'info',
@@ -4181,46 +5147,62 @@ const AppContent = () => {
       });
       return true;
     }
-    return handleApiKeySubmit(trimmed);
-  }, [unlockWithServiceKey]);
+    return await handleApiKeySubmit(trimmed);
+  }, [unlockWithServiceKey, isFreeCadActive, openLegalGateForBusiness]);
 
-  const handleSettingsApiKeySubmit = (apiKey: string): boolean => {
+  const handleSettingsApiKeySubmit = async (apiKey: string): Promise<boolean> => {
     // If empty, clear the stored key and confirmation
     if (!apiKey || apiKey.trim() === '') {
-  localStorage.removeItem('landsurv_user_api_key');
+      localStorage.removeItem('landsurv_user_api_key');
       clearConfirmed();
       setSettings(prev => ({ ...prev, userApiKey: undefined }));
       setHasConfirmedApiKey(false);
       return true;
     }
 
+    const trimmed = apiKey.trim();
+
+    if (!detectKeyProvider(trimmed)) {
+      const superUserUnlocked = await unlockWithSuperUserPassword(trimmed);
+      if (superUserUnlocked) {
+        setSettings(prev => ({ ...prev, userApiKey: undefined }));
+        setHasConfirmedApiKey(true);
+        addNotification({
+          kind: 'api-key',
+          severity: 'info',
+          title: 'Superuser mode enabled',
+          message: 'Operator session verified by the server.',
+        });
+        if (isFreeCadActive) openLegalGateForBusiness();
+        return true;
+      }
+      return false;
+    }
+
     const success = unlockWithApiKey(apiKey);
     if (success) {
-      const isSuperUserPassword = apiKey.trim() === 's3cur3s3cur3';
-      const isLandSurvKey = isDemoApiKey(apiKey);
-      if (!isSuperUserPassword) {
-          const provider = applyKeyToSettings(apiKey);
-        if (isLandSurvKey) {
-          setHasConfirmedApiKey(true);
-          addNotification({
-            kind: 'api-key',
-            severity: 'info',
-            title: 'Enabling key saved',
-            message: 'Your LandSurv Enabling Key is active and ready to use.',
-          });
-        } else {
-            setPendingKeyProvider(provider);
-            setHasConfirmedApiKey(false);
-            setShowApiKeyConfirmation(true);
-          }
-        } else {
-          setSettings(prev => ({ ...prev, userApiKey: undefined }));
-          setHasConfirmedApiKey(true); // Allow bypass access
-        }
+      if (!isDemoApiKey(trimmed)) {
+        void registerByokKey(trimmed);
       }
-      if (success && isFreeCadActive) openLegalGateForBusiness();
-      return success;
-    };
+      const provider = applyKeyToSettings(apiKey);
+      const isLandSurvKey = isDemoApiKey(apiKey);
+      if (isLandSurvKey) {
+        setHasConfirmedApiKey(true);
+        addNotification({
+          kind: 'api-key',
+          severity: 'info',
+          title: 'Enabling key saved',
+          message: 'Your LandSurv Enabling Key is active and ready to use.',
+        });
+      } else {
+        setPendingKeyProvider(provider);
+        setHasConfirmedApiKey(false);
+        setShowApiKeyConfirmation(true);
+      }
+    }
+    if (success && isFreeCadActive) openLegalGateForBusiness();
+    return success;
+  };
 
     // Per-provider key management from the Settings "AI Provider Keys" section.
     // An empty key clears that provider's slot; a non-empty key is validated,
@@ -4242,6 +5224,7 @@ const AppContent = () => {
       if (trimmed.length < 20) return false;
 
       setProviderApiKey(provider, trimmed);
+      void registerByokKey(trimmed, provider);
       setSettings(prev => ({
         ...prev,
         ...(provider === 'google' ? { userApiKey: trimmed } : {}),
@@ -4252,10 +5235,16 @@ const AppContent = () => {
 
       if (provider === 'google' && isDemoApiKey(trimmed)) {
         setHasConfirmedApiKey(true);
-      } else if (!isConfirmedForKey(trimmed)) {
-        setPendingKeyProvider(provider);
-        setHasConfirmedApiKey(false);
-        setShowApiKeyConfirmation(true);
+      } else {
+        void isConfirmedForKey(trimmed).then((confirmed) => {
+          if (confirmed) {
+            setHasConfirmedApiKey(true);
+          } else {
+            setPendingKeyProvider(provider);
+            setHasConfirmedApiKey(false);
+            setShowApiKeyConfirmation(true);
+          }
+        });
       }
       if (isFreeCadActive) openLegalGateForBusiness();
       return true;
@@ -4278,7 +5267,7 @@ const AppContent = () => {
     }
     try {
       const fromProj = 'EPSG:4326'; // WGS84
-      const toProj = `EPSG:${settings.projection.epsg}`;
+      const toProj = projectionProj4Key(settings.projection.epsg);
       const [easting, northing] = proj4(fromProj, toProj, [currentPosition.coords.longitude, currentPosition.coords.latitude]);
       return { northing, easting };
     } catch (e) {
@@ -4384,10 +5373,6 @@ const AppContent = () => {
   // REFACTORING: Use custom hook for geolocation tracking (Phase 2)
   // Only enable geolocation when GPS Stakeout agent is active to avoid requesting permission on page load
   useGeolocation(setCurrentPosition, setGeolocationError, activeAgent === AgentType.GPS_STAKEOUT || isGpsRoverPanelVisible);
-
-  // REFACTORING: Use custom hook for initial loader removal (Phase 2)
-  // Skip loader removal for XML sitemap pages to ensure clean crawlability
-  useInitialLoader(500, pageMode === 'xml_sitemap');
 
   // REFACTORING: Use custom hook for theme management (Phase 2)
   useThemeManager(settings.theme);
@@ -4828,46 +5813,119 @@ const AppContent = () => {
   // REFACTORING NOTE: FAB positioning and drag logic moved to useFabDrag hook (Phase 2)
   // OLD: Two useEffect hooks for FAB positioning and dragging - see useFabDrag hook
 
+  // Visual QA owns per-project memory that lives outside the normal file
+  // list: raster frames, synthesis QA, road takes, pass-2 inspections and the
+  // road acceptance history. Every path that starts a new project or swaps in
+  // a new field file must clear all of it, including the module-level stores
+  // the standalone A2UI panel reads from.
+  const resetVisualQa = useCallback(() => {
+    setCivilDrafterVisionSurvey(null);
+    civilDrafterVisionSurveyRef.current = null;
+    setSynthesisQa(null);
+    setIsVisionScanning(false);
+    setShowVisionHUD(false);
+    setRoadTakeReview(null);
+    lastRoadTakeReviewRef.current = null;
+    setGimbalRoadModel(null);
+    setGimbalRoadInspection(null);
+    lastGimbalInspectionRef.current = null;
+    setGimbalDraftSurvey(null);
+    setGimbalTargetSurvey(null);
+    setIsGimbalInspecting(false);
+    setRoadAcceptance(null);
+    setRoadAcceptanceRecords([]);
+    lastVisionPointCountRef.current = 0;
+    lastVisionAoiKeyRef.current = 'none';
+    autoParcelGroundingRef.current = null;
+    visionAerialRef.current = null;
+    roadGroundingOsmRef.current = null;
+    gimbalVisionStore.reset();
+    civilDrafterDiagnostics.reset();
+  }, []);
+
   // FUTURE GEMINI: This `handleReset` function is critical for starting a new session.
   // When adding new state to the app, ensure it is reset to its default value here.
-  const handleReset = useCallback(() => {
-    void clearMapCache();
-    clearStaticMapsCache();
-    clearSoilLimitationsChartCache();
-    try {
-      localStorage.removeItem('landsurv.sheetset.v1.project name');
-      localStorage.removeItem('landsurv.sheetset.v1.__default__');
-    } catch { /* ignore */ }
-    setShowWelcome(true);
-    setIsInitialScreen(true);
+  const handleReset = useCallback((options?: {
+    showWelcome?: boolean;
+    isInitialScreen?: boolean;
+    preserveFreeCadDraft?: boolean;
+    preserveProjection?: boolean;
+  }) => {
+    // Abort any in-flight Scout / transform / async jobs from the prior session.
+    scoutAbortRef.current?.abort();
+    scoutAbortRef.current = null;
+    Object.values(transformRedrawTimerRef.current).forEach(timer => clearTimeout(timer));
+    transformRedrawTimerRef.current = {};
+
+    // Reset all module-level singletons, caches, and project browser storage.
+    resetVisualQa();
+    resetSessionSingletonsAndCaches({
+      preserveFreeCadDraft: options?.preserveFreeCadDraft,
+      preserveProjection: options?.preserveProjection,
+    });
+
+    // Remount stateful workspace surfaces (DrawingCanvas, CanvasTerminal, AgentToolDock, SheetView).
+    setSessionResetNonce(n => n + 1);
+
+    // Navigation & welcome shell
+    clearNavigationHistory();
+    clearNotifications();
+    setShowWelcome(options?.showWelcome ?? true);
+    setIsInitialScreen(options?.isInitialScreen ?? true);
+    setActiveAgent(AgentType.LSVZ_AGENT);
+    setLastActiveAgent(AgentType.LSVZ_AGENT);
+    previousVisibleAgentRef.current = null;
+    previousForcedAgentRef.current = null;
+    intakeIntroducedRef.current = new Set();
+    autoOpenedAgentToolRef.current = new Set();
+
+    // Embedded training
     setEmbeddedTrainingIndex(null);
     embeddedTrainingSourceRef.current = null;
     embeddedTrainingAssetsRef.current = new Map();
-    clearAttachedTraining();
-    setProjectionGpsFix(null);
-    setInitializedAgents(new Set());
-    setIsAddingData(false);
-    setRawFile(null);
-    setDeedFile(null);
-    setPlanFiles(null);
-    setDxfFile(null);
-    setClFile(null);
-    setImageFiles(null);
-    setGisFile(null);
-    setGeneratedFiles([]);
-    setPdfViewerFiles(null);
-    clearHighlights();
-    setWmsServices([]);
-    setActiveWmsLayers([]);
-    setOfflineMapAreas([]);
-    setCustomSymbols([]);
+
+    // Contexts: Files, Chats, Canvas, History, Timeline, CAD Manager, Settings
+    resetAllFiles();
+    resetAllChats();
+    resetCanvasState(settings.defaultCutSheetInfo);
+    canvasHistory.resetHistory();
+    pendingTimelineImportRef.current = false;
+    pendingTimelineSteepSlopeRef.current = false;
+    pendingTimelineBaselineRef.current = null;
+    setPendingTimelineBaselineCommit(null);
+    timeline.resetTimeline({
+      pointLists: [{ id: 'working', name: 'Unsaved Points', points: [], isVisible: true }],
+      lines: [],
+      centerlines: [],
+      contourLabels: [],
+      boundaryFiles: [],
+      steepSlopeRuns: [],
+    });
+    cadManagerContext.reset();
+    setSettings(prev => resetProjectSettings(prev, { preserveProjection: options?.preserveProjection }));
     setJobInfo({ jobName: 'Project Name', jobNo: 'Project No.' });
-    setIsAboutVisible(false);
-    setIsForwardThinkingVisible(false);
-    setIsHelpModalVisible(false);
-    setIsSettingsVisible(false);
-    setIsChatPanelVisible(false);
-    setIsToolShelfVisible(isDesktop);
+    setInitializedAgents(new Set());
+    setThinkingTime(0);
+
+    // A2UI & docked/floating tool surfaces
+    setDockedA2UIKey(null);
+    setFloatingA2UIKey(null);
+    setDockedA2UIFallback(null);
+    setFloatingA2UIFallback(null);
+    setStandaloneA2UIMessage(null);
+    pointEfficiencyPromptShownRef.current = false;
+    setPointEfficiencyPrompt(null);
+    setIsSpreadsheetEditorOpen(false);
+    setQuickThoughtDismissSignal(s => s + 1);
+    setOpenToolShelfPanelIds(['command-help']);
+    setToolShelfTabRequest(null);
+    setToolShelfPanelAlert(null);
+    setActiveToolShelfTabId(null);
+    setToolDockModes({ ...DEFAULT_TOOL_DOCK_MODES });
+    setIsHistoryPanelOpen(false);
+    setIsQuickHistoryOpen(false);
+
+    // Workflows
     setPointWorkflowStarted(false);
     setPointWorkflowPanelSeen(false);
     setDismissedPointWorkflowKey(null);
@@ -4875,120 +5933,291 @@ const AppContent = () => {
     setRasterUnderlayWorkflowPanelSeen(false);
     setDismissedRasterUnderlayWorkflowKey(null);
     setActiveTrackedWorkflow(null);
-    setActiveToolShelfTabId(null);
 
-    setRawChat(null);
-    setDeedChat(null);
-    setDxfChat(null);
-    setStationingChat(null);
-    setPointEditorChat(null);
-    setGpsStakeoutChat(null);
-    setLsvzChat(null);
-    setPlanExpertChat(null);
-    setImageAnalyzerChat(null);
-    setGisChat(null);
-    // FIX: Reset contouring agent chat state.
-    setContouringChat(null);
-    // FIX: Reset profile agent chat state.
-    setProfileChat(null);
-    setCogoChat(null);
-    setRinexChat(null);
-    setDroneChat(null);
-    setStandardsComplianceChat(null);
-    setRawChatHistory([]);
-    setDeedChatHistory([]);
-    setDxfChatHistory([]);
-    setStationingChatHistory([]);
-    setPointEditorChatHistory([]);
-    setFieldbookLog([]);
-    setGpsStakeoutChatHistory([]);
-    setLsvzChatHistory([]);
-    setPlanExpertChatHistory([]);
-    setImageAnalyzerChatHistory([]);
-    setGisChatHistory([]);
-    // FIX: Reset contouring agent chat history state.
-    setContouringChatHistory([]);
-    setSteepSlopeChatHistory([]);
-    // FIX: Reset profile agent chat history state.
-    setProfileChatHistory([]);
-    setCogoChatHistory([]);
-    setRinexChatHistory([]);
-    setDroneChatHistory([]);
-    setStandardsComplianceChatHistory([]);
+    // Raw Replay & 3D
+    setShowRawReplay(false);
+    setRawReplayRequestedTab(null);
+    setRawCanvasFollow(true);
+    setRawCanvasShowSurface(false);
+    setRawCanvasShowSurfaceLines(false);
+    setShowProject3D(false);
+    rawReplayFollowKeyRef.current = '';
+
+    // Parcels, Boundary, Deed, Legal Writer, Closure Investigation
+    setParcelRecords([]);
+    setParcelLabels([]);
+    setLastFetchedParcels([]);
+    setFocusedParcel(null);
+    setIsParcelPickMode(false);
+    setLastParcelEnrichment(null);
+    setIsParcelPanelVisible(false);
+    setParcelDockMode('toolshelf');
+    setIsParcelPanelMinimized(false);
+    setParcelLabelFormatter(DEFAULT_PARCEL_LABEL_FORMATTER);
+    setActiveBoundaryDockedTab('dialog');
+    setBoundaryDockMode('toolshelf');
+    setIsBoundaryDialogMinimized(false);
+    setIsBoundaryEditorVisible(false);
+    setIsBoundaryEditorButtonPulsing(false);
+    setIsAddCallRowPulsing(false);
+    setIsBoundaryAlignmentOpen(false);
+    setBoundaryAlignmentDockMode('floating');
+    setBoundaryAlignRequest(null);
+    setBoundaryCornerAlignRequest(null);
+    setActiveBoundaryFileId('');
+    deedSummaryRequestRef.current += 1;
+    deedArtifactCaptureRef.current = null;
+    setDeedSummary(null);
+    setDeedBatchJob(null);
+    clearPendingDeedComputation();
+    setLegalWriterState(null);
+    setClosureInvestigation(null);
+    setClosureDockMode('floating');
+
+    // Flood, Structures, Soils, Streams
+    setIsFloodPanelVisible(false);
+    setIsFetchingFlood(false);
+    setLastFloodResult(null);
+    setLastFloodBfe(null);
+    setLastFloodNfhl(null);
+    setLastFloodAreas([]);
+    setFloodFirmetteData(null);
+    setIsFetchingFirmette(false);
+    setIsFirmetteViewerVisible(false);
+    setIsStructuresPanelVisible(false);
+    setIsFetchingStructures(false);
+    setIsSynthesizingStructures(false);
+    setLastStructuresResult(null);
+    setLastOsmFootprints(null);
+    setLastRectifyStats(null);
+    setIsSoilsPanelVisible(false);
+    setIsFetchingSoils(false);
+    setIsFetchingSoilReport(false);
+    setIsDownloadingSoilReport(false);
+    setLastSoilsResult(null);
+    setSoilMapUnits([]);
+    setLastSoilAreas([]);
+    setSoilReportData(null);
+    setSoilLimitationsReport(null);
+    setSoilLimitationsSheetNotes(null);
+    setIsCompilingSoilLimitations(false);
+    setIsDownloadingSoilLimitations(false);
+    lastSoilProjectNameRef.current = null;
+    skipFloodAreaRebuildRef.current = false;
+    skipSoilAreaRebuildRef.current = false;
+    setIsStreamsPanelVisible(false);
+    setIsFetchingStreamLayer(false);
+    setStreamLayerNames([]);
+    setLastStreamLayerResult(null);
+    setStreamLayerError(null);
+
+    // Standards Compliance, Roading, Redline, Profile
     setStandardsComplianceControlFile(null);
     setStandardsComplianceSubjectFile(null);
     setStandardsComplianceSourceMode('ask-each-run');
     setStandardsComplianceChecks(DEFAULT_STANDARDS_CHECKS);
     setStandardsComplianceLastReport(null);
-    // FIX: Reset profile data and info states.
-    setProfileData([]);
-    setProfileInfo(null);
-    setFieldbookNotes('');
-    setActiveTextEditorFile(null);
-    setTextEditorContent('');
-    setHasUnsavedChanges(false);
-    setClosureReports([]);
-    setBoundaryFiles([]);
-    setIsBoundaryEditorVisible(false);
-    setIsBoundaryEditorButtonPulsing(false);
-    setIsBoundaryAlignmentOpen(false);
-    setBoundaryAlignmentDockMode('floating');
-    deedSummaryRequestRef.current += 1;
-    setDeedSummary(null);
-    setComputingTractIds(new Set());
-    pendingTractIdRef.current = null;
-    pendingTractIdsRef.current = [];
-    pendingTractPobRef.current = null;
+    setIsStandardsComplianceRunning(false);
+    setIsRoadingPanelVisible(false);
+    setIsRoadingWorking(false);
+    setRoadCorridors([]);
+    pendingRoadPaintRef.current = null;
+    setRedlineRuns([]);
+    setActiveRedlineRunId(null);
+    setSelectedRedlineItemId(null);
+    setRedlineRequestedMode('fast');
+    setIsProfileGenPanelVisible(false);
+
+    // Zoning & Title Search
+    setZoningMapUrl(undefined);
+    setZoningState(undefined);
+    setZoningCounty(undefined);
+    setZoningPlace(undefined);
+    setZoningPlaceType(undefined);
+    setZoningAddress(undefined);
+    setZoningDistrict(undefined);
+    setZoningApiResponse(null);
+    setZoningDebugExpanded(false);
+    setZoningRequestHistory([]);
+    setTitleSearchData({
+      deeds: [],
+      liens: [],
+      chainOfTitle: [],
+      titleStatus: 'pending-review',
+      issues: [],
+    });
+    setSelectedDeedId(undefined);
+    setSelectedLienId(undefined);
+
+    // Contours, TIN Surfaces, Shrinkwrap, Inclusion & AOI Boundaries
+    setIsDiscoveringContourServices(false);
+    setDiscoveredContourServices([]);
+    setIsFetchingEsri(false);
+    setIsContourGenPanelVisible(false);
+    setIsContourGenMinimized(false);
+    setIsContourEsriPanelVisible(false);
+    setIsContourEsriMinimized(false);
+    setIsSteepSlopePanelVisible(false);
+    setIsSteepSlopePanelMinimized(false);
+    setTinSurfaces([]);
+    setIsTinShadingEnabled(false);
+    setIsAutoDraftTinHidden(false);
+    setIsImportingTin(false);
+    setTinImportProgress(0);
+    setTinImportStatus(null);
+    setCreatingTinGenerationId(null);
+    setRecentlyCreatedTinGenerationId(null);
+    setContourGenerations([]);
+    setContourBlendStats({});
+    setContourBlendDraft(null);
+    setContourLabelTool(null);
+    setIsContourManagementVisible(false);
+    setGenerationBlocks([]);
+    setContourFocusRequest(null);
+    pendingAutoDraftImagesRef.current = [];
+    contourLineLayersRef.current = null;
+    setShrinkwrap(null);
+    setIsShrinkwrapPanelVisible(false);
+    setIsShrinkwrapPanelMinimized(false);
+    setIsShrinkwrapFreehandActive(false);
+    setInclusionBoundaries([]);
+    setActiveInclusionBoundaryId(null);
+    setIsInclusionBoundariesPanelVisible(false);
+    setIsInclusionBoundariesPanelMinimized(false);
+    setAoiBoundaries([]);
+    setActiveAoiBoundaryId(null);
+    lsaiAwarenessStore.setMuted(false);
+    lsaiAwarenessStore.setColdStartOfferEnabled(true);
+    lsaiAwarenessStore.hide();
+    awarenessIdleFiredRef.current = null;
+    awarenessPendingRef.current = null;
+    awarenessAoiSnapshotRef.current = null;
+    awarenessCountersRef.current = null;
+    awarenessAgentEditRef.current = null;
+    awarenessLastShownAtRef.current = 0;
+    awarenessColdStartRef.current = null;
+    if (awarenessDebounceRef.current) {
+      clearTimeout(awarenessDebounceRef.current);
+      awarenessDebounceRef.current = null;
+    }
+    knownAoiIdsRef.current = null;
+
+    // Canvas Entities, Labels, Annotations, Underlays, Sheet View, Streaming
+    setStreetLabels([]);
+    setIsFetchingStreetLabels(false);
+    setAreaLabels([]);
+    setAnnotationCategories(DEFAULT_ANNOTATION_CATEGORIES);
+    setAnnotationTextStyles(DEFAULT_ANNOTATION_TEXT_STYLES);
+    setActiveAnnotationTextStyle(DEFAULT_ANNOTATION_TEXT_STYLES[0].name);
+    setTextAnnotations([]);
+    setActiveDrawingLayer('');
     setDimensions([]);
     setHatches([]);
     setRasterUnderlays([]);
     setSelectedRasterUnderlayId(null);
-    setAreaLabels([]);
-    setLastFloodAreas([]);
-    setLastSoilAreas([]);
-    setSoilLimitationsReport(null);
-    setSoilLimitationsSheetNotes(null);
+    setDraftingStyleLibrary([]);
+    setEnabledBuiltinSymbolIds(new Set());
+    setAgentDrawMode('both');
+    setAgentAnnotMode('both');
+    setStreamPreviewPoints([]);
+    setStreamPreviewLines([]);
+    livePreviewFitRef.current = '';
+    civilDrafterTurnsSinceResetRef.current = 0;
+    setCivilDrafterContextVolume(EMPTY_CIVIL_DRAFTER_CONTEXT_VOLUME);
+    setCanvasTransform(null);
+    canvasFlashInputKeyRef.current = null;
+    setCanvasToolState({
+      isDrawing: false,
+      isTrimming: false,
+      isExtending: false,
+      isDeleting: false,
+      selectedCount: 0,
+      segmentCount: 0,
+      lineType: 'normal',
+    });
+    setSelectedPoint(null);
     setPendingSheetNotes(null);
     setSheetViewCommands([]);
+    sheetViewCommandSeqRef.current = 0;
     sheetViewSnapshotRef.current = null;
-    setGenerationBlocks([]);
-    setContourFocusRequest(null);
-    setTinSurfaces([]);
-    setDraftingStyleLibrary([]);
-    setCanvasTransform(null);
-    
+
+    // Project Location, GPS, Address Lookup, Text Editor, Modals & Menus
+    setProjectionGpsFix(null);
+    projectLocationResolveToken.current += 1;
+    setResolvedProjectLocations(null);
+    setIsResolvingProjectLocation(false);
+    setProjectLocationError(null);
+    setProjectLocationBusy(null);
+    setCountyGisStatus(null);
+    gpsCenteredOnFixRef.current = false;
+    setGpsInitialTab(undefined);
+    setIsGpsRoverPanelVisible(false);
+    setPulseProjection(false);
+    setAutoOpenPointUpload(false);
+    setAutoOpenDeedUpload(false);
+    setIsAddressLookupOpen(false);
+    setAddressLookupQuery('');
+    setAddressLookupError(null);
+    setIsAddressLookupLoading(false);
+    setAddressLookupSuggestions([]);
+    setAddressLookupSuggestionIndex(-1);
+    addressLookupRequestRef.current += 1;
+    setAddressLookupBubble(null);
+    setMapImageryStatus(null);
+    setRawReplayMapStatus(null);
+    setRawReplaySceneContext(null);
+    setRawReplaySceneEnvironment(null);
+    setIsHeaderZoomMenuOpen(false);
+    setIsHeaderZoomToPointOpen(false);
+    setIsHeaderFindPointsOpen(false);
+    setHeaderZoomPointNumber('');
+    setHeaderFindPointsQuery('');
+    setIsHeaderScaleMenuOpen(false);
+    setIsHeaderFileOpen(false);
+    setIsHeaderHelpOpen(false);
+    setIsInsertMenuOpen(false);
+    setShowAutoDraftPanel(false);
+    setCacpManifestAgent(null);
+
+    setActiveTextEditorFile(null);
+    setTextEditorContent('');
+    setTextEditorContentTone('normal');
+    setTextEditorReference(null);
+    setHasUnsavedChanges(false);
+
+    setIsAddingData(false);
+    setIsAboutVisible(false);
+    setIsForwardThinkingVisible(false);
+    setIsHelpModalVisible(false);
+    setIsSettingsVisible(false);
+    setIsDxfExportModalOpen(false);
+    setIsToolsDrawerOpen(false);
+    setProjectionPrompt(null);
+    setConfirmationModal(null);
+    setIsChatPanelVisible(false);
+    setIsToolShelfVisible(isDesktop);
     setIsLoading(false);
     setError(null);
-    setSuggestedQuestions([]);
-    
-    setPointLists([{ id: 'working', name: 'Unsaved Points', points: [], isVisible: true }]);
-    rawSetLines([]);
-    setContourLabels([]);
-    setContourLabelTool(null);
-    setLineLabelScale(1);
-    setCenterlines([]);
-    timeline.resetTimeline({
-      pointLists: [{ id: 'working', name: 'Unsaved Points', points: [], isVisible: true }],
-      lines: [],
-      centerlines: [],
-      contourLabels: [],
-      boundaryFiles: [],
-    });
-    setLinesVisible(true);
-    setCenterlinesVisible(true);
-     setCutSheetInfo({
-      projectName: 'Project Name',
-      projectNumber: 'Project No.',
-      date: new Date().toLocaleDateString(),
-      ...settings.defaultCutSheetInfo,
-    });
-    
     setActiveVisualPanel('canvas');
     setIsVisualPanelFullscreen(false);
     setIsPdfViewerFullscreen(false);
     setIsStationingPanelExpanded(false);
-    if(!isDesktop) setIsMobileMenuOpen(false);
-  }, [isDesktop, settings.defaultCutSheetInfo, clearHighlights, timeline.resetTimeline]);
+    setIsPointEditorExpanded(true);
+    if (!isDesktop) setIsMobileMenuOpen(false);
+  }, [
+    isDesktop,
+    settings.defaultCutSheetInfo,
+    resetVisualQa,
+    clearNavigationHistory,
+    clearNotifications,
+    resetAllFiles,
+    resetAllChats,
+    resetCanvasState,
+    canvasHistory,
+    timeline.resetTimeline,
+    cadManagerContext,
+    clearPendingDeedComputation,
+  ]);
 
   const handleSuperUserReset = useCallback(() => {
     if (!isSuperUser) return;
@@ -5085,9 +6314,11 @@ const AppContent = () => {
 
   const handleFileUploaded = useCallback((content: string, name: string) => {
     try {
-        // Only the first load asks whether to enter the replay. Loading a
-        // replacement file from inside Raw Replay keeps the replay open.
-        const isInitialRawUpload = !rawFile;
+        // Raw Replay and Civil Drafter share the raw file, so a new RAW must
+        // also drop the previous file's Visual QA frames and road takes.
+        resetVisualQa();
+        // Only the first load offers the combined replay. Loading a replacement
+        // file from inside Raw Replay keeps the replay open.
         startSession();
         if (rawFile && rawFile.name !== name) {
             setGeneratedFiles(prev => [...prev, { ...rawFile, name: `(Archived) ${rawFile.name}` }]);
@@ -5101,7 +6332,7 @@ const AppContent = () => {
             ...markPendingA2UICompleted(prev, name),
             {
                 role: MessageRole.MODEL,
-                text: buildAgentWelcome(AgentType.RAW_REPLAY, `I have loaded <strong>"${name}"</strong>. Add its shot points to the project to inspect them now, or open the 3D field replay. The raw file stays read-only until you explicitly add data to the project.`),
+                text: buildAgentWelcome(AgentType.RAW_REPLAY, `I have loaded <strong>"${name}"</strong>. The 2D plan and 3D field replay are open side by side. The raw file stays read-only until you explicitly add data to the project.`),
             }
         ]);
         // Quick Thought reads the visible LSAI thread, so close the standard
@@ -5110,7 +6341,7 @@ const AppContent = () => {
             ...markPendingA2UICompleted(prev, name),
             {
                 role: MessageRole.MODEL,
-                text: `**Raw Replay is called in.** <strong>"${name}"</strong> is ready. Add its shot points to the project or open the 3D replay.`,
+                text: `**Raw Replay is called in.** <strong>"${name}"</strong> is ready. The 2D plan and 3D field replay are open together.`,
             }
         ]);
         setQuickThoughtDismissSignal(signal => signal + 1);
@@ -5118,17 +6349,16 @@ const AppContent = () => {
         setSuggestedQuestions([]);
         setInitializedAgents(prev => new Set(prev).add(AgentType.RAW_REPLAY));
         setError(null);
-        // Do not drop a first-time upload straight into the simulation. Keep
-        // the canvas visible, offer points-only intake, and leave the replay
-        // one click away.
-        setShowRawReplay(!isInitialRawUpload);
-        setRawIntakeOpen(isInitialRawUpload);
-        if (!isInitialRawUpload) openToolShelfPanel('raw-replay');
+        // One Quick Thought to a loaded file: the upload card is the only
+        // intake prompt, so a first upload opens the combined 2D/3D replay
+        // directly instead of asking for a second Open Raw Replay click.
+        setShowRawReplay(true);
+        openToolShelfPanel('raw-replay');
         showView('canvas');
     } catch (err) {
         setError(`Raw Replay could not open: ${err instanceof Error ? err.message : 'Unknown error.'}`);
     }
-  }, [showView, startSession, logActionToFieldbook, rawFile, openToolShelfPanel]);
+  }, [showView, startSession, logActionToFieldbook, rawFile, openToolShelfPanel, resetVisualQa]);
 
   // Raw Replay is read-only until this explicit write step. The import is one
   // undoable canvas-history action so points, traverse linework and an optional
@@ -5137,15 +6367,25 @@ const AppContent = () => {
     const fromUnit = RAW_UNIT_TO_LINEAR_UNIT[survey.job.units];
     const toUnit = settings.linearUnits ?? 'usSurveyFoot';
     const convert = (value: number) => convertLinearUnits(value, fromUnit, toUnit);
+    const includeSurfaceOutliers = options.includeSurfaceOutliers === true;
+    const flaggedSequences = new Set(
+      analyzeSurfaceElevations(survey.observations, survey.job.units).issues.map(issue => issue.sequence),
+    );
     const located = survey.observations.filter(
       observation => observation.easting != null && observation.northing != null,
     );
+    const surfaceElevation = (observation: typeof located[number]): number | undefined => {
+      const value = includeSurfaceOutliers
+        ? observation.rawElevation ?? observation.elevation
+        : observation.elevation;
+      return value == null ? undefined : convert(value);
+    };
     const importedPoints: SurveyPoint[] = options.pointList
       ? located.map(observation => ({
           pointNumber: observation.pointNumber ?? `RR-${observation.sequence}`,
           northing: convert(observation.northing!),
           easting: convert(observation.easting!),
-          elevation: observation.elevation == null ? undefined : convert(observation.elevation),
+          elevation: surfaceElevation(observation),
           description: observation.description,
         }))
       : [];
@@ -5176,15 +6416,45 @@ const AppContent = () => {
       }
     }
 
-    const importPoints = located.map(observation => ({
-      pointNumber: observation.pointNumber ?? `RR-${observation.sequence}`,
-      northing: convert(observation.northing!),
-      easting: convert(observation.easting!),
-      elevation: observation.elevation == null ? undefined : convert(observation.elevation),
-      description: observation.description,
-    }));
-    const tin = options.tin && importPoints.length >= 3
-      ? buildTinFromPoints(importPoints, {
+    const importPoints = located
+      .filter(observation => includeSurfaceOutliers || !flaggedSequences.has(observation.sequence))
+      .map(observation => ({
+        pointNumber: observation.pointNumber ?? `RR-${observation.sequence}`,
+        northing: convert(observation.northing!),
+        easting: convert(observation.easting!),
+        elevation: surfaceElevation(observation),
+        description: observation.description,
+      }));
+    const tinNeighbors: Array<{ easting: number; northing: number; elevation: number }> = [];
+    importPoints.forEach(point => {
+      if (point.elevation != null && Number.isFinite(point.elevation)) {
+        tinNeighbors.push({ easting: point.easting, northing: point.northing, elevation: point.elevation });
+      }
+    });
+    const tinNeighborElevations = tinNeighbors.map(point => point.elevation).sort((a, b) => a - b);
+    const tinFallback = tinNeighborElevations.length > 0
+      ? tinNeighborElevations[Math.floor(tinNeighborElevations.length * 0.5)]
+      : 0;
+    const tinFootprintKeys = new Set(importPoints.map(point => `${point.easting.toFixed(4)}|${point.northing.toFixed(4)}`));
+    const tinFootprintPoints = includeSurfaceOutliers ? [] : located
+      .filter(observation => flaggedSequences.has(observation.sequence))
+      .flatMap(observation => {
+        const easting = convert(observation.easting!);
+        const northing = convert(observation.northing!);
+        const key = `${easting.toFixed(4)}|${northing.toFixed(4)}`;
+        if (tinFootprintKeys.has(key)) return [];
+        tinFootprintKeys.add(key);
+        return [{
+          pointNumber: observation.pointNumber ?? `RR-${observation.sequence}`,
+          northing,
+          easting,
+          elevation: neighborAverageElevation({ easting, northing }, tinNeighbors, tinFallback),
+          description: observation.description,
+        }];
+      });
+    const tinPoints = [...importPoints, ...tinFootprintPoints];
+    const tin = options.tin && tinPoints.length >= 3
+      ? buildTinFromPoints(tinPoints, {
           name: `${survey.job.name ?? survey.fileName.replace(/\.[^.]+$/, '')} TIN`,
           color: '#06b6d4',
         })
@@ -5215,102 +6485,82 @@ const AppContent = () => {
     onImport: handleRawReplayImport,
   });
 
-  const handleRawIntakeDismiss = useCallback(() => {
-    setRawIntakeOpen(false);
-  }, []);
+  const rawReplayCanvasActive = showRawReplay && activeVisualPanel === 'canvas';
+
+  const rawReplayCanvasPreview = useMemo(() => {
+    if (!rawReplayCanvasActive || !rawReplay.survey) return EMPTY_RAW_REPLAY_CANVAS_PREVIEW;
+    return buildRawReplayCanvasPreview({
+      survey: rawReplay.survey,
+      playhead: rawReplay.playhead,
+      showSurveyLines: rawReplay.showSurveyLines,
+      showTraverse: rawReplay.showTraverse,
+      projectUnit: settings.linearUnits ?? 'usSurveyFoot',
+    });
+  }, [
+    rawReplayCanvasActive,
+    rawReplay.survey,
+    rawReplay.playhead,
+    rawReplay.showSurveyLines,
+    rawReplay.showTraverse,
+    settings.linearUnits,
+  ]);
+
+  // The user taking over the 2D view wins over auto-follow. Resume is offered
+  // on the canvas and in the 2D layer controls.
+  const handleCanvasUserViewportChange = useCallback(() => {
+    if (rawReplayCanvasActive && rawCanvasFollow) setRawCanvasFollow(false);
+  }, [rawReplayCanvasActive, rawCanvasFollow]);
+
+  const rawReplayFollowKeyRef = useRef('');
+
+  useEffect(() => {
+    if (!rawReplayCanvasActive || !rawCanvasFollow) {
+      rawReplayFollowKeyRef.current = '';
+      return;
+    }
+    const focus = rawReplayCanvasPreview.focus;
+    if (!focus) return;
+    const key = `${focus.easting.toFixed(3)}:${focus.northing.toFixed(3)}:${rawCanvasCenterFraction.toFixed(4)}`;
+    if (key === rawReplayFollowKeyRef.current) return;
+    rawReplayFollowKeyRef.current = key;
+    const frame = window.requestAnimationFrame(() => {
+      canvas2dRef.current?.panToWorld?.(focus.easting, focus.northing, rawCanvasCenterFraction);
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [rawReplayCanvasActive, rawCanvasFollow, rawReplayCanvasPreview, rawCanvasCenterFraction]);
+
+  const canvasSurfaceHidden = rawReplayCanvasActive && !rawCanvasShowSurface;
+  const canvasSurfaceLinesHidden = rawReplayCanvasActive && !rawCanvasShowSurfaceLines;
+
+  const canvasPreviewPoints = useMemo(() => {
+    const extras = [...streamPreviewPoints, ...rawReplayCanvasPreview.points];
+    if (extras.length === 0) return points;
+    const projectPointNumbers = new Set(points.map(point => point.pointNumber));
+    const byNumber = new Map<string, SurveyPoint>();
+    for (const point of extras) {
+      if (projectPointNumbers.has(point.pointNumber)) continue;
+      byNumber.set(point.pointNumber, point);
+    }
+    return byNumber.size > 0 ? [...points, ...byNumber.values()] : points;
+  }, [points, streamPreviewPoints, rawReplayCanvasPreview.points]);
+
+  const canvasPreviewLines = useMemo(() => {
+    const base = canvasSurfaceLinesHidden
+      ? visibleLines.filter(line => line.type !== 'tin-edge' && !line.contourGenId && !line.type?.startsWith('contour'))
+      : visibleLines;
+    const extras = [...streamPreviewLines, ...rawReplayCanvasPreview.lines];
+    if (extras.length === 0) return base;
+    const seenLineIds = new Set(base.map(line => line.id).filter((id): id is string => Boolean(id)));
+    const previewLines = extras.filter(line => !line.id || !seenLineIds.has(line.id));
+    return previewLines.length > 0 ? [...base, ...previewLines] : base;
+  }, [visibleLines, streamPreviewLines, rawReplayCanvasPreview.lines, canvasSurfaceLinesHidden]);
 
   const handleRawIntakeOpenReplay = useCallback(() => {
-    setRawIntakeOpen(false);
     if (!rawFile) return;
     setShowRawReplay(true);
     openToolShelfPanel('raw-replay');
   }, [rawFile, openToolShelfPanel]);
 
-  // The "points only" branch of the initial-upload offer uses the same
-  // undoable import as Raw Replay's explicit Add to project step, minus the
-  // traverse linework and TIN so the points can be inspected and edited first.
-  const handleRawIntakePointsOnly = useCallback(() => {
-    const survey = rawReplay.survey;
-    if (!survey) return;
-    handleRawReplayImport(survey, { pointList: true, traverse: false, tin: false, attachRaw: true });
-    setRawIntakeOpen(false);
-    setShowRawReplay(false);
-    setOpenToolShelfPanelIds(previous => previous.filter(id => id !== 'raw-replay'));
-    addNotification({
-      kind: 'raw-intake',
-      severity: 'success',
-      title: 'Raw shot points added',
-      message: `${survey.stats.coordinateCount} point${survey.stats.coordinateCount === 1 ? '' : 's'} from ${survey.fileName} are on the canvas. Open Raw Replay from the tool shelf whenever you want the 3D field replay.`,
-      autoDismissMs: 9000,
-    });
-  }, [rawReplay.survey, handleRawReplayImport, addNotification]);
-
-  // A fresh raw upload is a Quick Thought choice, never a modal. The card owns
-  // the two intake paths until the user picks one, dismisses it, or opens the
-  // replay from elsewhere.
-  const rawIntakeThought = useMemo<WorkflowQuickThoughtNotice | undefined>(() => {
-    if (!rawIntakeOpen || !rawFile || showWelcome || showRawReplay) return undefined;
-    if (activeVisualPanel !== 'canvas') return undefined;
-
-    const survey = rawReplay.survey;
-    if (!survey) {
-      const parseError = rawReplay.parseError;
-      return {
-        key: `raw-intake:${rawFile.name}:${parseError ? 'review' : 'reading'}`,
-        title: 'Raw file loaded',
-        ownerAgent: AgentType.RAW_REPLAY,
-        attention: 'active',
-        progressLabel: parseError ? 'REVIEW' : 'READING',
-        summary: parseError ?? `Reading ${rawFile.name}…`,
-        steps: [],
-        actionLabel: 'Open 3D Replay',
-        onAction: handleRawIntakeOpenReplay,
-        onDismiss: handleRawIntakeDismiss,
-      };
-    }
-
-    const count = survey.stats.coordinateCount;
-    const pointWord = count === 1 ? 'point' : 'points';
-    const canAdd = count > 0;
-    const summary = canAdd
-      ? `${count.toLocaleString()} ${pointWord} · ${survey.observations.length} observations · ${survey.setups.length} setups. Add the shot points to inspect and edit them on the canvas now, or open the 3D field replay.`
-      : `${count.toLocaleString()} ${pointWord} · ${survey.observations.length} observations · ${survey.setups.length} setups. This record has no local grid coordinates, so there are no points to add. Open the replay to review the field summary instead.`;
-
-    return {
-      key: `raw-intake:${rawFile.name}:${count}:${survey.observations.length}:${survey.setups.length}`,
-      title: 'Raw file loaded',
-      ownerAgent: AgentType.RAW_REPLAY,
-      attention: 'active',
-      progressLabel: 'READY',
-      summary,
-      steps: [],
-      actionLabel: canAdd ? `Add ${count.toLocaleString()} ${pointWord}` : 'Open 3D Replay',
-      onAction: canAdd ? handleRawIntakePointsOnly : handleRawIntakeOpenReplay,
-      secondaryActionLabel: canAdd ? 'Open 3D Replay' : undefined,
-      onSecondaryAction: canAdd ? handleRawIntakeOpenReplay : undefined,
-      onDismiss: handleRawIntakeDismiss,
-    };
-  }, [
-    activeVisualPanel,
-    handleRawIntakeDismiss,
-    handleRawIntakeOpenReplay,
-    handleRawIntakePointsOnly,
-    rawFile,
-    rawIntakeOpen,
-    rawReplay.parseError,
-    rawReplay.survey,
-    showRawReplay,
-    showWelcome,
-  ]);
-
-  // Clear the intake offer when the file goes away or the replay opens from
-  // somewhere other than the card. Parser failures stay in the card and use its
-  // Open 3D Replay action instead of silently taking over the canvas.
-  useEffect(() => {
-    if (!rawIntakeOpen) return;
-    if (!rawFile || showRawReplay) setRawIntakeOpen(false);
-  }, [rawIntakeOpen, rawFile, showRawReplay]);
-  
   // Civil Drafter file upload handler - similar to RAW Crawler but uses intelligent linework generation
   const mirrorSpecialistUploadToVisibleChat = useCallback((
     specialist: AgentType,
@@ -5344,6 +6594,10 @@ const AppContent = () => {
 
   const handleCivilDrafterFileUploaded = useCallback((content: string, name: string) => {
     try {
+        // A new field file invalidates every Visual QA artifact from the
+        // previous file, whether it replaces an existing RAW or is the first.
+        resetVisualQa();
+        setShowVisionHUD(true);
         // Get training DXF if one has been marked for training
         const trainingDxf = dxfFile?.forTraining ? dxfFile : undefined;
         
@@ -5388,13 +6642,6 @@ const AppContent = () => {
             rawSetLines([]);
             setContourLabels([]);
             setIsAddingData(false);
-            // Clear vision cache � new file, fresh gimbal scan on next draw request
-            setCivilDrafterVisionSurvey(null);
-            lastVisionPointCountRef.current = 0;
-            lastVisionAoiKeyRef.current = 'none';
-            autoParcelGroundingRef.current = null;
-            visionAerialRef.current = null;
-            setShowVisionHUD(true);
             return;
         }
 
@@ -5441,7 +6688,7 @@ const AppContent = () => {
         const errorMessage = err instanceof Error ? err.message : 'Failed to initialize Civil Drafter agent.';
         setError(`Initialization Error: ${errorMessage}`);
     }
-  }, [activeModel, showView, startSession, logActionToFieldbook, initializedAgents, rawFile, dxfFile, settings, startChatWithOverride, canvas2dRef]);
+  }, [activeModel, showView, startSession, logActionToFieldbook, initializedAgents, rawFile, dxfFile, settings, startChatWithOverride, canvas2dRef, resetVisualQa]);
 
   const handleCivilDrafterPdfUploaded = useCallback((files: SessionFile[]) => {
     try {
@@ -5545,60 +6792,12 @@ const AppContent = () => {
     }
   }, [pointLists, dxfFile, settings, initializedAgents, startSession, logActionToFieldbook, startChatWithOverride, pushNavigation, showView]);
 
-  const handleLaunchAgenticCad = useCallback((mode: 'blank' | 'sample' | 'sample-uae' | 'existing' = 'blank') => {
+  const handleLaunchAgenticCad = useCallback((mode: 'blank' | 'sample' | 'existing' | 'resume' = 'blank') => {
     // First-time legal gate check
     if (!hasLegalSignature && !hasSignedLegalAgreement()) {
       pendingLegalLaunchRef.current = mode;
       setShowLegalGate(true);
       setShowWelcome(false);
-      return;
-    }
-
-    if (mode === 'blank') {
-      // Open CAD Environment starts a fresh project even when the previous
-      // session was left on the same default project name.
-      clearSoilLimitationsChartCache();
-      setSoilLimitationsReport(null);
-      setSoilLimitationsSheetNotes(null);
-      setPendingSheetNotes(null);
-    }
-
-    if (mode === 'sample') {
-      handleCivilDrafterFileUploaded(exampleFileContent, exampleFileName);
-      setIsInitialScreen(false);
-      setShowWelcome(false);
-      return;
-    }
-
-    if (mode === 'sample-uae') {
-      void (async () => {
-        const { ensureCrsRegistered } = await import('./utils/crs/registry.ts');
-        const resolved = await ensureCrsRegistered(3997);
-        setSettings(prev => ({
-          ...prev,
-          linearUnits: 'meter',
-          ...(resolved?.proj4
-            ? {
-              projection: {
-                state: 'United Arab Emirates',
-                zoneName: 'Dubai Local TM',
-                epsg: 3997,
-                epoch: null,
-              },
-            }
-            : {}),
-        }));
-        handleCivilDrafterFileUploaded(gulfSampleFileContent, gulfSampleFileName);
-        logActionToFieldbook('Loaded the synthetic UAE student sample (Dubai Local TM, metres). Sample data — not a real survey.');
-        addNotification({
-          kind: 'usage-dashboard',
-          severity: 'info',
-          title: 'UAE sample project loaded',
-          message: 'Synthetic training data — not a real survey. Units: metres · EPSG:3997.',
-        });
-        setIsInitialScreen(false);
-        setShowWelcome(false);
-      })();
       return;
     }
 
@@ -5609,17 +6808,31 @@ const AppContent = () => {
       return;
     }
 
+    const isFreshBlankProject = mode === 'blank' || mode === 'sample';
+    if (isFreshBlankProject) {
+      // Starting a blank or sample-free CAD workspace from the Welcome dialog
+      // always wipes every trace of any previous session. ('resume' skips this
+      // so an unsigned Free CAD trial user signing TOS keeps their drawing.)
+      handleReset({ showWelcome: false, isInitialScreen: false, preserveProjection: true });
+    }
+
     // Open CAD Environment: hand the workspace to the LSAI Agent so the
     // project-level assistant takes the first turn instead of a specialist agent.
     try {
-      startSession();
+      if (isFreshBlankProject) {
+        initializeFieldbook();
+      } else {
+        startSession();
+      }
       logActionToFieldbook('Opened the CAD environment. LSAI Agent activated for the active project.');
       setActiveAgent(AgentType.LSVZ_AGENT);
       setActiveVisualPanel('canvas');
       // Open full-canvas: do not start LSAI with the tool shelf/chat dock open.
       setIsChatPanelVisible(false);
       setIsInitialScreen(false);
-      showView('canvas');
+      if (!isFreshBlankProject) {
+        showView('canvas');
+      }
       pushNavigation(AgentType.LSVZ_AGENT, 'canvas');
       setShowWelcome(false);
     } catch (err) {
@@ -5628,62 +6841,62 @@ const AppContent = () => {
     }
   }, [
     hasLegalSignature,
-    handleCivilDrafterFileUploaded,
     handleCivilDrafterUseExistingPoints,
+    handleReset,
+    initializeFieldbook,
     startSession,
     logActionToFieldbook,
-    dxfFile,
-    startChatWithOverride,
-    setCivilDrafterChat,
-    setCivilDrafterChatHistory,
-    setSuggestedQuestions,
-    setCivilDrafterVisionSurvey,
-    setShowVisionHUD,
     setError,
-    setIsAddingData,
     setIsInitialScreen,
     setActiveAgent,
-    setInitializedAgents,
     setActiveVisualPanel,
     showView,
     setIsChatPanelVisible,
     pushNavigation,
     setShowWelcome,
-    setPointLists,
-    setLines,
-    setContourLabels,
-    setSettings,
-    addNotification,
   ]);
 
   const startFreeCadWorkspace = useCallback(() => {
     if (hasLegalSignature) return;
+    // Reset all in-memory session state while preserving the Free CAD local
+    // trial draft so it can be restored cleanly below if present.
+    handleReset({
+      showWelcome: false,
+      isInitialScreen: false,
+      preserveFreeCadDraft: true,
+      preserveProjection: true,
+    });
     writeCadEntryMode('free');
     setCadEntryMode('free');
     setFreeCadBlockNotice(null);
-    clearSoilLimitationsChartCache();
-    setSoilLimitationsReport(null);
-    setSoilLimitationsSheetNotes(null);
-    setPendingSheetNotes(null);
 
-    // Restore the local trial draft before the first paint of the workspace.
+    // Restore the local trial draft before the first paint of the workspace,
+    // while preserving any active provider/LSAI API keys in settings.
     const draft = loadFreeCadDraft();
     if (draft) {
       setPointLists(draft.pointLists);
       setLines(draft.lines);
       setCenterlines(draft.centerlines);
-      setSettings(draft.settings);
+      setSettings(prev => ({
+        ...draft.settings,
+        // The draft owns its projection when it has one; otherwise keep the
+        // last-used projection instead of dropping it on entering Free CAD.
+        projection: draft.settings.projection?.epsg ? draft.settings.projection : prev.projection,
+        userApiKey: prev.userApiKey ?? draft.settings.userApiKey,
+        openaiApiKey: prev.openaiApiKey ?? draft.settings.openaiApiKey,
+        xaiApiKey: prev.xaiApiKey ?? draft.settings.xaiApiKey,
+        anthropicApiKey: prev.anthropicApiKey ?? draft.settings.anthropicApiKey,
+      }));
       setJobInfo(draft.jobInfo);
     }
 
     try {
-      startSession();
+      initializeFieldbook();
       logActionToFieldbook('Opened Free CAD. Trial workspace with 20 AI prompts on this device.');
       setActiveAgent(AgentType.LSVZ_AGENT);
       setActiveVisualPanel('canvas');
       setIsChatPanelVisible(false);
       setIsInitialScreen(false);
-      showView('canvas');
       pushNavigation(AgentType.LSVZ_AGENT, 'canvas');
       setShowWelcome(false);
       void getTrialSnapshot().then(snapshot => setTrialSnapshot(snapshot));
@@ -5693,13 +6906,13 @@ const AppContent = () => {
     }
   }, [
     hasLegalSignature,
-    startSession,
+    handleReset,
+    initializeFieldbook,
     logActionToFieldbook,
     setActiveAgent,
     setActiveVisualPanel,
     setIsChatPanelVisible,
     setIsInitialScreen,
-    showView,
     pushNavigation,
     setShowWelcome,
     setError,
@@ -5744,10 +6957,27 @@ const AppContent = () => {
     setFreeCadExplainer(null);
     setFreeCadBlockNotice(null);
     setUpgradeModalNotice({
-      title: 'Keep the assistant running',
-      message: 'Free CAD drawing, editing, and saving stay free. Choose a plan or add your own AI key to keep using inference.',
+      title: 'Free CAD stays free — unlock continuous AI inference',
+      message: 'Free CAD drawing, COGO, surfaces, saving, and DXF export are and always will be free. Only cloud AI inference carries a compute cost — connect your own AI provider key or choose a LandSurv plan to continue inference.',
     });
     setShowUpgradeModal(true);
+  }, []);
+
+  const handleJoinTeamWaitlist = useCallback(async (submission: TeamWaitlistSubmission) => {
+    const recaptchaToken = await executeCheckoutRecaptcha();
+    const response = await fetch('/api/billing/team-waitlist', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-recaptcha-token': recaptchaToken,
+      },
+      body: JSON.stringify(submission),
+    });
+    const result = await response.json().catch(() => null);
+    if (!response.ok) {
+      throw new Error(result?.error || `Waitlist failed (HTTP ${response.status})`);
+    }
+    return { seatEstimate: Number(result?.seatEstimate) || submission.seatEstimate };
   }, []);
 
   const handleFreeCadBlocked = useCallback((_feature: string, notice: string) => {
@@ -5783,9 +7013,11 @@ const AppContent = () => {
     setIsInitialScreen(true);
   }, [setShowWelcome, setIsInitialScreen]);
 
-  // Key holders already paid for access, so they are never metered by the
-  // free-deed allowance.
+  // Key holders (either an LSAI key / service plan / credits OR their own BYOK
+  // provider key) supply their own inference entitlement and are never metered
+  // by the non-keyholder free-deed allowance.
   const isDeedMeterExempt = Boolean(
+    hasActiveUserOrLsaiKey ||
     isSuperUser ||
     hasLandSurvKey ||
     hasServiceAccess ||
@@ -5817,14 +7049,14 @@ const AppContent = () => {
       const limit = outcome.snapshot.limit || FREE_DEED_LIMIT;
       setUpgradeModalNotice({
         title: 'Your 5 free deeds are used',
-        message: `This device has processed all ${limit} free deeds. Add an Enabling Key or a compute credit pack to keep drafting boundaries — your work so far stays on the canvas.`,
+        message: `This device has processed all ${limit} free deeds. Add a plan or an Enabling Key to keep drafting boundaries — your work so far stays on the canvas.`,
       });
       setShowUpgradeModal(true);
       addNotification({
         kind: 'deed-credits',
         severity: 'warning',
         title: 'Free deeds used',
-        message: `All ${limit} free deeds on this device have been processed. Add a key or credits to continue.`,
+        message: `All ${limit} free deeds on this device have been processed. Add a plan or key to continue.`,
       });
       return false;
     }
@@ -5921,6 +7153,10 @@ const AppContent = () => {
                 if (deedSummaryRequestRef.current !== summaryRequestId) return;
                 setDeedSummary(summary);
                 publishBoundarySummaryToChat(summary);
+                void trackDeedCompletion({
+                  tractCount: summary.tracts.length,
+                  inputType: file.fileData ? 'pdf' : 'text',
+                });
                 if (summary.tracts.length > 0) {
                   logActionToFieldbook(`Deed summary: detected ${summary.tracts.length} description(s) — ${summary.tracts.map(t => t.tractId).join(', ')}.`);
                 }
@@ -6003,6 +7239,10 @@ const AppContent = () => {
           if (deedSummaryRequestRef.current !== summaryRequestId) return;
           setDeedSummary(summary);
           publishBoundarySummaryToChat(summary);
+          void trackDeedCompletion({
+            tractCount: summary.tracts.length,
+            inputType: file.fileData ? 'pdf' : 'text',
+          });
           if (summary.tracts.length > 0) {
             logActionToFieldbook(`Deed summary: detected ${summary.tracts.length} description(s) — ${summary.tracts.map(t => t.tractId).join(', ')}.`);
           }
@@ -6070,6 +7310,12 @@ const AppContent = () => {
   const handleDeedSubmitted = useCallback(async (file: SessionFile) => {
     const allowed = await ensureDeedCredit(file);
     if (!allowed) return;
+    // Conversion funnel: file contents/names can contain parcel or owner data,
+    // so only shape and size are reported.
+    trackEvent('deed_submitted', {
+      input_type: file.fileData ? 'pdf' : 'text',
+      content_length: file.content?.length ?? 0,
+    });
     await applyDeedSubmission(file);
   }, [ensureDeedCredit, applyDeedSubmission]);
 
@@ -6089,7 +7335,7 @@ const AppContent = () => {
     const limit = deedCreditSnapshot?.limit ?? FREE_DEED_LIMIT;
     setUpgradeModalNotice({
       title: 'Unlock unlimited deed drafting',
-      message: `You've used your ${limit} free deeds on this device. An Enabling Key or a compute credit pack unlocks unlimited deed processing, and everything you've already drafted stays on the canvas.`,
+      message: `You've used your ${limit} free deeds on this device. A paid plan or an Enabling Key unlocks unlimited deed processing, and everything you've already drafted stays on the canvas.`,
     });
     setShowUpgradeModal(true);
   }, [deedCreditSnapshot?.limit]);
@@ -7031,34 +8277,64 @@ const AppContent = () => {
         const existingPointCount = pointListsRef.current.flatMap(l => l.points).length;
         const smoothSplines = Boolean(options?.smoothSplines);
         const quantizationBits = options?.quantizationBits ?? 16;
-        const parsedDxf = parseDxfGeometry(content, {
-            startingPointNumber: existingPointCount + 1,
-            smoothSplines,
-            splineLayers: options?.splineLayers,
-            splineOptions: {
-                quantizationBits,
-                adaptiveQuantization: true,
-            },
-        });
+        // Geometry preview is best-effort. A parser problem must never discard
+        // the upload: the DXF file itself is what the agent reads and what the
+        // user came for, so keep it (and say what happened) even when nothing
+        // can be drawn on the canvas.
+        let parsedDxf: ReturnType<typeof parseDxfGeometry> | null = null;
+        let geometryError: string | null = null;
+        try {
+            parsedDxf = parseDxfGeometry(content, {
+                startingPointNumber: existingPointCount + 1,
+                smoothSplines,
+                splineLayers: options?.splineLayers,
+                splineOptions: {
+                    quantizationBits,
+                    adaptiveQuantization: true,
+                },
+            });
+        } catch (parseErr) {
+            geometryError = parseErr instanceof Error ? parseErr.message : String(parseErr);
+            console.warn('[DXF Agent] Geometry parse failed:', parseErr);
+        }
 
         const splineLayerNote = options?.splineLayers?.length ? ` on layers ${options.splineLayers.join(', ')}` : '';
         const splineSuffix = smoothSplines ? ` (smooth ${quantizationBits}-bit weighted T-splines applied${splineLayerNote})` : '';
-        const drawnSummary = `${parsedDxf.lines.length} lines/curves and ${parsedDxf.points.length} points across ${parsedDxf.layers.length} layers${splineSuffix}`;
+        const drawnSummary = parsedDxf
+            ? `${parsedDxf.lines.length} lines/curves and ${parsedDxf.points.length} points across ${parsedDxf.layers.length} layers${splineSuffix}`
+            : 'no drawable geometry';
+        const hasGeometry = Boolean(parsedDxf && (parsedDxf.lines.length > 0 || parsedDxf.points.length > 0));
+        const drawnCopy = hasGeometry
+            ? `and immediately drawn <strong>${drawnSummary}</strong> on your canvas`
+            : `but could not draw any geometry from it${geometryError ? ' (the geometry parser rejected the file)' : ''}`;
 
         // Add parsed points and lines to the project state
-        if (parsedDxf.points.length > 0) {
+        if (parsedDxf && parsedDxf.points.length > 0) {
+            const parsedPoints = parsedDxf.points;
             setPointLists(prev => {
                 const workingList = prev.find(l => l.id === 'working');
                 if (!workingList) {
-                    return [...prev, { id: 'working', name: 'Unsaved Points', points: parsedDxf.points, isVisible: true }];
+                    return [...prev, { id: 'working', name: 'Unsaved Points', points: parsedPoints, isVisible: true }];
                 }
-                return prev.map(l => l.id === 'working' ? { ...l, points: [...l.points, ...parsedDxf.points] } : l);
+                return prev.map(l => l.id === 'working' ? { ...l, points: [...l.points, ...parsedPoints] } : l);
             });
         }
-        if (parsedDxf.lines.length > 0) {
-            setLines(prev => [...prev, ...parsedDxf.lines]);
+        if (parsedDxf && parsedDxf.lines.length > 0) {
+            const parsedLines = parsedDxf.lines;
+            setLines(prev => [...prev, ...parsedLines]);
         }
         recordTimelineEvent('Imported DXF', 'upload', `${name} · ${drawnSummary}`);
+        if (!hasGeometry) {
+            addNotification({
+                kind: 'dxf-import',
+                severity: 'warning',
+                title: geometryError ? 'DXF loaded, geometry not drawn' : 'DXF loaded, nothing drawable found',
+                message: geometryError
+                    ? `"${name}" loaded, but its geometry could not be parsed (${geometryError}). You can still ask the DXF Agent about the drawing.`
+                    : `"${name}" loaded, but it has no supported model-space entities to draw. You can still ask the DXF Agent about the drawing.`,
+                dedupeKey: `dxf-geometry-${name}`,
+            });
+        }
 
         if (dxfFile) {
             setGeneratedFiles(prev => [...prev, { ...dxfFile, name: `(Archived) ${dxfFile.name}` }]);
@@ -7074,7 +8350,7 @@ const AppContent = () => {
                 ...markPendingA2UICompleted(prev, name),
                 { 
                     role: MessageRole.MODEL, 
-                    text: `The <strong style="color: ${agentThemeColors[AgentType.DXF_ANALYZER]};">DXF Agent</strong> has loaded <strong style="color: ${agentThemeColors[AgentType.DXF_ANALYZER]};">"${name}"</strong> and immediately drawn <strong>${drawnSummary}</strong> on your canvas. Ask me anything about layers, entities, or geometry!`
+                    text: `The <strong style="color: ${agentThemeColors[AgentType.DXF_ANALYZER]};">DXF Agent</strong> has loaded <strong style="color: ${agentThemeColors[AgentType.DXF_ANALYZER]};">"${name}"</strong> ${drawnCopy}. Ask me anything about layers, entities, or geometry!`
                 }
             ]);
             setIsAddingData(false);
@@ -7096,7 +8372,7 @@ const AppContent = () => {
             ...markPendingA2UICompleted(prev, name),
             {
                 role: MessageRole.MODEL,
-                text: `Hello! I'm the <strong style="color: ${agentThemeColors[AgentType.DXF_ANALYZER]};">DXF Agent</strong>. I have loaded <strong style="color: ${agentThemeColors[AgentType.DXF_ANALYZER]};">"${name}"</strong> and immediately drawn <strong>${drawnSummary}</strong> on your canvas. What would you like to inspect or calculate?`,
+                text: `Hello! I'm the <strong style="color: ${agentThemeColors[AgentType.DXF_ANALYZER]};">DXF Agent</strong>. I have loaded <strong style="color: ${agentThemeColors[AgentType.DXF_ANALYZER]};">"${name}"</strong> ${drawnCopy}. What would you like to inspect or calculate?`,
             }
         ]);
         setSuggestedQuestions([
@@ -7118,7 +8394,7 @@ const AppContent = () => {
       const errorMessage = err instanceof Error ? err.message : 'Failed to initialize AI chat.';
       setError(`Initialization Error: ${errorMessage}`);
     }
-  }, [activeModel, showView, startSession, logActionToFieldbook, initializedAgents, dxfFile, settings, startChatWithOverride, setPointLists, setLines, canvas2dRef, recordTimelineEvent]);
+  }, [activeModel, showView, startSession, logActionToFieldbook, initializedAgents, dxfFile, settings, startChatWithOverride, setPointLists, setLines, canvas2dRef, recordTimelineEvent, addNotification]);
 
 
 
@@ -7174,8 +8450,71 @@ const AppContent = () => {
   const processGisFile = useCallback((file: SessionFile, currentSettings: Settings, source: 'file' | 'url' = 'file') => {
     const { name, content } = file;
     try {
-        // Parse GeoJSON using GisService
-        const geoJsonContent = JSON.parse(content);
+        const rawParsed = JSON.parse(content);
+        const geoJsonContent = isEsriFeatureSetJson(rawParsed)
+            ? convertEsriJsonToGeoJson(rawParsed)
+            : rawParsed;
+
+        // Protect the survey point table on dense clearinghouse downloads (>600 vertices):
+        // plot polylines/polygons directly onto a dedicated CAD layer via buildGisOverlay
+        // rather than creating tens of thousands of synthetic GIS-N-XXXXX survey points.
+        let totalVerts = 0;
+        const countV = (c: unknown): void => {
+            if (!Array.isArray(c) || c.length === 0) return;
+            if (typeof c[0] === 'number') { totalVerts++; return; }
+            for (const ch of c) countV(ch);
+        };
+        for (const f of geoJsonContent?.features ?? []) countV(f?.geometry?.coordinates);
+
+        if (totalVerts > 600 && currentSettings.projection.epsg) {
+            const overlay = buildGisOverlay(
+                geoJsonContent,
+                currentSettings.projection.epsg,
+                name.replace(/\.[^.]+$/, ''),
+            );
+            if (overlay.lines.length > 0) {
+                setGisFeatures(overlay.features);
+                setLines(prev => [
+                    ...prev.filter(l => l.layer !== overlay.layerName),
+                    ...overlay.lines,
+                ]);
+                setLinesVisible(true);
+                setCadLayerVisibility(prev => ({ ...prev, [overlay.layerName]: true }));
+                logActionToFieldbook(
+                    `Plotted ${overlay.featureCount.toLocaleString()} dense GIS features (${overlay.lines.length.toLocaleString()} segments) onto layer ${overlay.layerName} from "${name}".`,
+                );
+                recordTimelineEvent(
+                    source === 'url' ? 'Loaded GIS URL' : 'Imported GIS file',
+                    'boundary',
+                    `${name} · ${overlay.featureCount} features · ${overlay.lines.length} segments`,
+                );
+                showView('canvas');
+                if (overlay.bbox) {
+                    const [bMinX, bMinY, bMaxX, bMaxY] = overlay.bbox;
+                    setTimeout(() => canvas2dRef.current?.zoomToBbox(bMinX, bMaxX, bMinY, bMaxY, 0.15), 100);
+                } else {
+                    setTimeout(() => canvas2dRef.current?.zoomExtents(), 100);
+                }
+                const aiContext = GisService.getGisContext(overlay.features);
+                if (!gisFile) startSession();
+                try {
+                    setGisChat(startChatWithOverride(AgentType.GIS_AGENT, aiContext));
+                } catch { /* ignore deferred key */ }
+                setGisFile(file);
+                setGisChatHistory(prev => [
+                    ...markPendingA2UICompleted(prev, name),
+                    {
+                        role: MessageRole.MODEL,
+                        text: `Loaded <strong>"${name}"</strong> (${overlay.featureCount.toLocaleString()} features, ${overlay.lines.length.toLocaleString()} segments) onto CAD layer <code>${overlay.layerName}</code>.`,
+                    },
+                ]);
+                setActiveAgent(AgentType.GIS_AGENT);
+                setInitializedAgents(prev => new Set(prev).add(AgentType.GIS_AGENT));
+                setIsAddingData(false);
+                return;
+            }
+        }
+
         const existingPointNumbers = new Set(pointLists.flatMap(l => l.points).map(p => p.pointNumber));
         
         const { features, points: newPoints, lines: newLines } = GisService.parseGeoJson(
@@ -7187,7 +8526,7 @@ const AppContent = () => {
         // Store rich features for the agent
         setGisFeatures(features);
 
-        // Plot immediately for both file uploads and URL loads � the user
+        // Plot immediately for both file uploads and URL loads — the user
         // explicitly confirmed the data (file pick / "Parse N Features"), so
         // there is no reason to wait for a chat instruction.
         if (newPoints.length > 0 || newLines.length > 0) {
@@ -7288,6 +8627,128 @@ const AppContent = () => {
     }
   }, [settings, processGisFile]);
 
+  const handleUniversalGisFileDropped = useCallback(async (file: File) => {
+    const runIngestWithEpsg = async (targetSettings: Settings) => {
+      const outcome = await ingestUniversalGisFile(file, {
+        projectEpsg: targetSettings.projection.epsg,
+        linearUnits: String(targetSettings.linearUnits ?? ''),
+        contourSettings,
+        preferContoursWhenApplicable: true,
+      });
+
+      if (outcome.kind === 'contour-generation') {
+        const now = new Date().toISOString();
+        const genId = `file-contour-${Date.now()}`;
+        const genLines = outcome.lines.map(l => ({ ...l, contourGenId: genId }));
+        const genLabels = outcome.labels.map(lb => ({ ...lb, contourGenId: genId }));
+        const newGen: ContourGeneration = {
+          id: genId,
+          name: `${file.name} contours`,
+          createdAt: now,
+          lastGeneratedAt: now,
+          settings: { ...contourSettings },
+          activeInclusionBoundaryId: activeInclusionBoundaryRef.current?.id ?? null,
+          pointCount: outcome.pointCount,
+          elevationRange: { min: outcome.minElevation, max: outcome.maxElevation },
+          isoPaths: outcome.isoPaths,
+          labels: genLabels,
+          visible: true,
+          source: 'esri',
+        };
+        if (outcome.tin) {
+          setTinSurfaces(prev => [...prev, outcome.tin!]);
+        }
+        if (!isSessionActive) startSession();
+        setLines(prev => [
+          ...prev.filter(l => l.layer !== outcome.layerName),
+          ...genLines,
+        ]);
+        setContourGenerations(prev => [...prev, newGen]);
+        setContourLabels(prev => [...prev, ...genLabels]);
+        setLinesVisible(true);
+        setCadLayerVisibility(prev => ({ ...prev, [outcome.layerName]: true }));
+        logActionToFieldbook(outcome.summary);
+        addNotification({
+          kind: 'gis-input',
+          severity: 'success',
+          title: 'Contours & TIN Imported',
+          message: outcome.summary,
+        });
+        showView('canvas');
+        let minE = Infinity, maxE = -Infinity, minN = Infinity, maxN = -Infinity;
+        for (const l of genLines) {
+          if (!l.fromPt || !l.toPt) continue;
+          minE = Math.min(minE, l.fromPt.x, l.toPt.x);
+          maxE = Math.max(maxE, l.fromPt.x, l.toPt.x);
+          minN = Math.min(minN, l.fromPt.y, l.toPt.y);
+          maxN = Math.max(maxN, l.fromPt.y, l.toPt.y);
+        }
+        if (Number.isFinite(minE) && maxE > minE && maxN > minN) {
+          setTimeout(() => canvas2dRef.current?.zoomToBbox(minE, maxE, minN, maxN, 0.15), 120);
+        }
+        return;
+      }
+
+      if (outcome.kind === 'geotiff-underlay') {
+        if (!isSessionActive) startSession();
+        setRasterUnderlays(prev => [...prev, outcome.underlay]);
+        logActionToFieldbook(outcome.summary);
+        addNotification({
+          kind: 'gis-input',
+          severity: 'success',
+          title: 'GeoTIFF Underlay Added',
+          message: outcome.summary,
+        });
+        showView('canvas');
+        const [bMinE, bMinN, bMaxE, bMaxN] = outcome.bboxProject;
+        if (bMaxE > bMinE && bMaxN > bMinN) {
+          setTimeout(() => canvas2dRef.current?.zoomToBbox(bMinE, bMaxE, bMinN, bMaxN, 0.15), 120);
+        }
+        return;
+      }
+
+      processGisFile({ name: outcome.fileName, content: outcome.geoJsonText }, targetSettings, 'file');
+    };
+
+    if (!settings.projection.epsg) {
+      setProjectionPrompt({
+        onConfirm: () => {
+          // Read fresh projection via setSettings updater callback
+          setSettings(latest => {
+            void runIngestWithEpsg(latest).catch(err => {
+              addNotification({
+                kind: 'gis-input',
+                severity: 'error',
+                title: 'GIS Import Failed',
+                message: err instanceof Error ? err.message : String(err),
+              });
+            });
+            return latest;
+          });
+        },
+        onCancel: () => {},
+      });
+      return;
+    }
+
+    await runIngestWithEpsg(settings);
+  }, [
+    settings,
+    contourSettings,
+    isSessionActive,
+    startSession,
+    processGisFile,
+    logActionToFieldbook,
+    addNotification,
+    showView,
+    setLinesVisible,
+    setCadLayerVisibility,
+    setContourGenerations,
+    setContourLabels,
+    setTinSurfaces,
+    setRasterUnderlays,
+  ]);
+
   const handleConfirmProjection = useCallback((newProjection: ProjectionSetting) => {
     if (projectionPrompt && projectionPrompt.file) {
         const newSettings = {
@@ -7309,7 +8770,6 @@ const AppContent = () => {
   }, [projectionPrompt, settings, processGisFile]);
 
   const openMapProjectionPicker = useCallback(() => {
-    setIsMapFlyoutOpen(false);
     setProjectionPrompt({
       message: 'Map imagery needs a project coordinate system. Select the State Plane zone or EPSG code for this site so aerial tiles can be placed on the drawing.',
       onConfirm: () => {},
@@ -7329,52 +8789,16 @@ const AppContent = () => {
         ?? aoiBoundaries.find(b => b.id === boundaryId)
         ?? null
       : null;
-    const inclusionLines = lines.filter((l: SurveyLine) =>
-      l.type === 'inclusion' && (!boundary || l.polylineId === boundary.polylineId));
-    if (inclusionLines.length === 0) return null;
+    const segments = resolveInclusionSegments(
+      lines,
+      points,
+      boundary?.polylineId ?? null,
+    );
+    if (segments.length === 0) return null;
 
-    const pointMap = new Map(points.map((p: SurveyPoint) => [p.pointNumber, p]));
-    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-    let found = false;
-    for (const line of inclusionLines) {
-      // Prefer embedded coordinates; fall back to the referenced survey point.
-      const fromC = line.fromPt
-        ? { x: line.fromPt.x, y: line.fromPt.y }
-        : pointMap.get(line.from)
-          ? { x: pointMap.get(line.from)!.easting, y: pointMap.get(line.from)!.northing }
-          : null;
-      const toC = line.toPt
-        ? { x: line.toPt.x, y: line.toPt.y }
-        : pointMap.get(line.to)
-          ? { x: pointMap.get(line.to)!.easting, y: pointMap.get(line.to)!.northing }
-          : null;
-      for (const c of [fromC, toC]) {
-        if (c && isFinite(c.x) && isFinite(c.y)) {
-          x0 = Math.min(x0, c.x); y0 = Math.min(y0, c.y);
-          x1 = Math.max(x1, c.x); y1 = Math.max(y1, c.y);
-          found = true;
-        }
-      }
-    }
-    if (!found) return null;
-
-    const epsg = settings.projection?.epsg;
-    if (!epsg || epsg === 4326) return [x0, y0, x1, y1];
-
-    // Reproject all four corners � state-plane axes are rotated relative to
-    // lon/lat, so two corners alone can under-cover the true extent.
-    const corners: [number, number][] = [[x0, y0], [x1, y0], [x0, y1], [x1, y1]];
-    let lon0 = Infinity, lat0 = Infinity, lon1 = -Infinity, lat1 = -Infinity;
-    for (const corner of corners) {
-      try {
-        const [lon, lat] = proj4(`EPSG:${epsg}`, 'EPSG:4326', corner);
-        if (isFinite(lon) && isFinite(lat)) {
-          lon0 = Math.min(lon0, lon); lat0 = Math.min(lat0, lat);
-          lon1 = Math.max(lon1, lon); lat1 = Math.max(lat1, lat);
-        }
-      } catch { /* skip unprojectable corner */ }
-    }
-    if (!isFinite(lon0)) return null;
+    const bounds = inclusionBoundsWgs84(segments, settings.projection?.epsg);
+    if (!bounds) return null;
+    const [lon0, lat0, lon1, lat1] = bounds;
 
     // Small pad so features touching the boundary line are not clipped.
     const padLon = (lon1 - lon0) * 0.05 || 0.001;
@@ -7424,16 +8848,12 @@ const AppContent = () => {
 
   /** Zoom the canvas to the geometry that just became the active AOI. */
   const zoomToAoiLines = useCallback((aoiLines: SurveyLine[]) => {
-    const pointMap = new Map(points.map(p => [p.pointNumber, p]));
+    const lookup = createSurveyPointLookup(points);
     let minE = Infinity, maxE = -Infinity, minN = Infinity, maxN = -Infinity;
     let found = false;
     for (const line of aoiLines) {
-      const from = line.fromPt ?? (pointMap.has(line.from)
-        ? { x: pointMap.get(line.from)!.easting, y: pointMap.get(line.from)!.northing }
-        : null);
-      const to = line.toPt ?? (pointMap.has(line.to)
-        ? { x: pointMap.get(line.to)!.easting, y: pointMap.get(line.to)!.northing }
-        : null);
+      const from = resolveLineEndpoint(line, 'from', lookup);
+      const to = resolveLineEndpoint(line, 'to', lookup);
       for (const c of [from, to]) {
         if (!c || !Number.isFinite(c.x) || !Number.isFinite(c.y)) continue;
         minE = Math.min(minE, c.x); maxE = Math.max(maxE, c.x);
@@ -7722,7 +9142,6 @@ const AppContent = () => {
     console.log('[Zoning] 🔍 handleZoningSearch called with:', searchData);
     if (isFreeTierTimeLocked) {
       setIsLockDismissed(false);
-      setShowHostCostReminder(true);
       return;
     }
     try {
@@ -8318,7 +9737,6 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
   const handleTitleSearchDeedSubmitted = useCallback((file: SessionFile) => {
     if (isFreeTierTimeLocked) {
       setIsLockDismissed(false);
-      setShowHostCostReminder(true);
       return;
     }
     try {
@@ -9163,7 +10581,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
           const newChat = startChatWithOverride(AgentType.DIRT_VOLUME_AGENT, '');
           setDirtVolumeChat(newChat);
         } catch (chatErr) {
-          console.warn('[Dirt Volume Agent] AI chat deferred:', chatErr);
+          console.warn('[Earth Volume Agent] AI chat deferred:', chatErr);
         }
         setInitializedAgents(prev => new Set(prev).add(AgentType.DIRT_VOLUME_AGENT));
       }
@@ -9661,7 +11079,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
         from: AgentType.CAD_MANAGER,
         success: true,
         data: {
-          pointLayer: res?.pointLayer || (standardLoaded ? null : 'V-NODE'),
+          pointLayer: res?.layer || (standardLoaded ? null : 'V-NODE'),
           lineLayer:  res?.lineLayer  || (standardLoaded ? null : 'V-TOPO'),
           lineType:   res?.lineType   || 'CONTINUOUS',
           source:     res ? 'standard' : (standardLoaded ? 'unknown' : 'default'),
@@ -9679,7 +11097,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
         const res = cadManagerContext.resolveCode(code);
         return {
           code,
-          pointLayer: res?.pointLayer || (standardLoaded ? null : 'V-NODE'),
+          pointLayer: res?.layer || (standardLoaded ? null : 'V-NODE'),
           lineLayer:  res?.lineLayer  || (standardLoaded ? null : 'V-TOPO'),
           lineType:   res?.lineType   || 'CONTINUOUS',
           source:     res ? 'standard' : (standardLoaded ? 'unknown' : 'default'),
@@ -10201,7 +11619,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
   useEffect(() => { setStakeoutTargetPointNumberRef.current = setStakeoutTargetPointNumber; }, [setStakeoutTargetPointNumber]);
 
   useEffect(() => {
-    const respond = (message: AgentMessage, success: boolean, data?: Record<string, unknown>, error?: string): AgentMessage => ({
+    const respond = (message: AgentMessage, success: boolean, data?: Record<string, unknown>, error?: string): AgentResponse => ({
       requestId: message.id,
       from: AgentType.GPS_STAKEOUT,
       success,
@@ -10514,7 +11932,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
   // a closed polyline on layer "L-SURV-SHRINKWRAP"). Any peer agent � or the
   // COGO chat itself via askPeer � can invoke these without UI context-switching.
   useEffect(() => {
-    const respondCogo = (message: AgentMessage, success: boolean, data?: Record<string, unknown>, error?: string): AgentMessage => ({
+    const respondCogo = (message: AgentMessage, success: boolean, data?: Record<string, unknown>, error?: string): AgentResponse => ({
       requestId: message.id,
       from: AgentType.COGO_AGENT,
       success,
@@ -10838,8 +12256,17 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     });
   }, [shrinkwrap]);
 
+  // Inclusion lines drawn before the canvas stamped group ids would never
+  // reach the AOI manager. Repair them once, keeping each connected boundary
+  // together so the AOI panel lists every existing inclusion.
+  useEffect(() => {
+    if (!lines.some(line => line.type === 'inclusion' && !line.polylineId)) return;
+    const repaired = assignMissingInclusionPolylineIds(lines, points, createInclusionPolylineId);
+    if (repaired) setLines(repaired);
+  }, [lines, points]);
+
   // Auto-register Inclusion Boundaries from any inclusion lines that carry a
-  // polylineId. Each unique polylineId becomes one InclusionBoundary entry �
+  // polylineId. Each unique polylineId becomes one InclusionBoundary entry:
   // shrinkwraps get a default "Shrinkwrap N" name, other inclusion groups get
   // "Inclusion N". Existing user-renamed boundaries are preserved on re-scan;
   // boundaries whose polylineId no longer has any inclusion line are dropped.
@@ -11145,9 +12572,17 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     showView('canvas');
   }, [toggleToolDock, showView]);
 
+  // Closed boundaries that can legally contain a surface. Shared by the TIN
+  // handler and the UI gate so Create from Contours is disabled up front
+  // instead of failing after the click.
+  const closedTinBoundaryChoices = useMemo(
+    () => tinBoundaryChoices(inclusionBoundaries, aoiBoundaries, lines, points),
+    [inclusionBoundaries, aoiBoundaries, lines, points],
+  );
+
   // -- TIN surface creation / import / export (shared by the Contour panel,
   // the A2UI TIN Surfaces surface, PWA file launches, and CACP peers) --------
-  const handleCreateTinFromContours = useCallback((generationId?: string): TinSurface | null => {
+  const handleCreateTinFromContours = useCallback((generationId?: string, options?: { quiet?: boolean; boundaryId?: string }): TinSurface | null => {
     const generation = generationId
       ? contourGenerations.find(g => g.id === generationId)
       : contourGenerations[contourGenerations.length - 1];
@@ -11156,38 +12591,88 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       setTimeout(() => setError(null), 4000);
       return null;
     }
-    if (generationId) setCreatingTinGenerationId(generationId);
+
+    // A surface is never published unbounded. Closed inclusion boundaries and
+    // AOIs are the only legal scopes; when several exist the choice is staged
+    // in the boundary picker before any triangulation work starts.
+    const boundaryChoices = closedTinBoundaryChoices;
+    const requestedBoundary = options?.boundaryId
+      ? boundaryChoices.find(choice => choice.id === options.boundaryId) ?? null
+      : null;
+    if (options?.boundaryId && !requestedBoundary) {
+      setError('The selected boundary is no longer a closed inclusion boundary or AOI.');
+      setTimeout(() => setError(null), 5000);
+      return null;
+    }
+
+    let boundary = requestedBoundary;
+    if (!boundary && !options?.boundaryId && boundaryChoices.length === 1) {
+      boundary = boundaryChoices[0];
+    }
+    if (!boundary) {
+      if (boundaryChoices.length === 0) {
+        setError('A TIN surface must be contained to an inclusion boundary or AOI. Draw or select a closed boundary, then create the surface again.');
+        setTimeout(() => setError(null), 6000);
+        return null;
+      }
+      const preferredId =
+        generation.activeInclusionBoundaryId
+        ?? activeAoiBoundaryRef.current?.id
+        ?? activeInclusionBoundaryRef.current?.id
+        ?? null;
+      const selectedId = boundaryChoices.some(choice => choice.id === preferredId)
+        ? (preferredId as string)
+        : boundaryChoices[0].id;
+      setTinBoundaryPrompt({
+        generationId: generation.id,
+        generationName: generation.name,
+        choices: boundaryChoices,
+        selectedId,
+      });
+      return null;
+    }
+
+    const inclusionMode = generation.settings.inclusionMode ?? 'inside';
+    if (generationId && !options?.quiet) setCreatingTinGenerationId(generationId);
     try {
-      const activeBoundary = generation.activeInclusionBoundaryId
-        ? inclusionBoundaries.find(b => b.id === generation.activeInclusionBoundaryId) ?? null
-        : null;
-      const inclusionLines = lines.filter(
-        l => l.type === 'inclusion' && (!activeBoundary || l.polylineId === activeBoundary.polylineId),
-      );
-      const boundaryPolygon = tinBoundaryPolygonFromLines(inclusionLines);
+      const boundaryPolygon = tinBoundaryPolygon(boundary, lines, points);
+      if (!boundaryPolygon) {
+        throw new Error(`The boundary "${boundary.name}" is not a closed ring.`);
+      }
       const built = buildTinFromContours(generation.isoPaths, { name: `${generation.name} TIN` });
       if (!built) {
         throw new Error('The contour generation does not contain enough elevation vertices to build a TIN.');
       }
-      const trimmed = boundaryPolygon
-        ? clipTinToPolygon(built, boundaryPolygon, generation.settings.inclusionMode ?? 'inside')
-        : built;
-      const surface: TinSurface = { ...trimmed, hidden: false };
+      const trimmed = clipTinToPolygon(built, boundaryPolygon, inclusionMode);
+      if (!tinSurfaceRespectsBoundary(trimmed, boundaryPolygon, inclusionMode)) {
+        throw new Error(`The contour mesh could not be trimmed to "${boundary.name}". Confirm that the boundary is closed and overlaps the contours.`);
+      }
+      const surface: TinSurface = {
+        ...trimmed,
+        hidden: false,
+        boundaryId: boundary.id,
+        boundaryName: boundary.name,
+        boundaryKind: boundary.kind,
+      };
       setTinSurfaces(prev => [...prev, surface]);
       recordTimelineEvent(
         'Created surface',
         'surface',
-        `${surface.name} · ${surface.vertices.length} vertices · ${surface.triangles.length} triangles`,
+        `${surface.name} · ${surface.vertices.length} vertices · ${surface.triangles.length} triangles · ${boundary.kind === 'aoi' ? 'AOI' : 'Boundary'} ${boundary.name}`,
       );
-      setContourSettings(prev => ({ ...prev, sourceType: 'tin', sourceTinId: surface.id }));
-      const fileName = uniqueTinExportName(surface, 'native');
-      addGeneratedFile({ name: fileName, content: tinSurfaceToNativeTin(surface) });
-      setRecentlyCreatedTinGenerationId(generation.id);
-      setTimeout(() => setRecentlyCreatedTinGenerationId(current => current === generation.id ? null : current), 4000);
+      if (!options?.quiet) {
+        setContourSettings(prev => ({ ...prev, sourceType: 'tin', sourceTinId: surface.id }));
+      }
+      const fileName = uniqueTinExportName(surface, 'ait');
+      addGeneratedFile({ name: fileName, content: tinSurfaceToAit(surface) });
+      if (!options?.quiet) {
+        setRecentlyCreatedTinGenerationId(generation.id);
+        setTimeout(() => setRecentlyCreatedTinGenerationId(current => current === generation.id ? null : current), 4000);
+      }
       logActionToFieldbook(
         `Created TIN "${surface.name}" from ${generation.isoPaths.length} contour paths ` +
         `(${surface.vertices.length} vertices, ${surface.triangles.length} triangles)` +
-        `${boundaryPolygon ? ', trimmed to the inclusion boundary' : ''}. Saved ${fileName} to File Manager.`
+        `, trimmed to ${boundary.kind === 'aoi' ? 'AOI' : 'inclusion boundary'} "${boundary.name}". Saved ${fileName} to File Manager.`
       );
       addNotification({
         kind: 'points',
@@ -11195,7 +12680,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
         title: 'TIN created from contours',
         message: `${surface.name}: ${surface.triangles.length.toLocaleString()} triangles.`,
       });
-      setIsContourManagementVisible(true);
+      if (!options?.quiet) setIsContourManagementVisible(true);
       return surface;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -11203,27 +12688,33 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       setTimeout(() => setError(null), 5000);
       return null;
     } finally {
-      if (generationId) setCreatingTinGenerationId(null);
+      if (generationId && !options?.quiet) setCreatingTinGenerationId(null);
     }
-  }, [contourGenerations, lines, inclusionBoundaries, addGeneratedFile, addNotification, logActionToFieldbook, recordTimelineEvent]);
+  }, [contourGenerations, lines, points, closedTinBoundaryChoices, addGeneratedFile, addNotification, logActionToFieldbook, recordTimelineEvent]);
 
-  const handleExportTinSurface = useCallback((sourceTinId?: string, format: 'landxml' | 'native' = 'landxml'): SessionFile | null => {
+  const handleExportTinSurface = useCallback((sourceTinId?: string, format: TinExportFormat = 'landxml'): SessionFile | null => {
     const tin = (sourceTinId ? tinSurfaces.find(t => t.id === sourceTinId) : undefined) ?? tinSurfaces[tinSurfaces.length - 1];
     if (!tin) {
       setError('No TIN surface is loaded to export.');
       setTimeout(() => setError(null), 4000);
       return null;
     }
+    // LandXML exports go through the shared export dialog so the blocking
+    // review acknowledgement and metadata apply. .ait keeps its direct path.
+    if (format === 'landxml') {
+      openExportDialog({ format: 'landxml', source: 'tin-surface', preselect: { surfaceIds: [tin.id] } });
+      return null;
+    }
     try {
-      const content = format === 'native' ? tinSurfaceToNativeTin(tin) : tinSurfaceToLandXml(tin);
+      const content = tinSurfaceToAit(tin);
       const fileName = uniqueTinExportName(tin, format);
       const file: SessionFile = { name: fileName, content };
       addGeneratedFile(file);
       triggerDownload(
-        new Blob([content], { type: format === 'native' ? 'text/plain;charset=utf-8' : 'application/xml;charset=utf-8' }),
+        new Blob([content], { type: 'application/vnd.landsurv.ait+json;charset=utf-8' }),
         fileName
       );
-      logActionToFieldbook(`Exported TIN "${tin.name}" as ${format === 'native' ? 'native .tin' : 'LandXML'} (${fileName}).`);
+      logActionToFieldbook(`Exported TIN "${tin.name}" as LandSurv.ai proprietary Ai-TIN (.ait) (${fileName}).`);
       return file;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -11231,7 +12722,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       setTimeout(() => setError(null), 5000);
       return null;
     }
-  }, [tinSurfaces, addGeneratedFile, logActionToFieldbook]);
+  }, [tinSurfaces, addGeneratedFile, logActionToFieldbook, openExportDialog]);
 
   const handleSetTinSurfaceDisplayMode = useCallback((tinId: string, mode: 'wireframe' | 'shaded' | 'hidden'): boolean => {
     if (tinId === 'tin-autodraft-survey-points') {
@@ -11260,7 +12751,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       setContourSettings(prev => ({ ...prev, sourceType: 'tin', sourceTinId: surface.id }));
       addGeneratedFile({
         name: sessionFile.name,
-        content: sessionFile.content || tinSurfaceToNativeTin(surface),
+        content: sessionFile.content ?? '',
         fileData: sessionFile.fileData,
       });
 
@@ -11334,7 +12825,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
   const handleImportTin = useCallback(() => {
     const input = document.createElement('input');
     input.type = 'file';
-    input.accept = '.tin,.landxml,.xml,text/xml,application/xml';
+    input.accept = '.tin,.ait,.landxml,.xml,text/xml,application/xml,application/vnd.landsurv.ait+json';
     input.onchange = async (event) => {
       const file = (event.target as HTMLInputElement).files?.[0];
       if (!file) return;
@@ -11406,30 +12897,40 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     return () => scoutActivityStore.setStopHandler(null);
   }, [handleScoutStop]);
 
+  /**
+   * Open TIN Surfaces docked in the Agent Tool Shelf. The surface acts on the
+   * live mesh, so catalog and CACP launches dock beside the canvas by default
+   * instead of starting as a floating window.
+   */
   const openTinSurfacesSurface = useCallback(() => {
-    openA2UISurface({
-      key: 'workspace-tin-surfaces',
-      definitionId: 'workspace-tin-surfaces',
-      title: 'TIN Surfaces',
-      subtitle: 'Create, import, and export surfaces',
-      category: 'workspace',
-      accent: 'cyan',
-      size: settings.a2ui?.defaultSize ?? 'standard',
-      source: 'workspace:tin-surfaces',
-      content: <A2UITinSurfaces />,
-    });
-  }, [settings.a2ui?.defaultSize]);
-
-  /** Surveyors Eye is a standard A2UI workspace tool with toolshelf/float/chat placement. */
-  const openGimbalVisionSurface = useCallback(() => {
     const message: ChatMessage = {
       role: MessageRole.MODEL,
-      text: 'Surveyors Eye is open in the Agent Tool Shelf. Use the placement controls to float it, return it to chat, or open it fullscreen.',
+      text: 'TIN Surfaces is open in the Agent Tool Shelf. Import an .ait or LandXML surface, or build one from the latest contours.',
+      a2ui: {
+        kind: 'workspace-tool',
+        agent: AgentType.CONTOURING_AGENT,
+        widgetType: 'tin-surfaces',
+        workspaceTool: 'tin-surfaces',
+        status: 'expanded',
+      },
+    };
+    setStandaloneA2UIMessage(message);
+    handleSetA2UIDockMode(message, 'toolshelf');
+  }, [handleSetA2UIDockMode]);
+
+  /** Visual QA is a standard A2UI workspace tool with toolshelf/float/chat placement. */
+  const openGimbalVisionSurface = useCallback(() => {
+    // Opening the surface is an explicit Eye interaction, so keep the quick
+    // thought available after the panel closes even if it was dismissed before.
+    setShowVisionHUD(true);
+    const message: ChatMessage = {
+      role: MessageRole.MODEL,
+      text: 'Visual QA is open in the Agent Tool Shelf. Use the placement controls to float it, return it to chat, or open it fullscreen.',
       a2ui: {
         kind: 'workspace-tool',
         agent: AgentType.CAD_MANAGER,
-        widgetType: 'surveyors-eye',
-        workspaceTool: 'surveyors-eye',
+        widgetType: 'visual-qa',
+        workspaceTool: 'visual-qa',
         status: 'expanded',
       },
     };
@@ -11456,11 +12957,11 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     });
   }, [settings.a2ui?.defaultSize, contourGenerations]);
 
-  // OS-level .tin/.landxml launches dispatch this event from index.tsx.
+  // OS-level .tin/.ait/.landxml launches dispatch this event from index.tsx.
   useEffect(() => {
     const onLaunchFiles = (event: Event) => {
       const files = (event as CustomEvent<{ files?: File[] }>).detail?.files ?? [];
-      const tinFiles = files.filter(file => /\.(tin|landxml|xml)$/i.test(file.name));
+      const tinFiles = files.filter(file => /\.(tin|ait|landxml|xml)$/i.test(file.name));
       if (tinFiles.length === 0) return;
       void (async () => {
         for (const file of tinFiles) {
@@ -11753,6 +13254,16 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     [lines],
   );
 
+  const steepSlopePreCullOverlayAvailable = useMemo(
+    () => lines.some(l => l.type === 'steep-slope-preview'),
+    [lines],
+  );
+
+  const steepSlopePreCullOverlayVisible = useMemo(
+    () => lines.some(l => l.type === 'steep-slope-preview' && !l.hidden),
+    [lines],
+  );
+
   const handleRunSteepSlopeFromPanel = useCallback((
     tinId: string,
     minComponentLinearSpan: number,
@@ -11765,6 +13276,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       return null;
     }
 
+    let timelineFeatureStarted = false;
     try {
       const run = runSteepSlopeAnalysis(tin, {
         sourceTinId: tin.id,
@@ -11773,10 +13285,13 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
         bands,
         includeBoundaryId,
       });
-      const ssLines = steepSlopeRunToSurveyLines(tin, run);
+      // Healed fills (filtered components absorbed by their neighbors) plus a
+      // hidden raw overlay so the panel can compare against the pre-cull state.
+      const ssLines = steepSlopeRunToSurveyLines(tin, run, { includePreCullOverlay: true });
+      timelineFeatureStarted = beginSteepSlopeTimelineFeature(steepSlopeRunDetail(run, tin));
       setSteepSlopeRuns(prev => [...prev, run]);
       setLines(prev => [
-        ...prev.filter(l => l.type !== 'steep-slope'),
+        ...prev.filter(l => l.type !== 'steep-slope' && l.type !== 'steep-slope-preview'),
         ...ssLines,
       ]);
       setLinesVisible(true);
@@ -11785,16 +13300,66 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       );
       return run;
     } catch (err) {
+      if (timelineFeatureStarted) timeline.cancelFeature();
       const msg = err instanceof Error ? err.message : String(err);
       setError(`Steep Slope Error: ${msg}`);
       return null;
     }
-  }, [steepSlopeTinSurfaces, setSteepSlopeRuns, setLines, setLinesVisible, logActionToFieldbook]);
+  }, [
+    steepSlopeTinSurfaces,
+    beginSteepSlopeTimelineFeature,
+    steepSlopeRunDetail,
+    timeline.cancelFeature,
+    setSteepSlopeRuns,
+    setLines,
+    setLinesVisible,
+    logActionToFieldbook,
+  ]);
+
+  // Auto Draft runs the same analysis from its phase list; keep it on the same
+  // timeline contract instead of leaving it as an unmanaged canvas edit.
+  const handleAutoDraftSteepSlopes = useCallback(async () => {
+    // Reuse the shared survey-points TIN when available so the run's
+    // sourceTinId resolves in the Steep Slope agent's report panel.
+    const tin = steepSlopeTinSurfaces[0]
+      ?? buildTinFromPoints(points, { name: 'Auto Draft TIN' });
+    if (!tin) throw new Error('Need at least 3 points with elevations to build a TIN.');
+    const run = runSteepSlopeAnalysis(tin, { sourceTinId: tin.id });
+    const ssLines = steepSlopeRunToSurveyLines(tin, run, { includePreCullOverlay: true });
+    beginSteepSlopeTimelineFeature(steepSlopeRunDetail(run, tin));
+    setSteepSlopeRuns(prev => [...prev, run]);
+    setLines(prev => [
+      ...prev.filter(l => l.type !== 'steep-slope' && l.type !== 'steep-slope-preview'),
+      ...ssLines,
+    ]);
+    logActionToFieldbook(
+      `Auto Draft: steep-slope analysis — ${run.keptTriangleCount}/${run.analyzedTriangleCount} triangles in kept slope bands.`
+    );
+    return { kept: run.keptTriangleCount, analyzed: run.analyzedTriangleCount };
+  }, [
+    steepSlopeTinSurfaces,
+    points,
+    beginSteepSlopeTimelineFeature,
+    steepSlopeRunDetail,
+    setSteepSlopeRuns,
+    setLines,
+    logActionToFieldbook,
+  ]);
 
   const handleToggleSteepSlopeGeometryVisibility = useCallback(() => {
     setLines(prev => {
-      const anyVisible = prev.some(l => l.type === 'steep-slope' && !l.hidden);
-      return prev.map(l => l.type === 'steep-slope' ? { ...l, hidden: anyVisible ? true : undefined } : l);
+      const isSlopeFill = (l: SurveyLine) => l.type === 'steep-slope' || l.type === 'steep-slope-preview';
+      const anyVisible = prev.some(l => isSlopeFill(l) && !l.hidden);
+      return prev.map(l => isSlopeFill(l) ? { ...l, hidden: anyVisible ? true : undefined } : l);
+    });
+  }, [setLines]);
+
+  const handleToggleSteepSlopePreCullOverlay = useCallback(() => {
+    setLines(prev => {
+      const anyVisible = prev.some(l => l.type === 'steep-slope-preview' && !l.hidden);
+      return prev.map(l => l.type === 'steep-slope-preview'
+        ? { ...l, hidden: anyVisible ? true : undefined }
+        : l);
     });
   }, [setLines]);
 
@@ -11805,7 +13370,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
   }, []);
 
   const handleClearSteepSlopeGeometry = useCallback(() => {
-    setLines(prev => prev.filter(l => l.type !== 'steep-slope'));
+    setLines(prev => prev.filter(l => l.type !== 'steep-slope' && l.type !== 'steep-slope-preview'));
   }, [setLines]);
 
   const handleOpenSteepSlopeReport = useCallback(() => {
@@ -11924,6 +13489,8 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     bboxWgs84?: [number, number, number, number];
     serviceUrl?: string;
     resolvedSource?: string;
+    breaklineCount?: number;
+    breaklineLayer?: string;
   }> => {
     // USGS National Map layers arrive pre-classified (index / intermediate /
     // supplemental) and each gets its own CAD layer; custom/state services keep
@@ -11931,6 +13498,12 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     const layerName = opts?.layerName ?? 'ESRI-CONTOUR';
     const clearPrefix = opts?.clearPrefix ?? 'ESRI-CONTOUR';
     const inclusionScope = opts?.inclusionScope === 'outside' ? 'outside' : 'inside';
+    // Clearinghouses that publish breaklines with their contours (PASDA today)
+    // get those breaklines pulled by default, onto their own CAD layer.
+    // `includeBreaklines: false` keeps a contours-only fetch.
+    const breaklineSource = opts?.includeBreaklines === false
+      ? null
+      : getBreaklineSourceForContourService(serviceUrl)?.source ?? null;
     let resolvedBboxWgs84: [number, number, number, number] | null = null;
     setIsFetchingEsri(true);
     setError(null);
@@ -11943,11 +13516,22 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       // Inclusion polygon (project coords) used to trim returned contours to the
       // actual boundary shape rather than just its bounding rectangle.
       let inclusionPolygon: { x: number; y: number }[] | null = null;
+      // Boundary chosen in conversation. Hoisted so the saved generation records
+      // the same scope the fetch actually used, before React state settles.
+      let requestedBoundary: ContourBoundaryChoice | null = null;
 
       dbgLog('ESRI', { step: '1-start', serviceUrl, mode, descriptionText, epsg });
 
       if (mode === 'inclusion') {
-        const activeB = activeInclusionBoundaryRef.current;
+        requestedBoundary = opts?.boundaryId
+          ? closedTinBoundaryChoices.find(choice => choice.id === opts.boundaryId) ?? null
+          : null;
+        if (opts?.boundaryId && !requestedBoundary) {
+          throw new Error(`The selected contour boundary "${opts.boundaryId}" is no longer a closed inclusion boundary or AOI.`);
+        }
+        const activeB = requestedBoundary
+          ? { id: requestedBoundary.id, name: requestedBoundary.name, polylineId: requestedBoundary.polylineId }
+          : activeInclusionBoundaryRef.current;
         const inclusionLines = lines.filter(l => l.type === 'inclusion' && (!activeB || l.polylineId === activeB.polylineId));
         if (inclusionLines.length === 0) {
           throw new Error(activeB ? `Active inclusion boundary "${activeB.name}" has no lines.` : 'No inclusion lines drawn. Use the canvas Inclusion tool to draw a boundary first.');
@@ -11972,11 +13556,15 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
           }
         }
         if (!found || !isFinite(x0)) throw new Error('Could not read coordinates from inclusion lines. Ensure points are placed on the canvas.');
-        xmin = x0; ymin = y0; xmax = x1; ymax = y1;
+        const inclusionSegments = resolveInclusionSegments(lines, points, activeB?.polylineId ?? null);
+        const bounds = inclusionBoundsProjected(inclusionSegments);
+        if (bounds) [xmin, ymin, xmax, ymax] = bounds;
         inSR = epsg || 4326;
         // Chain the inclusion segments into a closed ring for polygon trimming.
-        const ring = inclSegPairs.length >= 3 ? buildPolygonFromSegments(inclSegPairs) : [];
-        inclusionPolygon = ring.length >= 3 ? ring : null;
+        const rings = buildInclusionRings(inclusionSegments);
+        inclusionPolygon = rings.length > 0
+          ? rings[0].vertices.map(vertex => ({ x: vertex.x, y: vertex.y }))
+          : null;
         dbgLog('ESRI', { step: '1-bbox-inclusion', xmin, ymin, xmax, ymax, inSR, polygonVertices: inclusionPolygon?.length ?? 0 });
       } else if (mode === 'project') {
         // Project extent: use the loaded, georeferenced survey points with a
@@ -12007,7 +13595,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
           [ptXmin - padX, ptYmax + padY],
         ];
         const wgs84 = corners.map(([x, y]) =>
-          proj4mod(`EPSG:${projectEpsg}`, 'EPSG:4326', [x, y]) as [number, number]);
+          proj4mod(projectionProj4Key(projectEpsg), 'EPSG:4326', [x, y]) as [number, number]);
         xmin = Math.min(...wgs84.map(([lon]) => lon));
         xmax = Math.max(...wgs84.map(([lon]) => lon));
         ymin = Math.min(...wgs84.map(([, lat]) => lat));
@@ -12054,8 +13642,8 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
             const ptYmin = Math.min(...(points as Array<{ northing: number }>).map(p => p.northing));
             const ptXmax = Math.max(...(points as Array<{ easting: number }>).map(p => p.easting));
             const ptYmax = Math.max(...(points as Array<{ northing: number }>).map(p => p.northing));
-            const swWgs = proj4mod(`EPSG:${epsg}`, 'EPSG:4326', [ptXmin, ptYmin]) as [number, number];
-            const neWgs = proj4mod(`EPSG:${epsg}`, 'EPSG:4326', [ptXmax, ptYmax]) as [number, number];
+            const swWgs = proj4mod(projectionProj4Key(epsg), 'EPSG:4326', [ptXmin, ptYmin]) as [number, number];
+            const neWgs = proj4mod(projectionProj4Key(epsg), 'EPSG:4326', [ptXmax, ptYmax]) as [number, number];
             // Only clip if the survey points actually fall inside the Nominatim bbox
             if (swWgs[0] >= xmin - 0.01 && neWgs[0] <= xmax + 0.01 &&
                 swWgs[1] >= ymin - 0.01 && neWgs[1] <= ymax + 0.01) {
@@ -12073,21 +13661,131 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       // The inclusion mode bbox is in the project coordinate system (inSR=epsg).
       // Step 2 only converts coordinates when inSR===4326, so we convert here
       // first. Description mode is already WGS84 and skips this.
+      //
+      // State Plane zones are stored as private SPCS83 ids (PA South 27049) and
+      // registered in proj4 under SPCS83:27049 or their authoritative EPSG code
+      // (2272) — never under EPSG:27049. Using a raw `EPSG:${inSR}` key throws,
+      // and the old silent catch then sent project feet to every downstream GIS
+      // request as if they were lon/lat (the "not a valid WGS84 extent" error).
       if (mode === 'inclusion' && inSR !== 4326 && inSR) {
-        try {
-          const proj4mod = (await import('proj4')).default;
-          const sw = proj4mod(`EPSG:${inSR}`, 'EPSG:4326', [xmin, ymin]);
-          const ne = proj4mod(`EPSG:${inSR}`, 'EPSG:4326', [xmax, ymax]);
-          xmin = sw[0]; ymin = sw[1]; xmax = ne[0]; ymax = ne[1];
-          inSR = 4326;
-          dbgLog('ESRI', { step: '1b-inclusion-to-wgs84', originalEpsg: epsg, xmin, ymin, xmax, ymax });
-        } catch (e) {
-          dbgLog('ESRI', { step: '1b-inclusion-to-wgs84-error', error: String(e) });
-          /* keep project coords � query will still run, may return 0 features */
+        const projectCrs = projectionProj4Key(inSR);
+        const inclusionBbox = [xmin, ymin, xmax, ymax] as [number, number, number, number];
+        const wgs84Bbox = bboxToWgs84(inclusionBbox, inSR);
+        if (!wgs84Bbox) {
+          dbgLog('ESRI', { step: '1b-inclusion-to-wgs84-error', projectCrs, bbox: inclusionBbox });
+          throw new Error(
+            `Cannot convert the inclusion boundary from ${projectionDisplayCode(epsg)} to WGS84, so it cannot be queried against a GIS service. ` +
+            `Check the project projection and the inclusion boundary coordinates.`,
+          );
         }
+        xmin = wgs84Bbox[0]; ymin = wgs84Bbox[1]; xmax = wgs84Bbox[2]; ymax = wgs84Bbox[3];
+        inSR = 4326;
+        dbgLog('ESRI', { step: '1b-inclusion-to-wgs84', originalEpsg: epsg, projectCrs, xmin, ymin, xmax, ymax });
       }
 
       resolvedBboxWgs84 = [xmin, ymin, xmax, ymax];
+
+      // -- 1d. Direct LiDAR DEM ImageServer extraction ------------------------
+      // When the selected or fallback endpoint is a bare-earth LiDAR DEM
+      // ImageServer (e.g. KyFromAbove, IndianaMap, NC OneMap, DOGAMI, or USGS
+      // 3DEP 1m `3DEPElevation/ImageServer`), sample its 32-bit float GeoTIFF
+      // grid directly and extract crisp contours + a reusable TIN surface!
+      if (/\/ImageServer(?:\/exportImage)?\/?$/i.test(serviceUrl)) {
+        const { fetchContoursFromDemImageServer } = await import('./services/demContourService.ts');
+        const demLayerName = opts?.layerName ?? 'LIDAR-DEM-CONTOUR';
+        const demClearPrefix = opts?.clearPrefix ?? demLayerName;
+        const targetEpsg = epsg || 3857;
+        const isKnownFeet = /\b(?:2ft|5ft|feet|_ft|kyaped|ql2_dem_2_5ft|md_dem_feet|osip_dem|digital_terrain_model|wadnr|lidar_dem)\b/i.test(serviceUrl);
+        const demRes = await fetchContoursFromDemImageServer(
+          {
+            name: serviceUrl.includes('3DEPElevation')
+              ? 'USGS 3DEP Dynamic LiDAR DEM'
+              : 'State LiDAR Bare-Earth DEM',
+            url: serviceUrl,
+            resolutionLabel: 'LiDAR DEM',
+            verticalUnits: isKnownFeet ? 'feet' : 'meters',
+            attribution: 'Public LiDAR DEM ImageServer',
+          },
+          resolvedBboxWgs84,
+          {
+            contourInterval: contourSettings.contourInterval || 2,
+            majorInterval: contourSettings.majorInterval || 10,
+            smoothing: contourSettings.smoothing,
+            showLabels: contourSettings.showLabels,
+            labelDensity: contourSettings.labelDensity,
+            projectEpsg: targetEpsg,
+            linearUnits: String(settings.linearUnits ?? ''),
+            inclusionPolygon: mode === 'inclusion' ? inclusionPolygon : null,
+            inclusionScope,
+            layerName: demLayerName,
+          },
+        );
+        if (demRes.lines.length === 0) {
+          throw new Error(`DEM ImageServer returned flat or empty terrain at ${contourSettings.contourInterval || 2}ft interval.`);
+        }
+        const now = new Date().toISOString();
+        const generationId = `dem-gen-${Date.now()}`;
+        const generatedLines = demRes.lines.map(l => ({ ...l, contourGenId: generationId }));
+        const onlineLabels = demRes.labels.map(label => ({ ...label, contourGenId: generationId }));
+        const demGeneration: ContourGeneration = {
+          id: generationId,
+          name: `${demRes.sourceLabel} (${contourSettings.contourInterval || 2}ft)`,
+          createdAt: now,
+          lastGeneratedAt: now,
+          settings: {
+            ...contourSettings,
+            inclusionMode: mode === 'inclusion' ? inclusionScope : contourSettings.inclusionMode,
+          },
+          activeInclusionBoundaryId: requestedBoundary?.id ?? activeInclusionBoundaryRef.current?.id ?? null,
+          pointCount: demRes.validSampleCount,
+          elevationRange: Number.isFinite(demRes.minElevation)
+            ? { min: demRes.minElevation, max: demRes.maxElevation }
+            : null,
+          isoPaths: demRes.isoPaths,
+          labels: onlineLabels,
+          visible: true,
+          source: 'esri',
+          serviceUrl,
+        };
+        setTinSurfaces(prev => [...prev, demRes.tin]);
+        setLines((prev: SurveyLine[]) => [
+          ...prev.filter((l: SurveyLine) => !l.layer?.startsWith(demClearPrefix)),
+          ...generatedLines,
+        ]);
+        setContourGenerations(prev => [...prev, demGeneration]);
+        setContourLabels(prev => [
+          ...prev.filter(label => label.contourGenId !== generationId),
+          ...onlineLabels,
+        ]);
+        setContourFocusRequest({ id: generationId, token: Date.now() });
+        setLinesVisible(true);
+        setCadLayerVisibility(prev => ({ ...prev, [demLayerName]: true }));
+        const scopeSummary = mode === 'inclusion' ? ` (${inclusionScope} inclusion boundary)` : '';
+        const summary = `Extracted ${generatedLines.length.toLocaleString()} contour segments (${contourSettings.contourInterval || 2}ft interval)${scopeSummary} and built TIN "${demRes.tin.name}" from ${demRes.sourceLabel} (${demRes.gridWidth}×${demRes.gridHeight} LiDAR grid, elev ${demRes.minElevation.toFixed(1)}–${demRes.maxElevation.toFixed(1)} ft).`;
+        logActionToFieldbook(summary);
+        showView('canvas');
+        let minE = Infinity, maxE = -Infinity, minN = Infinity, maxN = -Infinity;
+        for (const line of generatedLines) {
+          if (!line.fromPt || !line.toPt) continue;
+          minE = Math.min(minE, line.fromPt.x, line.toPt.x);
+          maxE = Math.max(maxE, line.fromPt.x, line.toPt.x);
+          minN = Math.min(minN, line.fromPt.y, line.toPt.y);
+          maxN = Math.max(maxN, line.fromPt.y, line.toPt.y);
+        }
+        if (Number.isFinite(minE) && Number.isFinite(maxE) && maxE > minE && maxN > minN) {
+          setTimeout(() => canvas2dRef.current?.zoomToBbox(minE, maxE, minN, maxN, 0.15), 150);
+        }
+        return {
+          ok: true,
+          featureCount: demRes.isoPaths.length,
+          segmentCount: generatedLines.length,
+          layerName: demLayerName,
+          message: summary,
+          bboxWgs84: resolvedBboxWgs84,
+          serviceUrl,
+          resolvedSource: demRes.sourceLabel,
+        };
+      }
 
       // -- 2. Query ESRI REST service -----------------------------------------
       // First, fetch service metadata to get its native spatial reference so we
@@ -12097,37 +13795,44 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       // their native SR).
       let queryXmin = xmin, queryYmin = ymin, queryXmax = xmax, queryYmax = ymax;
       let queryInSR = inSR;
-      // Always ask for WGS84 output. PASDA and 3DEP may silently ignore an
-      // unsupported State Plane outSR and return their native coordinates;
-      // 4326 is universally supported, and the response's actual SR is used
-      // when converting the geometry below.
+      // Ask for the service's own native output. ArcGIS reprojects native
+      // State Plane -> WGS84 with its own datum transform, and proj4 cannot
+      // invert that exactly (PASDA North measures ~3 ft off). Native output is
+      // what matches a direct download; the response's reported SR is still
+      // checked before converting below.
       let queryOutSR = 4326;
 
       // Preflight: probe the service metadata. Cheaper than the query endpoint
       // and lets us surface upstream outages ("Service ... not started", auth
       // failures, wrong URL) with a clear, actionable message instead of the
       // opaque relayed 500 that shows up later on /query.
+      const { fetchEsriJson, autoGeneralizationTolerance } = await import('./services/esriRestClient.ts');
       let svcInfo: any = null;
       try {
-        const svcInfoResp = await fetch(`${serviceUrl}?f=json`);
-        if (!svcInfoResp.ok) {
-          throw new Error(translateEsriUpstreamError({ httpStatus: svcInfoResp.status, httpStatusText: svcInfoResp.statusText }, serviceUrl));
-        }
-        const svcInfoJson = await svcInfoResp.json();
-        if (svcInfoJson?.error) {
-          throw new Error(translateEsriUpstreamError({ arcgisError: svcInfoJson.error }, serviceUrl));
-        }
-        svcInfo = svcInfoJson;
+        svcInfo = await fetchEsriJson<any>(`${serviceUrl}?f=json`, {
+          timeoutMs: 15_000,
+          retries: 1,
+          log: (m, p) => dbgLog('ESRI', { msg: m, ...((p as object) ?? {}) }),
+        });
       } catch (svcErr) {
         dbgLog('ESRI', { step: '2-preflight-error', error: String(svcErr) });
         throw svcErr;
       }
 
+      const supportsPagination = Boolean(
+        svcInfo?.advancedQueryCapabilities?.supportsPagination ?? svcInfo?.supportsPagination,
+      );
+      const maxRecordCount = Number(svcInfo?.maxRecordCount) || 2000;
+      const oidField =
+        svcInfo?.objectIdField ||
+        svcInfo?.fields?.find((f: { type?: string; name?: string }) => f?.type === 'esriFieldTypeOID')?.name ||
+        '';
+
       if (inSR === 4326 && svcInfo) {
         // Layer endpoints (/MapServer/N) put spatialReference inside extent;
         // service-level endpoints (/MapServer) put it at the top level.
         const srObj = svcInfo?.spatialReference ?? svcInfo?.extent?.spatialReference;
-        const nativeWkid: number | undefined = srObj?.latestWkid ?? srObj?.wkid;
+        const nativeWkid = esriServiceNativeWkid(svcInfo) ?? undefined;
         dbgLog('ESRI', { step: '2-svc-info', srObj, nativeWkid, svcInfoTopLevelKeys: Object.keys(svcInfo) });
         if (nativeWkid && nativeWkid !== 4326) {
           // Convert WGS84 bbox to the service's native SR
@@ -12137,8 +13842,9 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
             const ne = proj4mod('EPSG:4326', `EPSG:${nativeWkid}`, [xmax, ymax]);
             queryXmin = sw[0]; queryYmin = sw[1]; queryXmax = ne[0]; queryYmax = ne[1];
             queryInSR = nativeWkid;
-            // Keep outSR at 4326. The query bbox uses the native SR for older
-            // servers that only accept native input, but output stays WGS84.
+            queryOutSR = nativeWkid;
+            // Native in / native out — the bbox is already in the native SR,
+            // so asking for native output adds no conversion that could shift it.
             dbgLog('ESRI', { step: '2-converted', nativeWkid, queryXmin, queryYmin, queryXmax, queryYmax, queryInSR, queryOutSR, projectEpsg: epsg });
           } catch (proj4err) {
             dbgLog('ESRI', { step: '2-proj4-error', error: String(proj4err) });
@@ -12149,36 +13855,72 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
         }
       }
 
-      // -- 3. Query helper (single tile) --------------------------------------
+      // -- 3. Query helper (single tile with resultOffset pagination) ---------
       type EsriFeature = { geometry?: { paths?: number[][][] }; attributes?: Record<string, unknown> };
       const fetchTile = async (
         qXmin: number, qYmin: number, qXmax: number, qYmax: number,
         queryInSr = queryInSR,
         queryOutSr = queryOutSR,
+        paginate = supportsPagination,
       ) => {
-        const tileParams = new URLSearchParams({
-          where: '1=1',
-          geometry: `${qXmin},${qYmin},${qXmax},${qYmax}`,
-          geometryType: 'esriGeometryEnvelope',
-          inSR: String(queryInSr),
-          spatialRel: 'esriSpatialRelIntersects',
-          outFields: '*',
-          returnGeometry: 'true',
-          outSR: String(queryOutSr),
-          f: 'json',
-        });
-        const url = `${serviceUrl}/query?${tileParams.toString()}`;
-        const r = await fetch(url);
-        if (!r.ok) throw new Error(translateEsriUpstreamError({ httpStatus: r.status, httpStatusText: r.statusText }, serviceUrl));
-        const d = await r.json();
-        if (d.error) throw new Error(translateEsriUpstreamError({ arcgisError: d.error }, serviceUrl));
+        const allTileFeatures: EsriFeature[] = [];
+        let tileExceeded = false;
+        let outWkid: number | null = null;
+        let firstUrl = '';
+        const maxPages = paginate ? 6 : 1;
+
+        for (let page = 0; page < maxPages; page++) {
+          const tileParams = new URLSearchParams({
+            where: '1=1',
+            geometry: `${qXmin},${qYmin},${qXmax},${qYmax}`,
+            geometryType: 'esriGeometryEnvelope',
+            inSR: String(queryInSr),
+            spatialRel: 'esriSpatialRelIntersects',
+            outFields: '*',
+            returnGeometry: 'true',
+            outSR: String(queryOutSr),
+            f: 'json',
+          });
+          // Contour layers are vertex-dense: a two-mile PA tile is ~30 MB at
+          // full detail, which exceeds the GIS proxy's payload cap and failed
+          // the whole source. Simplify server-side (≤1 output unit) so
+          // county-scale fetches stay inside the limit with no visible loss.
+          // The offset is in outSR units, so it is only sent for projected SRs.
+          const simplifyOffset = queryOutSr === 4326 || queryOutSr === 4490
+            ? 0
+            : Math.min(1, autoGeneralizationTolerance([qXmin, qYmin, qXmax, qYmax], 20_000));
+          if (simplifyOffset > 0) {
+            tileParams.set('maxAllowableOffset', simplifyOffset.toFixed(4));
+          }
+          if (paginate && (page > 0 || supportsPagination)) {
+            tileParams.set('resultOffset', String(page * maxRecordCount));
+            tileParams.set('resultRecordCount', String(maxRecordCount));
+            if (oidField) tileParams.set('orderByFields', String(oidField));
+          }
+          const url = `${serviceUrl}/query?${tileParams.toString()}`;
+          if (page === 0) firstUrl = url;
+          const d = await fetchEsriJson<any>(url, {
+            timeoutMs: 22_000,
+            retries: 2,
+            log: (m, p) => dbgLog('ESRI', { msg: m, ...((p as object) ?? {}) }),
+          });
+          const batch = (d.features ?? []) as EsriFeature[];
+          allTileFeatures.push(...batch);
+          if (outWkid == null) outWkid = esriSpatialReferenceWkid(d.spatialReference) ?? null;
+          const batchExceeded = !!d.exceededTransferLimit || batch.length >= maxRecordCount;
+          if (!batchExceeded || batch.length === 0) {
+            tileExceeded = false;
+            break;
+          }
+          tileExceeded = true;
+          if (!paginate) break;
+        }
+
         return {
-          features: (d.features ?? []) as EsriFeature[],
-          exceeded: !!d.exceededTransferLimit,
-          // Never assume the server honored outSR. PASDA/3DEP can return
-          // native coordinates even when outSR asked for State Plane.
-          outWkid: esriSpatialReferenceWkid(d.spatialReference),
-          url,
+          features: allTileFeatures,
+          exceeded: tileExceeded,
+          outWkid: outWkid ?? undefined,
+          url: firstUrl,
         };
       };
 
@@ -12206,70 +13948,45 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       let exceededTransferLimit = rootTile.exceeded;
       let tilesFetched = 1;
       let tilesSubdivided = 0;
-      let userStoppedTiling = false;
+      const userStoppedTiling = false;
 
-      // -- 3b. Auto-tile if transfer limit hit --------------------------------
-      if (rootTile.exceeded && typeof window !== 'undefined') {
-        const proceed = window.confirm(
-          'Transfer limit reached on the initial ESRI query � only a partial set of contours was returned.\n\n' +
-          'Auto-tile this area into smaller pieces to capture full coverage?\n' +
-          '(Multiple requests will be made � you will be prompted again every 8 tiles.)'
-        );
-        if (proceed) {
-          // BFS subdivision: split the root bbox into quadrants and recurse on
-          // any tile that still hits the transfer limit, bounded by a minimum
-          // tile size (~1/64 of the original span) to prevent runaway depth.
-          const rootW = queryXmax - queryXmin;
-          const rootH = queryYmax - queryYmin;
-          const MIN_W = rootW / 64;
-          const MIN_H = rootH / 64;
-          const queue: Array<[number, number, number, number]> = [];
-          const splitInto4 = (a: number, b: number, c: number, d: number) => {
-            const mx = (a + c) / 2, my = (b + d) / 2;
-            queue.push([a, b, mx, my], [mx, b, c, my], [a, my, mx, d], [mx, my, c, d]);
-          };
-          // Discard the partial root result and start fresh from the four quadrants
-          // (each tile re-queries its full sub-bbox so we don't lose coverage).
-          features = [];
-          exceededTransferLimit = false;
-          splitInto4(queryXmin, queryYmin, queryXmax, queryYmax);
+      // -- 3b. Non-blocking adaptive quadtree subdivision if transfer limit hit --
+      if (rootTile.exceeded) {
+        const rootW = queryXmax - queryXmin;
+        const rootH = queryYmax - queryYmin;
+        const MIN_W = rootW / 32;
+        const MIN_H = rootH / 32;
+        const MAX_AUTO_TILES = 24;
+        const queue: Array<[number, number, number, number]> = [];
+        const splitInto4 = (a: number, b: number, c: number, d: number) => {
+          const mx = (a + c) / 2, my = (b + d) / 2;
+          queue.push([a, b, mx, my], [mx, b, c, my], [a, my, mx, d], [mx, my, c, d]);
+        };
+        features = [];
+        exceededTransferLimit = false;
+        splitInto4(queryXmin, queryYmin, queryXmax, queryYmax);
 
-          const BATCH_PROMPT = 8;
-          let sinceLastPrompt = 0;
-          while (queue.length > 0) {
-            if (sinceLastPrompt >= BATCH_PROMPT) {
-              const cont = window.confirm(
-                `Fetched ${tilesFetched} tile(s) so far (${features.length} features).\n` +
-                `${queue.length} more tile(s) queued � continue?`
-              );
-              if (!cont) {
-                userStoppedTiling = true;
-                exceededTransferLimit = true;
-                break;
-              }
-              sinceLastPrompt = 0;
-            }
-            const [a, b, c, d] = queue.shift()!;
-            const tile = await fetchTile(a, b, c, d);
-            tilesFetched++;
-            sinceLastPrompt++;
-            if (tile.features.length > 0) features = features.concat(tile.features);
-            if (tile.exceeded) {
-              const w = c - a, h = d - b;
-              if (w > MIN_W && h > MIN_H) {
-                tilesSubdivided++;
-                splitInto4(a, b, c, d);
-              } else {
-                exceededTransferLimit = true; // hit floor � accept partial here
-              }
+        while (queue.length > 0 && tilesFetched < MAX_AUTO_TILES) {
+          const [a, b, c, d] = queue.shift()!;
+          const tile = await fetchTile(a, b, c, d, queryInSR, queryOutSR, false);
+          tilesFetched++;
+          if (tile.features.length > 0) features = features.concat(tile.features);
+          if (tile.exceeded) {
+            const w = c - a, h = d - b;
+            if (w > MIN_W && h > MIN_H && (tilesFetched + queue.length) < MAX_AUTO_TILES) {
+              tilesSubdivided++;
+              splitInto4(a, b, c, d);
+            } else {
+              exceededTransferLimit = true;
             }
           }
-          dbgLog('ESRI', { step: '4-tiling-done', tilesFetched, tilesSubdivided, queueRemaining: queue.length, totalFeatures: features.length, userStoppedTiling, stillExceeded: exceededTransferLimit });
         }
+        if (queue.length > 0) exceededTransferLimit = true;
+        dbgLog('ESRI', { step: '4-tiling-done', tilesFetched, tilesSubdivided, queueRemaining: queue.length, totalFeatures: features.length, userStoppedTiling, stillExceeded: exceededTransferLimit });
       }
 
       if (features.length === 0) {
-        const hint = exceededTransferLimit ? ' (transfer limit reached � try a smaller area)' : '';
+        const hint = exceededTransferLimit ? ' (transfer limit reached — try a smaller area)' : '';
         throw new Error(`Service returned no contour features for that area${hint}. Query: ${queryUrl.substring(0, 200)}`);
       }
 
@@ -12343,13 +14060,18 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       }
       if (newLines.length === 0) throw new Error('No valid polyline geometry in service response.');
 
-      // -- 4b. Trim contours to the inclusion polygon -------------------------
+      // -- 4b. Trim linework to the inclusion polygon -------------------------
       // The ESRI query only trims to the inclusion boundary's bounding box, so
       // clip each segment against the actual polygon and keep the inside pieces.
-      let outputLines = newLines;
-      if (mode === 'inclusion' && inclusionPolygon && inclusionPolygon.length >= 3) {
+      const clipToInclusion = (
+        sourceLines: SurveyLine[],
+        label: 'contours' | 'breaklines',
+      ): SurveyLine[] => {
+        if (mode !== 'inclusion' || !inclusionPolygon || inclusionPolygon.length < 3) {
+          return sourceLines;
+        }
         const clipped: SurveyLine[] = [];
-        for (const l of newLines) {
+        for (const l of sourceLines) {
           if (!l.fromPt || !l.toPt) continue;
           const z = l.fromPt.z ?? 0;
           const pieces = inclusionScope === 'outside'
@@ -12371,11 +14093,42 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
             });
           }
         }
-        dbgLog('ESRI', { step: '4b-clip-to-inclusion', inclusionScope, before: newLines.length, after: clipped.length });
-        if (clipped.length === 0) {
+        dbgLog('ESRI', { step: `4b-clip-${label}-to-inclusion`, inclusionScope, before: sourceLines.length, after: clipped.length });
+        if (clipped.length === 0 && label === 'contours') {
           throw new Error(`No contour segments fell ${inclusionScope} the inclusion boundary. Check that the boundary and project projection are correct.`);
         }
-        outputLines = clipped;
+        return clipped;
+      };
+      const outputLines = clipToInclusion(newLines, 'contours');
+
+      // -- 4c. Clearinghouse breaklines (PASDA and friends) -------------------
+      // Publishers that ship breaklines with their contour mosaics give us the
+      // exact hard edges the contours were derived from. Pull them by default
+      // onto their own layer; a breakline problem must never fail the contour
+      // fetch, so every failure becomes an explanatory note instead.
+      let breaklineLines: SurveyLine[] = [];
+      let breaklineNote = '';
+      let breaklineQueried = false;
+      if (breaklineSource) {
+        try {
+          const { fetchClearinghouseBreaklines } = await import('./services/clearinghouseBreaklines.ts');
+          const fetched = await fetchClearinghouseBreaklines({
+            breaklineSource,
+            bboxWgs84: resolvedBboxWgs84 ?? [xmin, ymin, xmax, ymax],
+            projectEpsg: epsg ?? null,
+            log: (message, payload) => dbgLog('BREAKLINE', { message, ...((payload as object) ?? {}) }),
+          });
+          breaklineQueried = true;
+          breaklineLines = clipToInclusion(fetched.lines, 'breaklines');
+          if (breaklineLines.length > 0) {
+            breaklineNote = `Breaklines were fetched too, by default, from ${fetched.sourceName}: ${breaklineLines.length.toLocaleString()} segments on their own layer ${fetched.layerName} (${fetched.attribution})${fetched.truncated ? ' — the breakline service hit its transfer limit, so breakline coverage is partial' : ''}. They are typed as surface breaklines and kept on their own layer, so they are available as hard edges for surface work and CAD export without mixing with the contour layers.`;
+          } else {
+            breaklineNote = `No ${fetched.sourceName} breaklines cover this extent, so only contours were imported.`;
+          }
+        } catch (breaklineErr) {
+          breaklineNote = `Breaklines were not imported: ${breaklineErr instanceof Error ? breaklineErr.message : String(breaklineErr)}. The contours above are unaffected.`;
+          dbgLog('BREAKLINE', { step: 'error', error: String(breaklineErr) });
+        }
       }
 
       const now = new Date().toISOString();
@@ -12404,7 +14157,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
           ...contourSettings,
           inclusionMode: mode === 'inclusion' ? inclusionScope : contourSettings.inclusionMode,
         },
-        activeInclusionBoundaryId: activeInclusionBoundaryRef.current?.id ?? null,
+        activeInclusionBoundaryId: requestedBoundary?.id ?? activeInclusionBoundaryRef.current?.id ?? null,
         pointCount: vertexKeys.size,
         elevationRange: Number.isFinite(minElevation)
           ? { min: minElevation, max: maxElevation }
@@ -12416,7 +14169,17 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
         serviceUrl,
       };
       const generatedLines = outputLines.map(line => ({ ...line, contourGenId: generationId }));
-      setLines((prev: SurveyLine[]) => [...prev.filter((l: SurveyLine) => !l.layer?.startsWith(clearPrefix)), ...generatedLines]);
+      const breaklineLayer = breaklineLines.length > 0 ? breaklineSource?.layerName : undefined;
+      // Replace the clearinghouse's previous breaklines even when this fetch
+      // found none, so a moved AOI never leaves stale breaklines behind.
+      const breaklineLayerToReplace = breaklineQueried ? breaklineSource?.layerName : undefined;
+      setLines((prev: SurveyLine[]) => [
+        ...prev.filter((l: SurveyLine) =>
+          !l.layer?.startsWith(clearPrefix) && !(breaklineLayerToReplace && l.layer === breaklineLayerToReplace),
+        ),
+        ...generatedLines,
+        ...breaklineLines,
+      ]);
       setContourGenerations(prev => [...prev, onlineGeneration]);
       setContourLabels(prev => [
         ...prev.filter(label => label.contourGenId !== generationId),
@@ -12427,14 +14190,18 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       // Newly fetched contours must be visible, otherwise the fetch looks like
       // it succeeded but nothing reaches the canvas.
       setLinesVisible(true);
-      setCadLayerVisibility(prev => ({ ...prev, [layerName]: true }));
-      dbgLog('ESRI', { step: '5-success', newLineCount: outputLines.length, exceededTransferLimit, tilesFetched });
+      setCadLayerVisibility(prev => ({
+        ...prev,
+        [layerName]: true,
+        ...(breaklineLayer ? { [breaklineLayer]: true } : {}),
+      }));
+      dbgLog('ESRI', { step: '5-success', newLineCount: outputLines.length, breaklineLineCount: breaklineLines.length, exceededTransferLimit, tilesFetched });
       const tileSummary = tilesFetched > 1 ? ` across ${tilesFetched} tile(s)${tilesSubdivided > 0 ? ` (${tilesSubdivided} further subdivided)` : ''}` : '';
       const partialNote = exceededTransferLimit
         ? (userStoppedTiling ? ' � tiling stopped by user, coverage is partial' : ' � transfer limit reached on the deepest tile(s), coverage may be partial')
         : '';
       const scopeSummary = mode === 'inclusion' ? ` — ${inclusionScope} the inclusion boundary` : '';
-      const summary = `Fetched ${outputLines.length} contour segments${scopeSummary} onto layer ${layerName} from ${serviceUrl} (${features.length} features${tileSummary}${partialNote}). Saved contour generation "${onlineGeneration.name}" for TIN creation.`;
+      const summary = `Fetched ${outputLines.length} contour segments${scopeSummary} onto layer ${layerName} from ${serviceUrl} (${features.length} features${tileSummary}${partialNote}). Saved contour generation "${onlineGeneration.name}" for TIN creation.${breaklineNote ? ` ${breaklineNote}` : ''}`;
       logActionToFieldbook(summary);
       showView('canvas');
       // Frame the imported contours so a fetch made from another view cannot
@@ -12464,6 +14231,8 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
         message: summary,
         bboxWgs84: resolvedBboxWgs84 ?? undefined,
         serviceUrl,
+        breaklineCount: breaklineLines.length,
+        breaklineLayer,
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -12485,7 +14254,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     } finally {
       setIsFetchingEsri(false);
     }
-  }, [lines, points, settings, contourSettings, logActionToFieldbook, showView, dbgLog, setLinesVisible, setCadLayerVisibility, setContourGenerations]);
+  }, [closedTinBoundaryChoices, lines, points, settings, contourSettings, logActionToFieldbook, showView, dbgLog, setLinesVisible, setCadLayerVisibility, setContourGenerations]);
 
   /**
    * Contour fetch for a user-selected source.
@@ -12494,9 +14263,9 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
    * narrowly-scoped conveniences without silently changing the chosen source:
    *   • no service URL supplied after the user chose "state GIS" — resolve the
    *     state registry / PASDA for that choice;
-   *   • a source that answers with zero features — only retry alternatives when
-   *     the caller explicitly sets `autoResolve`. The default is to report the
-   *     failure so the agent can ask the user which source to try next.
+   *   • a source that answers with zero features — retry verified alternatives
+   *     automatically. Callers can set `autoResolve: false` to keep a pinned
+   *     source's failure verbatim (for example, a diagnostic fetch).
    */
   const handleFetchEsriContours = useCallback(async (
     serviceUrl: string | undefined,
@@ -12539,6 +14308,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
 
     const tryResolvedSources = async (
       bbox: [number, number, number, number],
+      forceLive = false,
     ): Promise<{
       success: boolean;
       result?: Awaited<ReturnType<typeof handleFetchEsriContoursCore>>;
@@ -12546,6 +14316,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       lastResult?: Awaited<ReturnType<typeof handleFetchEsriContoursCore>> | null;
     }> => {
       const { resolveGisServices } = await import('./services/gisServiceResolver.ts');
+      const { recordWorkingGisSource, reportGisSourceOutcome } = await import('./services/scoutIndexClient.ts');
       const jurisdiction = jurisdictionForBbox(bbox);
       const scoutRun = beginScoutActivity(
         'Resolving contours',
@@ -12556,6 +14327,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
         bboxWgs84: bbox,
         state: jurisdiction?.state,
         county: jurisdiction?.county,
+        force: forceLive,
         signal: scoutRun.signal,
         onActivity: event => pushScoutActivity(scoutRun.id, event),
         log: (msg, payload) => dbgLog('Resolver', { msg, ...((payload as object) ?? {}) }),
@@ -12567,6 +14339,11 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
         );
         throw error;
       });
+      scoutActivityStore.setCandidates(scoutRun.id, resolution.candidates ?? []);
+      if (resolution.jurisdiction) scoutActivityStore.setJurisdiction(scoutRun.id, resolution.jurisdiction);
+      scoutActivityStore.setWarnings(scoutRun.id, resolution.warnings);
+      scoutActivityStore.setCacheHit(scoutRun.id, resolution.cached);
+      scoutActivityStore.setIndexHit(scoutRun.id, Boolean(resolution.fromIndex), resolution.indexLatencyMs);
       const verifiedCount = resolution.sources.filter(source => source.verified).length;
       finishScoutActivity(
         scoutRun.id,
@@ -12594,8 +14371,22 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
         };
         const retried = await handleFetchEsriContoursCore(source.url, mode, descriptionText, fallbackOpts);
         if (retried.ok) {
+          recordWorkingGisSource({
+            url: source.url,
+            kind: 'contours',
+            label: source.label,
+            provider: source.provider,
+            state: resolution.jurisdiction?.stateAbbr ?? jurisdiction?.state,
+            county: resolution.jurisdiction?.county ?? jurisdiction?.county,
+            bboxWgs84: bbox,
+            extentWgs84: source.extent ?? bbox,
+            geometryType: source.geometryType ?? 'esriGeometryPolyline',
+            wkid: source.wkid,
+            featureCount: retried.featureCount,
+            extra: { layerName: fallbackLayer },
+          });
           logActionToFieldbook(
-            `Contour source: ${source.label} returned geometry after the original source did not.`,
+            `Contour source: ${source.label} returned geometry.`,
           );
           return {
             success: true,
@@ -12610,8 +14401,55 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
             },
           };
         }
+        if (source.fromIndex) {
+          reportGisSourceOutcome({
+            url: source.url,
+            ok: false,
+            reason: retried.message || 'zero_features',
+            county: resolution.jurisdiction?.county ?? jurisdiction?.county,
+            bboxWgs84: bbox,
+          });
+        }
         lastResult = retried;
       }
+
+      // Auto-heal: if an instant-trust index shortcut failed on real fetch,
+      // immediately fall back to live discovery with force: true.
+      if (resolution.fromIndex && !forceLive) {
+        const healed = await tryResolvedSources(bbox, true);
+        if (healed.success) return healed;
+        if (healed.lastResult) lastResult = healed.lastResult;
+      }
+
+      // Tier 3 Fallback: State LiDAR DEM ImageServer -> USGS 3DEP 1m ImageServer
+      // Ensures EVERY US state produces high-resolution 1–2 ft contours & TINs
+      // even when no vector FeatureServer/MapServer exists for that state/county.
+      const { getDemSourcesForState } = await import('./utils/esriStateServices.ts');
+      const demCandidates = getDemSourcesForState(jurisdiction?.state ?? detectedProjectStateAbbr);
+      for (const dem of demCandidates) {
+        const demKey = dem.url.toLowerCase();
+        if (tried.has(demKey)) continue;
+        tried.add(demKey);
+        const demOpts: ContourFetchOptions = {
+          ...(opts ?? {}),
+          layerName: 'LIDAR-DEM-CONTOUR',
+          clearPrefix: 'LIDAR-DEM-CONTOUR',
+          contourType: undefined,
+        };
+        const demAttempt = await handleFetchEsriContoursCore(dem.url, mode, descriptionText, demOpts);
+        if (demAttempt.ok) {
+          logActionToFieldbook(`Contour source: extracted contours from ${dem.name} LiDAR DEM.`);
+          return {
+            success: true,
+            result: {
+              ...demAttempt,
+              resolvedSource: dem.name,
+            },
+          };
+        }
+        lastResult = demAttempt;
+      }
+
       return { success: false, resolution, lastResult };
     };
 
@@ -12641,7 +14479,32 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     }
 
     const first = await handleFetchEsriContoursCore(requested, mode, descriptionText, opts);
-    if (first.ok || opts?.autoResolve !== true || !first.bboxWgs84) return first;
+    if (first.ok) {
+      if (first.featureCount > 0 && first.bboxWgs84) {
+        const jurisdiction = jurisdictionForBbox(first.bboxWgs84);
+        void import('./services/scoutIndexClient.ts').then(({ recordWorkingGisSource }) => {
+          recordWorkingGisSource({
+            url: requested,
+            kind: 'contours',
+            label: first.resolvedSource || opts?.layerName || 'ESRI Contours',
+            provider: /pasda\.psu\.edu/i.test(requested)
+              ? 'pasda'
+              : /nationalmap\.gov|usgs\.gov/i.test(requested)
+                ? 'federal'
+                : 'custom',
+            state: jurisdiction?.state,
+            county: jurisdiction?.county,
+            bboxWgs84: first.bboxWgs84,
+            extentWgs84: first.bboxWgs84,
+            geometryType: 'esriGeometryPolyline',
+            featureCount: first.featureCount,
+            extra: { layerName: first.layerName },
+          });
+        }).catch(() => {});
+      }
+      return first;
+    }
+    if (opts?.autoResolve === false || !first.bboxWgs84) return first;
     const noGeometry = /returned no contour features|No valid polyline geometry|No contour segments fell (?:inside|outside)/i.test(first.message);
     if (!noGeometry) return first;
 
@@ -12698,30 +14561,10 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
         const activeB = activeInclusionBoundaryRef.current;
         const inclusionLines = lines.filter((l: SurveyLine) => l.type === 'inclusion' && (!activeB || l.polylineId === activeB.polylineId));
         if (inclusionLines.length === 0) throw new Error(activeB ? `Active inclusion boundary "${activeB.name}" has no lines.` : 'No inclusion lines drawn. Use the canvas Inclusion tool to draw a boundary first.');
-        const pointMap = new Map(points.map((p: { pointNumber: string; easting: number; northing: number }) => [p.pointNumber, p]));
-        let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-        let found = false;
-        for (const line of inclusionLines) {
-          const coords = [
-            line.fromPt ? { x: line.fromPt.x, y: line.fromPt.y } :
-              pointMap.get(line.from) ? { x: (pointMap.get(line.from) as { easting: number }).easting, y: (pointMap.get(line.from) as { northing: number }).northing } : null,
-            line.toPt ? { x: line.toPt.x, y: line.toPt.y } :
-              pointMap.get(line.to) ? { x: (pointMap.get(line.to) as { easting: number }).easting, y: (pointMap.get(line.to) as { northing: number }).northing } : null,
-          ];
-          for (const c of coords) {
-            if (c) { x0 = Math.min(x0, c.x); y0 = Math.min(y0, c.y); x1 = Math.max(x1, c.x); y1 = Math.max(y1, c.y); found = true; }
-          }
-        }
-        if (!found || !isFinite(x0)) throw new Error('Could not read coordinates from inclusion lines.');
-        // Convert inclusion bbox (project EPSG) \u2192 WGS84 for FEMA NFHL.
-        if (epsg && epsg !== 4326) {
-          const proj4mod = (await import('proj4')).default;
-          const sw = proj4mod(`EPSG:${epsg}`, 'EPSG:4326', [x0, y0]) as [number, number];
-          const ne = proj4mod(`EPSG:${epsg}`, 'EPSG:4326', [x1, y1]) as [number, number];
-          bboxWgs84 = [sw[0], sw[1], ne[0], ne[1]];
-        } else {
-          bboxWgs84 = [x0, y0, x1, y1];
-        }
+        const segments = resolveInclusionSegments(lines, points, activeB?.polylineId ?? null);
+        const bbox = inclusionBoundsWgs84(segments, epsg ?? null);
+        if (!bbox) throw new Error('Could not read coordinates from inclusion lines.');
+        bboxWgs84 = bbox;
       } else {
         bboxWgs84 = await geocodeAreaDescription(descriptionText || '');
       }
@@ -12795,7 +14638,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
           description: mode === 'description' ? descriptionText?.trim() || undefined : undefined,
           bbox: bboxWgs84,
           includeBfe: options?.includeBfe !== false,
-          includeAllLayers: options?.includeAllLayers !== false,
+          includeAllLayers: options?.includeAllLayers === true,
           clippedToBoundary: trimmedToBoundary,
           inclusionBoundaryName: activeInclusionBoundaryRef.current?.name,
         },
@@ -12896,10 +14739,11 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       const epsg = settings.projection?.epsg;
       if (!epsg) continue;
       try {
-        const fromProjDef = proj4.defs(`EPSG:${epsg}`);
+        const projectCrs = projectionProj4Key(epsg);
+        const fromProjDef = proj4.defs(projectCrs);
         if (fromProjDef) {
-          const [fx, fy] = proj4(`EPSG:${epsg}`, 'WGS84', [l.fromPt.x, l.fromPt.y]);
-          const [tx, ty] = proj4(`EPSG:${epsg}`, 'WGS84', [l.toPt.x, l.toPt.y]);
+          const [fx, fy] = proj4(projectCrs, 'WGS84', [l.fromPt.x, l.fromPt.y]);
+          const [tx, ty] = proj4(projectCrs, 'WGS84', [l.toPt.x, l.toPt.y]);
           minX = Math.min(minX, fx, tx); minY = Math.min(minY, fy, ty);
           maxX = Math.max(maxX, fx, tx); maxY = Math.max(maxY, fy, ty);
         }
@@ -12927,7 +14771,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
           let lon0 = Infinity, lat0 = Infinity, lon1 = -Infinity, lat1 = -Infinity;
           for (const corner of corners) {
             try {
-              const [lon, lat] = proj4(`EPSG:${epsg}`, 'EPSG:4326', corner);
+              const [lon, lat] = proj4(projectionProj4Key(epsg), 'EPSG:4326', corner);
               if (isFinite(lon) && isFinite(lat)) {
                 lon0 = Math.min(lon0, lon); lat0 = Math.min(lat0, lat);
                 lon1 = Math.max(lon1, lon); lat1 = Math.max(lat1, lat);
@@ -13029,27 +14873,10 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
         const activeB = activeInclusionBoundaryRef.current;
         const inclusionLines = lines.filter((l: SurveyLine) => l.type === 'inclusion' && (!activeB || l.polylineId === activeB.polylineId));
         if (inclusionLines.length === 0) throw new Error(activeB ? `Active inclusion boundary "${activeB.name}" has no lines.` : 'No inclusion lines drawn. Use the canvas Inclusion tool to draw a boundary first.');
-        const pointMap = new Map(points.map((p: { pointNumber: string; easting: number; northing: number }) => [p.pointNumber, p]));
-        let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-        let found = false;
-        for (const line of inclusionLines) {
-          const coords = [
-            line.fromPt ? { x: line.fromPt.x, y: line.fromPt.y } : pointMap.get(line.from) ? { x: (pointMap.get(line.from) as { easting: number }).easting, y: (pointMap.get(line.from) as { northing: number }).northing } : null,
-            line.toPt ? { x: line.toPt.x, y: line.toPt.y } : pointMap.get(line.to) ? { x: (pointMap.get(line.to) as { easting: number }).easting, y: (pointMap.get(line.to) as { northing: number }).northing } : null,
-          ];
-          for (const c of coords) {
-            if (c) { x0 = Math.min(x0, c.x); y0 = Math.min(y0, c.y); x1 = Math.max(x1, c.x); y1 = Math.max(y1, c.y); found = true; }
-          }
-        }
-        if (!found || !isFinite(x0)) throw new Error('Could not read coordinates from inclusion lines.');
-        if (epsg && epsg !== 4326) {
-          const proj4mod = (await import('proj4')).default;
-          const sw = proj4mod(`EPSG:${epsg}`, 'EPSG:4326', [x0, y0]) as [number, number];
-          const ne = proj4mod(`EPSG:${epsg}`, 'EPSG:4326', [x1, y1]) as [number, number];
-          bboxWgs84 = [sw[0], sw[1], ne[0], ne[1]];
-        } else {
-          bboxWgs84 = [x0, y0, x1, y1];
-        }
+        const segments = resolveInclusionSegments(lines, points, activeB?.polylineId ?? null);
+        const bbox = inclusionBoundsWgs84(segments, epsg ?? null);
+        if (!bbox) throw new Error('Could not read coordinates from inclusion lines.');
+        bboxWgs84 = bbox;
       } else {
         bboxWgs84 = await geocodeAreaDescription(descriptionText || '');
       }
@@ -13148,27 +14975,10 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
         const activeB = activeInclusionBoundaryRef.current;
         const inclusionLines = lines.filter((l: SurveyLine) => l.type === 'inclusion' && (!activeB || l.polylineId === activeB.polylineId));
         if (inclusionLines.length === 0) throw new Error(activeB ? `Active inclusion boundary "${activeB.name}" has no lines.` : 'No inclusion lines drawn. Use the canvas Inclusion tool to draw a boundary first.');
-        const pointMap = new Map(points.map((p: { pointNumber: string; easting: number; northing: number }) => [p.pointNumber, p]));
-        let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-        let found = false;
-        for (const line of inclusionLines) {
-          const coords = [
-            line.fromPt ? { x: line.fromPt.x, y: line.fromPt.y } : pointMap.get(line.from) ? { x: (pointMap.get(line.from) as { easting: number }).easting, y: (pointMap.get(line.from) as { northing: number }).northing } : null,
-            line.toPt ? { x: line.toPt.x, y: line.toPt.y } : pointMap.get(line.to) ? { x: (pointMap.get(line.to) as { easting: number }).easting, y: (pointMap.get(line.to) as { northing: number }).northing } : null,
-          ];
-          for (const c of coords) {
-            if (c) { x0 = Math.min(x0, c.x); y0 = Math.min(y0, c.y); x1 = Math.max(x1, c.x); y1 = Math.max(y1, c.y); found = true; }
-          }
-        }
-        if (!found || !isFinite(x0)) throw new Error('Could not read coordinates from inclusion lines.');
-        if (epsg && epsg !== 4326) {
-          const proj4mod = (await import('proj4')).default;
-          const sw = proj4mod(`EPSG:${epsg}`, 'EPSG:4326', [x0, y0]) as [number, number];
-          const ne = proj4mod(`EPSG:${epsg}`, 'EPSG:4326', [x1, y1]) as [number, number];
-          bboxWgs84 = [sw[0], sw[1], ne[0], ne[1]];
-        } else {
-          bboxWgs84 = [x0, y0, x1, y1];
-        }
+        const segments = resolveInclusionSegments(lines, points, activeB?.polylineId ?? null);
+        const bbox = inclusionBoundsWgs84(segments, epsg ?? null);
+        if (!bbox) throw new Error('Could not read coordinates from inclusion lines.');
+        bboxWgs84 = bbox;
       } else {
         bboxWgs84 = await geocodeAreaDescription(descriptionText || '');
       }
@@ -13485,8 +15295,8 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
             const epsg = settings.projection?.epsg;
             if (epsg && epsg !== 4326) {
               const proj4mod = (await import('proj4')).default;
-              const sw = proj4mod(`EPSG:${epsg}`, 'EPSG:4326', [x0, y0]) as [number, number];
-              const ne = proj4mod(`EPSG:${epsg}`, 'EPSG:4326', [x1, y1]) as [number, number];
+              const sw = proj4mod(projectionProj4Key(epsg), 'EPSG:4326', [x0, y0]) as [number, number];
+              const ne = proj4mod(projectionProj4Key(epsg), 'EPSG:4326', [x1, y1]) as [number, number];
               boundaryBboxWgs84 = [sw[0], sw[1], ne[0], ne[1]];
             } else {
               boundaryBboxWgs84 = [x0, y0, x1, y1];
@@ -13706,26 +15516,47 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       const inclusionLines = lines.filter((l: SurveyLine) =>
         l.type === 'inclusion' && (!activeB || l.polylineId === activeB.polylineId)
       );
-      if (inclusionLines.length === 0) {
-        throw new Error('Draw an inclusion boundary first � street names are fetched within that area.');
-      }
+      // Fall back to every visible survey line, then to the loaded points, so
+      // street names work on a plain point file instead of hard-requiring an
+      // inclusion boundary. This is what made the command feel broken.
+      const geometryLines = inclusionLines.length > 0
+        ? inclusionLines
+        : lines.filter((l: SurveyLine) => !l.hidden && Boolean(l.fromPt && l.toPt));
       const pointMap = new Map(points.map((p: SurveyPoint) => [p.pointNumber, p]));
       let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-      for (const l of inclusionLines) {
+      for (const l of geometryLines) {
         const fp = l.fromPt ?? (l.from ? pointMap.get(l.from) && { x: pointMap.get(l.from)!.easting, y: pointMap.get(l.from)!.northing } : null);
         const tp = l.toPt ?? (l.to ? pointMap.get(l.to) && { x: pointMap.get(l.to)!.easting, y: pointMap.get(l.to)!.northing } : null);
         if (fp) { x0 = Math.min(x0, fp.x); y0 = Math.min(y0, fp.y); x1 = Math.max(x1, fp.x); y1 = Math.max(y1, fp.y); }
         if (tp) { x0 = Math.min(x0, tp.x); y0 = Math.min(y0, tp.y); x1 = Math.max(x1, tp.x); y1 = Math.max(y1, tp.y); }
       }
       if (!isFinite(x0) || !isFinite(y0)) {
-        throw new Error('Could not compute inclusion boundary extent.');
+        for (const p of points) {
+          if (typeof p.easting !== 'number' || typeof p.northing !== 'number') continue;
+          x0 = Math.min(x0, p.easting); y0 = Math.min(y0, p.northing);
+          x1 = Math.max(x1, p.easting); y1 = Math.max(y1, p.northing);
+        }
+      }
+      if (!isFinite(x0) || !isFinite(y0)) {
+        throw new Error('Load points or draw an inclusion boundary first — street names are fetched within that area.');
       }
       let bboxWgs84: [number, number, number, number];
       if (epsg && epsg !== 4326) {
         const proj4mod = (await import('proj4')).default;
-        const sw = proj4mod(`EPSG:${epsg}`, 'EPSG:4326', [x0, y0]) as [number, number];
-        const ne = proj4mod(`EPSG:${epsg}`, 'EPSG:4326', [x1, y1]) as [number, number];
-        bboxWgs84 = [sw[0], sw[1], ne[0], ne[1]];
+        const corners: Array<[number, number]> = [
+          [x0, y0], [x1, y0], [x1, y1], [x0, y1],
+        ];
+        let lon0 = Infinity, lat0 = Infinity, lon1 = -Infinity, lat1 = -Infinity;
+        for (const corner of corners) {
+          const [lon, lat] = proj4mod(projectionProj4Key(epsg), 'EPSG:4326', corner) as [number, number];
+          if (!Number.isFinite(lon) || !Number.isFinite(lat)) continue;
+          lon0 = Math.min(lon0, lon); lat0 = Math.min(lat0, lat);
+          lon1 = Math.max(lon1, lon); lat1 = Math.max(lat1, lat);
+        }
+        if (!Number.isFinite(lon0) || !Number.isFinite(lat0)) {
+          throw new Error('Could not reproject the drawing extents to WGS84.');
+        }
+        bboxWgs84 = [lon0, lat0, lon1, lat1];
       } else {
         bboxWgs84 = [x0, y0, x1, y1];
       }
@@ -13765,7 +15596,10 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
         return { requestId: message.id, from: AgentType.FLOOD_AGENT, success: false, error: 'mode=description requires descriptionText.', timestamp: Date.now() };
       }
       try {
-        const fetchResult = await handleFetchFloodZones(mode, descriptionText);
+        const fetchResult = await handleFetchFloodZones(mode, descriptionText, null, {
+          includeBfe: d.includeBfe !== false,
+          includeAllLayers: d.includeAllLayers === true,
+        });
         // Inspect lines state after the async update via setLines callback
         // (microtask read so React commit lands first).
         const result = await new Promise<{ addedLines: number; layers: string[]; zoneCounts: Record<string, number> }>((resolve) => {
@@ -13850,7 +15684,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
    */
   const openStandaloneA2UISurface = useCallback((
     message: ChatMessage,
-    initialMode: 'floating' | 'toolshelf' = 'floating',
+    initialMode: DockMode = 'floating',
   ) => {
     const payload = message.a2ui;
     if (!payload) return;
@@ -13870,29 +15704,81 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       requestToolShelfTab('a2ui-chat-tool');
       return;
     }
+    if (initialMode === 'chat') {
+      setDockedA2UIKey(null);
+      setDockedA2UIFallback(null);
+      setFloatingA2UIKey(null);
+      setFloatingA2UIFallback(null);
+      setAgentChatOpenSignal(n => n + 1);
+      return;
+    }
     setDockedA2UIKey(null);
     setDockedA2UIFallback(null);
     setFloatingA2UIKey(key);
     setFloatingA2UIFallback(message);
-  }, [requestToolShelfTab, setIsToolShelfVisible]);
+  }, [requestToolShelfTab, setAgentChatOpenSignal, setIsToolShelfVisible]);
 
-  /** Open AOI chips with the same Floating/Chat/Toolshelf chrome as other A2UI tools. */
+  /**
+   * AOI opens as an A2UI panel docked in the side shelf by default; the panel
+   * owns draw, address, inclusion, and held-AOI controls.
+   */
   const openAoiSurface = useCallback(() => {
+    openToolShelfPanel('area-of-interest');
+  }, [openToolShelfPanel]);
+
+  /** Remember the last held AOI so the toolbar switch can re-arm it. */
+  const lastActiveAoiIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (activeAoiBoundaryId) lastActiveAoiIdRef.current = activeAoiBoundaryId;
+  }, [activeAoiBoundaryId]);
+
+  /**
+   * Toolbar AOI switch: release the held AOI when it is on, re-arm the last one
+   * when it is off, and open the panel to establish a first AOI when none exist.
+   */
+  const handleAoiToggle = useCallback(() => {
+    if (activeAoiBoundaryId) {
+      setActiveAoiBoundaryId(null);
+      return;
+    }
+    const remembered = lastActiveAoiIdRef.current;
+    const candidate = remembered && aoiBoundaries.some(boundary => boundary.id === remembered)
+      ? remembered
+      : aoiBoundaries[aoiBoundaries.length - 1]?.id;
+    if (candidate) {
+      setActiveAoiBoundaryId(candidate);
+      return;
+    }
+    openToolShelfPanel('area-of-interest');
+  }, [activeAoiBoundaryId, aoiBoundaries, openToolShelfPanel]);
+
+  /** Surface Review uses the same standalone A2UI placement path as other tools. */
+  const openRawReplaySurfaceOverview = useCallback((initialMode: DockMode = 'floating') => {
+    closeA2UISurface('raw-replay-surface-overview');
     openStandaloneA2UISurface(
       {
         role: MessageRole.MODEL,
-        text: 'Area of Interest is open. Use the placement controls to float it, return it to chat, or dock it in the Agent Tool Shelf.',
+        text: 'Surface Review is open. Use the placement controls to float it, return it to chat, or dock it in the Agent Tool Shelf.',
         a2ui: {
           kind: 'workspace-tool',
-          agent: activeAgent || AgentType.CAD_MANAGER,
-          widgetType: 'area-of-interest',
-          workspaceTool: 'area-of-interest',
+          agent: AgentType.RAW_REPLAY,
+          widgetType: 'surface-overview',
+          workspaceTool: 'surface-overview',
           status: 'expanded',
         },
       },
-      'floating',
+      initialMode,
     );
-  }, [activeAgent, openStandaloneA2UISurface]);
+  }, [openStandaloneA2UISurface]);
+
+  useEffect(() => {
+    const handleOpen = (event: Event) => {
+      const detail = (event as CustomEvent<{ mode?: RawReplaySurfaceOverviewOpenMode }>).detail;
+      openRawReplaySurfaceOverview(detail?.mode ?? 'floating');
+    };
+    window.addEventListener(RAW_REPLAY_SURFACE_OVERVIEW_OPEN_EVENT, handleOpen);
+    return () => window.removeEventListener(RAW_REPLAY_SURFACE_OVERVIEW_OPEN_EVENT, handleOpen);
+  }, [openRawReplaySurfaceOverview]);
 
   /** Closing a floating A2UI surface dismisses it; only Chat placement opens chat. */
   const handleDismissA2UIFloat = useCallback(() => {
@@ -13930,6 +15816,39 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
   }, [activeAgent, logActionToFieldbook, openStandaloneA2UISurface]);
 
   /**
+   * Raise the dedicated parcel-record dialog. Parcel data never routes through
+   * the generic spreadsheet unless the user explicitly asks for a spreadsheet.
+   */
+  const openParcelDataSurface = useCallback((options: {
+    parcelId?: string | null;
+    mode?: 'view' | 'edit';
+    query?: string;
+  } = {}) => {
+    const count = parcelRecords.length;
+    openStandaloneA2UISurface(
+      {
+        role: MessageRole.MODEL,
+        text: count > 0
+          ? `Parcel data — ${count} record${count === 1 ? '' : 's'}. Review or correct ownership, legal, values, taxes, and sale history, then export CSV, GeoJSON, or JSON.`
+          : 'Parcel data — no records are loaded yet. Fetch county parcels in the Boundary Agent, then review and export them here.',
+        a2ui: {
+          kind: 'workspace-tool',
+          agent: AgentType.DEED_READER,
+          widgetType: 'parcel-data',
+          workspaceTool: 'parcel-data',
+          status: 'expanded',
+          parcelData: {
+            parcelId: options.parcelId ?? null,
+            mode: options.mode ?? 'view',
+            query: options.query,
+          },
+        },
+      },
+      'floating',
+    );
+  }, [parcelRecords.length, openStandaloneA2UISurface]);
+
+  /**
    * CACP `resolve_gis_service` — shared entry point for any agent that needs a
    * live public REST layer when the registered source has no geometry. PASDA
    * is tried first for Pennsylvania projects, then ArcGIS Online + Scout.
@@ -13962,11 +15881,12 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
   }, [points, lines, settings.projection?.epsg]);
 
   const handleResolveGisService = useCallback(async (request: {
-    kind: 'contours' | 'parcels' | 'flood' | 'soils' | 'custom';
+    kind: 'contours' | 'parcels' | 'map_tiles' | 'flood' | 'soils' | 'custom';
     query?: string;
     mode?: 'project' | 'inclusion' | 'description';
     descriptionText?: string;
     bboxOverride?: [number, number, number, number] | null;
+    force?: boolean;
   }): Promise<GisResolution> => {
     const bbox = await resolveGisAoiBbox(
       request.mode ?? 'project',
@@ -13993,6 +15913,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       projectKey: cluster?.label ?? 'project',
       requireJurisdiction: false,
       includeScout: true,
+      force: request.force,
       signal: scoutRun.signal,
       onActivity: event => pushScoutActivity(scoutRun.id, event),
       log: (msg, payload) => dbgLog('Resolver', { msg, ...((payload as object) ?? {}) }),
@@ -14008,6 +15929,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     if (resolution.jurisdiction) scoutActivityStore.setJurisdiction(scoutRun.id, resolution.jurisdiction);
     scoutActivityStore.setWarnings(scoutRun.id, resolution.warnings);
     scoutActivityStore.setCacheHit(scoutRun.id, resolution.cached);
+    scoutActivityStore.setIndexHit(scoutRun.id, Boolean(resolution.fromIndex), resolution.indexLatencyMs);
     const verifiedCount = resolution.sources.filter(source => source.verified).length;
     finishScoutActivity(
       scoutRun.id,
@@ -14060,6 +15982,9 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     let sourceUrl = request.serviceUrl?.trim() || '';
     let label = request.label?.trim() || topic;
     let provider = 'custom';
+    let usedIndexSource = false;
+    let resolvedState: string | undefined;
+    let resolvedCounty: string | undefined;
     if (!sourceUrl) {
       const resolution = await handleResolveGisService({
         kind: 'custom',
@@ -14075,23 +16000,77 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       sourceUrl = source.url;
       label = source.label || label;
       provider = source.provider;
+      usedIndexSource = Boolean(source.fromIndex || resolution.fromIndex);
+      resolvedState = resolution.jurisdiction?.stateAbbr ?? resolution.jurisdiction?.state;
+      resolvedCounty = resolution.jurisdiction?.county;
     }
 
     const { queryLayerGeoJson } = await import('./utils/arcgisServerClient.ts');
-    const maxFeatures = Math.min(20_000, Math.max(1, request.maxFeatures ?? 4_000));
-    const geoJson = await queryLayerGeoJson(sourceUrl, {
-      bboxWgs84: bbox,
-      maxFeatures,
-      // About one screen pixel across the AOI: keeps statewide district rings
-      // small without visibly changing the displayed boundary.
-      maxAllowableOffset: Math.max((bbox[2] - bbox[0]) / 1200, 1e-8),
-    });
-
     const { buildGisOverlay } = await import('./services/gisOverlayService.ts');
-    const overlay = buildGisOverlay(geoJson, settings.projection.epsg, request.label || topic);
-    if (overlay.lines.length === 0) {
-      throw new Error(`The live layer "${label}" returned features, but none contained drawable linework.`);
+    const { recordWorkingGisSource, reportGisSourceOutcome } = await import('./services/scoutIndexClient.ts');
+    const maxFeatures = Math.min(20_000, Math.max(1, request.maxFeatures ?? 4_000));
+    const maxAllowableOffset = Math.max((bbox[2] - bbox[0]) / 1200, 1e-8);
+
+    const fetchOverlay = async (url: string, displayLabel: string) => {
+      const geoJson = await queryLayerGeoJson(url, {
+        bboxWgs84: bbox,
+        maxFeatures,
+        // About one screen pixel across the AOI: keeps statewide district rings
+        // small without visibly changing the displayed boundary.
+        maxAllowableOffset,
+      });
+      const overlay = buildGisOverlay(geoJson, settings.projection!.epsg, displayLabel);
+      if (overlay.lines.length === 0) {
+        throw new Error(`The live layer "${displayLabel}" returned features, but none contained drawable linework.`);
+      }
+      return { geoJson, overlay };
+    };
+
+    let geoJson: Awaited<ReturnType<typeof queryLayerGeoJson>>;
+    let overlay: ReturnType<typeof buildGisOverlay>;
+    try {
+      ({ geoJson, overlay } = await fetchOverlay(sourceUrl, request.label || topic));
+    } catch (err) {
+      if (!usedIndexSource) throw err;
+      // Auto-heal: demote the stale indexed URL and retry live discovery once.
+      reportGisSourceOutcome({
+        url: sourceUrl,
+        ok: false,
+        reason: err instanceof Error ? err.message : 'overlay_fetch_failed',
+        county: resolvedCounty,
+        bboxWgs84: bbox,
+      });
+      const fresh = await handleResolveGisService({
+        kind: 'custom',
+        query: topic,
+        mode: request.mode,
+        descriptionText: request.descriptionText,
+        bboxOverride: bbox,
+        force: true,
+      });
+      const fallback = fresh.sources.find(candidate => candidate.verified) ?? fresh.sources[0];
+      if (!fallback?.url) throw err;
+      sourceUrl = fallback.url;
+      label = fallback.label || label;
+      provider = fallback.provider;
+      resolvedState = fresh.jurisdiction?.stateAbbr ?? fresh.jurisdiction?.state ?? resolvedState;
+      resolvedCounty = fresh.jurisdiction?.county ?? resolvedCounty;
+      ({ geoJson, overlay } = await fetchOverlay(sourceUrl, request.label || topic));
     }
+
+    recordWorkingGisSource({
+      url: sourceUrl,
+      kind: 'custom',
+      query: topic,
+      label,
+      provider,
+      state: resolvedState,
+      county: resolvedCounty,
+      bboxWgs84: bbox,
+      extentWgs84: bbox,
+      featureCount: overlay.featureCount,
+      extra: { layerName: overlay.layerName },
+    });
 
     setLines(prev => [
       ...prev.filter(line => line.layer !== overlay.layerName),
@@ -14230,7 +16209,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
         {
           role: MessageRole.MODEL,
           text:
-            'Dirt Volume workspace — end-area and TIN-to-TIN takeoffs, scenario comparison, and PDF reports.',
+            'Earth Volume workspace — end-area and TIN-to-TIN takeoffs, scenario comparison, and PDF reports.',
           a2ui: {
             kind: 'workspace-tool' as const,
             agent: AgentType.DIRT_VOLUME_AGENT,
@@ -14273,6 +16252,85 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     setAgentChatOpenSignal(n => n + 1);
   }, [setRedlineChatHistory, setIsChatPanelVisible]);
 
+  const detectedProjectStateAbbr = useMemo(() => {
+    const rawState = displayedProjectLocationSet.clusters[0]?.jurisdiction?.state;
+    return getStateGisPortal(rawState)?.abbr ?? null;
+  }, [displayedProjectLocationSet]);
+
+  const applyResolvedMapBasemap = useCallback((
+    target: ResolvedMapBasemapTarget | undefined,
+    enabled: boolean,
+  ) => {
+    setSettings(prev => ({
+      ...prev,
+      googleMaps: {
+        ...(prev.googleMaps ?? {}),
+        enabled,
+        scale: prev.googleMaps?.scale ?? 2,
+        ...(target
+          ? {
+              mapType: target.mapType,
+              ...(target.pasdaSource ? { pasdaSource: target.pasdaSource } : {}),
+              ...(target.stateImagerySourceId ? { stateImagerySourceId: target.stateImagerySourceId } : {}),
+              ...(target.stateAbbr ? { stateAbbr: target.stateAbbr } : {}),
+            }
+          : !prev.googleMaps?.mapType
+            ? { mapType: 'naip' as const }
+            : {}),
+      },
+    }));
+    if (rawReplayCanvasActive) {
+      rawReplay.setShowBasemap(enabled);
+      if (target) {
+        rawReplay.setBasemapType(target.mapType);
+      }
+    }
+  }, [setSettings, rawReplayCanvasActive, rawReplay]);
+
+  const handleSwitchMapBasemap = useCallback((request: {
+    provider?: string;
+    enabled?: boolean;
+  }) => {
+    const enabled = request.enabled ?? true;
+    if (!request.provider?.trim()) {
+      applyResolvedMapBasemap(undefined, enabled);
+      const label = describeActiveBasemap(settings.googleMaps);
+      const message = enabled
+        ? `Enabled map imagery (${label}).`
+        : 'Disabled background map imagery.';
+      logActionToFieldbook(message);
+      return {
+        ok: true,
+        enabled,
+        mapType: settings.googleMaps?.mapType ?? 'naip',
+        label,
+        message,
+      };
+    }
+    const resolved = resolveImageryTargetFromQuery(request.provider, detectedProjectStateAbbr);
+    if (!resolved) {
+      return {
+        ok: false,
+        enabled: Boolean(settings.googleMaps?.enabled),
+        mapType: settings.googleMaps?.mapType ?? 'naip',
+        label: describeActiveBasemap(settings.googleMaps),
+        message: `Unknown map provider "${request.provider}". Try PASDA, NAIP, USGS Topo, 3DEP Hillshade, Google Hybrid, or any US state / clearinghouse name (e.g. KyFromAbove, NJGIN, MassGIS, TxGIO).`,
+      };
+    }
+    applyResolvedMapBasemap(resolved, enabled);
+    const message = enabled
+      ? `Switched map imagery to ${resolved.label}.`
+      : `Selected ${resolved.label} (map overlay off).`;
+    logActionToFieldbook(message);
+    return {
+      ok: true,
+      enabled,
+      mapType: resolved.mapType,
+      label: resolved.label,
+      message,
+    };
+  }, [applyResolvedMapBasemap, detectedProjectStateAbbr, logActionToFieldbook, settings.googleMaps]);
+
   // CACP — Domain skill handlers across Structures, Soils, Contouring, Steep
   // Slope, Profile, Voice, AR, DXF, Civil Drafter, Civil Plan Expert, CAD
   // Manager (`cad_set_active_drawing_layer`), and remaining survey agents.
@@ -14299,7 +16357,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     agentDrawMode,
     setAgentDrawMode,
     lastStructuresResult,
-    lastOsmFootprints,
+    lastOsmFootprints: lastOsmFootprints as unknown as Array<import('./services/osmBuildingsService.ts').BuildingFootprint & { nsi?: Record<string, unknown> }>,
     setLastRectifyStats,
     handleFetchStructures,
     handleClearStructures,
@@ -14325,17 +16383,23 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     onShowTinSurfaceOnCanvas: handleShowTinSurfaceOnCanvas,
     openTinSurfaceStudio: openTinSurfacesSurface,
     openSpreadsheetSurface,
+    openParcelDataSurface,
     openStormwaterQuickCheck,
     openDirtVolumePanel,
+    handleSwitchMapBasemap,
     openRoadPaintStudio: spec => {
       openRoadPaintStudioSurface({ centerlines, initialSpec: spec, onApply: requestRoadPaintApply });
     },
     handleFetchEsriContours,
+    contourBoundaryChoices: closedTinBoundaryChoices,
+    setActiveInclusionBoundaryId,
+    setActiveAoiBoundaryId,
     handleDiscoverPublicContourServices,
     handleResolveGisService,
     handleShowGisLayer,
     steepSlopeRuns,
     setSteepSlopeRuns,
+    beginSteepSlopeTimelineFeature,
     activeInclusionBoundaryId,
     addCadCodes: cadManagerContext.addCodes,
     setProfileData,
@@ -14403,18 +16467,11 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
           if (c) { x0 = Math.min(x0, c.x); y0 = Math.min(y0, c.y); x1 = Math.max(x1, c.x); y1 = Math.max(y1, c.y); found = true; }
         }
       }
-      if (!found || !isFinite(x0)) throw new Error('Could not read inclusion coordinates.');
-      if (epsg && epsg !== 4326) {
-        try {
-          const proj4mod = (await import('proj4')).default;
-          const sw = proj4mod(`EPSG:${epsg}`, 'EPSG:4326', [x0, y0]);
-          const ne = proj4mod(`EPSG:${epsg}`, 'EPSG:4326', [x1, y1]);
-          return { xmin: sw[0], ymin: sw[1], xmax: ne[0], ymax: ne[1] };
-        } catch {
-          // proj4 unavailable - assume the coordinates are already WGS84.
-        }
-      }
-      return { xmin: x0, ymin: y0, xmax: x1, ymax: y1 };
+      const segments = resolveInclusionSegments(lines, points, activeB?.polylineId ?? null);
+      const bounds = inclusionBoundsWgs84(segments, epsg ?? null);
+      if (!bounds) throw new Error('Could not read inclusion coordinates.');
+      const [xmin, ymin, xmax, ymax] = bounds;
+      return { xmin, ymin, xmax, ymax };
     }
 
     const desc = (descriptionText || '').trim();
@@ -14449,8 +16506,8 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     mode: 'inclusion' | 'description' | 'project',
     descriptionText?: string,
     bboxOverride?: [number, number, number, number] | null,
-    opts?: { silent?: boolean; clipToBoundary?: boolean; addToCanvas?: boolean },
-  ): Promise<{ ok: boolean; featureCount: number; message: string; parcelLines?: SurveyLine[] }> => {
+    opts?: { silent?: boolean; clipToBoundary?: boolean; addToCanvas?: boolean; research?: boolean },
+  ): Promise<{ ok: boolean; featureCount: number; message: string; parcelLines?: SurveyLine[]; parcels?: Parcel[] }> => {
     const silent = opts?.silent === true;
     const addToCanvas = opts?.addToCanvas !== false;
     setIsFetchingParcels(true);
@@ -14470,6 +16527,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
         { xmin, ymin, xmax, ymax },
         epsg,
         (msg, payload) => dbgLog('Parcel', { msg, ...((payload as object) ?? {}) }),
+        { research: opts?.research !== false && !silent },
       );
 
       if (result.lines.length === 0) {
@@ -14484,6 +16542,8 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       let parcelLines = result.lines;
       let parcelLabelPoints = result.labelPoints;
       let parcelSummaries = result.parcels;
+      let fullParcelRecords = result.parcelRecords;
+      let enrichmentSummary = result.enrichment ?? null;
       let trimmedToBoundary = false;
       // Trim whenever the query area is the inclusion boundary — either chosen
       // directly or supplied as a bbox (the Project Location panel fetches
@@ -14499,6 +16559,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
           parcelLines = clipped.lines;
           parcelLabelPoints = clipped.labelPoints;
           parcelSummaries = clipped.parcels;
+          fullParcelRecords = clipped.parcelRecords;
           if (parcelLines.length === 0) {
             throw new Error('No parcel lines fall inside the active inclusion boundary. Check that the boundary overlaps the county parcel fabric.');
           }
@@ -14513,13 +16574,77 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
         }
       }
 
+      // Scout research pass: the county fabric often owns the geometry while a
+      // separate CAMA/assessor service owns ownership, legal, value, tax, and
+      // sales history. Discover that layer through Scout and join every field.
+      if (opts?.research !== false && !silent && fullParcelRecords.length > 0) {
+        const scoutRun = beginScoutActivity(
+          'Pulling parcel ownership & tax data',
+          `${service.label} · ${fullParcelRecords.length} parcels`,
+        );
+        try {
+          const { researchParcelDataWithScout } = await import('./services/parcelResearchService.ts');
+          const research = await researchParcelDataWithScout({
+            parcels: fullParcelRecords,
+            bboxWgs84: [xmin, ymin, xmax, ymax],
+            state: service.state,
+            county: service.county,
+            projectKey: service.id,
+            signal: scoutRun.signal,
+            onActivity: event => pushScoutActivity(scoutRun.id, event),
+            log: (msg, payload) => dbgLog('ParcelData', { msg, ...((payload as object) ?? {}) }),
+          });
+          fullParcelRecords = research.parcels;
+          if (research.matched > 0) {
+            enrichmentSummary = {
+              source: research.sources[0]?.url ?? service.url,
+              sourceName: research.sources.map(source => source.label).join(', '),
+              matched: research.matched,
+              enriched: research.enriched,
+              auto: true,
+            };
+          }
+          finishScoutActivity(
+            scoutRun.id,
+            research.matched > 0 ? 'success' : 'error',
+            research.matched > 0
+              ? `${research.matched} parcel-data records joined from ${research.sources.length} source(s).`
+              : 'No additional parcel-data records were found.',
+          );
+          const recordById = new Map<string, Parcel>();
+          for (const parcel of fullParcelRecords) {
+            if (parcel.parcelId) recordById.set(parcel.parcelId.trim().toLowerCase(), parcel);
+          }
+          parcelLabelPoints = parcelLabelPoints.map(point => {
+            const record = point.parcelId ? recordById.get(point.parcelId.trim().toLowerCase()) : undefined;
+            return record ? { ...point, owner: point.owner ?? record.owner } : point;
+          });
+          parcelSummaries = fullParcelRecords.map(record => ({
+            parcelId: record.parcelId,
+            owner: record.owner,
+            deedBook: record.deedBook ?? null,
+            deedPage: record.deedPage ?? null,
+            block: record.block ?? null,
+            unit: record.unit ?? null,
+            deedRef: record.deedRef ?? null,
+            attributes: { ...(record.enrichmentAttributes ?? {}), ...record.attributes },
+          }));
+        } catch (researchError) {
+          const message = researchError instanceof Error ? researchError.message : String(researchError);
+          dbgLog('ParcelData', { step: 'research-error', message });
+          finishScoutActivity(scoutRun.id, 'error', message);
+        }
+      }
+
       if (addToCanvas) {
         setLines((prev: SurveyLine[]) => [
           ...prev.filter((l: SurveyLine) => l.layer !== PARCEL_LAYER_TAG),
           ...parcelLines,
         ]);
         setLastFetchedParcels(parcelSummaries);
-        setLastParcelEnrichment(result.enrichment ?? null);
+        setParcelRecords(fullParcelRecords);
+        setLastParcelEnrichment(enrichmentSummary);
+        recordParcelFacts(fullParcelRecords, service.label);
 
         // Create parcel centroid annotation labels with N/F owner notation.
         if (parcelLabelPoints.length > 0) {
@@ -14534,9 +16659,12 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
           }));
           setParcelLabels(newLabels);
         }
+        const coverageCount = (field: 'owner' | 'values' | 'taxes' | 'legal') =>
+          fullParcelRecords.filter(parcel => Boolean(parcel[field])).length;
         logActionToFieldbook(
           `Fetched ${parcelSummaries.length} parcels (${parcelLines.length} segments)` +
           `${trimmedToBoundary ? ' trimmed to the inclusion boundary' : ''} from ${service.label}` +
+          ` — owners ${coverageCount('owner')}, values ${coverageCount('values')}, taxes ${coverageCount('taxes')}, legal ${coverageCount('legal')}` +
           `${result.exceededTransferLimit ? ' � transfer limit reached, try a smaller area' : ''}.`
         );
       }
@@ -14551,6 +16679,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
         ok: true,
         featureCount: parcelSummaries.length,
         parcelLines,
+        parcels: fullParcelRecords,
         message: `Fetched ${parcelSummaries.length} parcels (${parcelLines.length} segments)` +
           `${trimmedToBoundary ? ' trimmed to the inclusion boundary' : ''} from ${service.label}.`,
       };
@@ -14565,15 +16694,53 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     } finally {
       setIsFetchingParcels(false);
     }
-  }, [resolveParcelBbox, settings, logActionToFieldbook, showView, dbgLog]);
+  }, [resolveParcelBbox, settings, logActionToFieldbook, showView, dbgLog, beginScoutActivity, finishScoutActivity, pushScoutActivity]);
 
   /** Remove all county-parcel lines from the canvas. */
   const handleClearParcels = useCallback(() => {
     setLines((prev: SurveyLine[]) => prev.filter((l: SurveyLine) => l.layer !== 'COUNTY-PARCEL'));
     setLastFetchedParcels([]);
+    setParcelRecords([]);
     setLastParcelEnrichment(null);
     setParcelLabels([]);
+    knowledgeBase.clear('parcel.gis');
   }, []);
+
+  /**
+   * Persist an edited parcel record. The same record object is the single
+   * source of truth for the A2UI dialog, the tool-shelf panel, parcel labels,
+   * the agent manifest, and every CSV/GeoJSON/JSON export.
+   */
+  const handleUpdateParcelRecord = useCallback((updated: Parcel) => {
+    const next = parcelRecords.map(parcel => (parcel.id === updated.id ? updated : parcel));
+    setParcelRecords(next);
+    setLastFetchedParcels(prev => prev.map(summary =>
+      summary.parcelId && updated.parcelId && summary.parcelId === updated.parcelId
+        ? {
+            ...summary,
+            owner: updated.owner,
+            deedBook: updated.deedBook ?? null,
+            deedPage: updated.deedPage ?? null,
+            block: updated.block ?? null,
+            unit: updated.unit ?? null,
+            deedRef: updated.deedRef ?? null,
+            attributes: { ...(updated.enrichmentAttributes ?? {}), ...updated.attributes },
+          }
+        : summary,
+    ));
+    // Keep the N/F owner labels on the canvas in step with a corrected owner.
+    if (updated.parcelId) {
+      setParcelLabels(prev => prev.map(label =>
+        label.parcelId === updated.parcelId ? { ...label, owner: updated.owner ?? null } : label,
+      ));
+    }
+    knowledgeBase.clear('parcel.gis');
+    recordParcelFacts(next, 'Edited parcel data');
+    logActionToFieldbook(
+      `Edited parcel ${updated.parcelId ?? updated.id}` +
+      `${updated.owner ? ` — owner ${updated.owner}` : ''}.`,
+    );
+  }, [parcelRecords, logActionToFieldbook]);
 
   /**
    * Boundary Agent discovery: ask ArcGIS Online which parcel feature services
@@ -14689,7 +16856,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
   const applyProjectProjection = useCallback((projection: ProjectionSetting) => {
     setSettings(prev => ({ ...prev, projection }));
     logActionToFieldbook(
-      `Projection set to ${projection.zoneName ?? 'custom'} (EPSG:${projection.epsg ?? '—'}).`,
+      `Projection set to ${projection.zoneName ?? 'custom'} (${projectionDisplayCode(projection.epsg)}).`,
     );
   }, [logActionToFieldbook]);
 
@@ -14701,7 +16868,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     applyProjectProjection(recommendation.projection);
     return {
       projection: recommendation.projection,
-      label: `${recommendation.projection.state ?? 'State Plane'} · ${recommendation.projection.zoneName ?? 'Zone'} (EPSG:${recommendation.projection.epsg})`,
+      label: `${recommendation.projection.state ?? 'State Plane'} · ${recommendation.projection.zoneName ?? 'Zone'} (${projectionDisplayCode(recommendation.projection.epsg)})`,
     };
   }, [ensureProjectClusterLocations, applyProjectProjection]);
 
@@ -14738,7 +16905,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       /** Keep fetched parcels in memory without adding the county fabric to the canvas. */
       addToCanvas?: boolean;
     } = {},
-  ): Promise<{ ok: boolean; featureCount: number; message: string; parcelLines?: SurveyLine[] }> => {
+  ): Promise<{ ok: boolean; featureCount: number; message: string; parcelLines?: SurveyLine[]; parcels?: Parcel[] }> => {
     const useInclusion = options.aoi === 'inclusion';
     const bbox = useInclusion ? (options.inclusionBbox ?? null) : cluster.estimate.bboxWgs84;
     if (!bbox) {
@@ -14830,87 +16997,145 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
         }
       }
 
-      // Automatic live discovery: the resolver checks county-scoped ArcGIS
-      // Online results, PASDA/state portals, and Scout, then verifies each
-      // candidate's feature count before we retry it.
+      // Automatic live discovery: the resolver checks Scout's learned GIS
+      // index first (instant trust, zero pre-probe), then county-scoped ArcGIS
+      // Online results, PASDA/state portals, and Scout, auto-healing if an
+      // indexed source fails on real fetch.
       const triedParcelUrls = new Set(
         candidates.map(candidate => candidate.service.url.toLowerCase()),
       );
       try {
         const { describeParcelService: describeLiveParcelService } = await import('./services/parcelGisService.ts');
         const { resolveGisServices } = await import('./services/gisServiceResolver.ts');
-        const scoutRun = beginScoutActivity(
-          'Resolving parcels',
-          `${cluster.jurisdiction?.county ? `${cluster.jurisdiction.county} County` : 'Project'} · live GIS`,
-        );
-        const resolution = await resolveGisServices({
-          kind: 'parcels',
-          bboxWgs84: [bbox[0], bbox[1], bbox[2], bbox[3]],
-          state: cluster.jurisdiction?.state,
-          county: cluster.jurisdiction?.county,
-          includeScout: true,
-          signal: scoutRun.signal,
-          onActivity: event => pushScoutActivity(scoutRun.id, event),
-          log: (msg, payload) => dbgLog('ParcelResolver', { msg, ...((payload as object) ?? {}) }),
-        }).catch((error: unknown) => {
+        const { reportGisSourceOutcome } = await import('./services/scoutIndexClient.ts');
+
+        const tryLiveParcelResolution = async (forceLive: boolean) => {
+          const scoutRun = beginScoutActivity(
+            'Resolving parcels',
+            `${cluster.jurisdiction?.county ? `${cluster.jurisdiction.county} County` : 'Project'} · live GIS`,
+          );
+          const resolution = await resolveGisServices({
+            kind: 'parcels',
+            bboxWgs84: [bbox[0], bbox[1], bbox[2], bbox[3]],
+            state: cluster.jurisdiction?.state,
+            county: cluster.jurisdiction?.county,
+            includeScout: true,
+            force: forceLive,
+            signal: scoutRun.signal,
+            onActivity: event => pushScoutActivity(scoutRun.id, event),
+            log: (msg, payload) => dbgLog('ParcelResolver', { msg, ...((payload as object) ?? {}) }),
+          }).catch((error: unknown) => {
+            finishScoutActivity(
+              scoutRun.id,
+              'error',
+              error instanceof Error ? error.message : String(error),
+            );
+            throw error;
+          });
+          scoutActivityStore.setCandidates(scoutRun.id, resolution.candidates ?? []);
+          if (resolution.jurisdiction) scoutActivityStore.setJurisdiction(scoutRun.id, resolution.jurisdiction);
+          scoutActivityStore.setWarnings(scoutRun.id, resolution.warnings);
+          scoutActivityStore.setCacheHit(scoutRun.id, resolution.cached);
+          scoutActivityStore.setIndexHit(scoutRun.id, Boolean(resolution.fromIndex), resolution.indexLatencyMs);
+          const liveVerifiedCount = resolution.sources.filter(source => source.verified).length;
           finishScoutActivity(
             scoutRun.id,
-            'error',
-            error instanceof Error ? error.message : String(error),
+            liveVerifiedCount > 0 ? 'success' : 'error',
+            `${liveVerifiedCount} verified of ${resolution.sources.length} live source(s).`,
           );
-          throw error;
-        });
-        const liveVerifiedCount = resolution.sources.filter(source => source.verified).length;
-        finishScoutActivity(
-          scoutRun.id,
-          liveVerifiedCount > 0 ? 'success' : 'error',
-          `${liveVerifiedCount} verified of ${resolution.sources.length} live source(s).`,
-        );
-        const liveSources = resolution.sources
-          .filter(source => source.verified && !triedParcelUrls.has(source.url.toLowerCase()))
-          .slice(0, 3);
-        for (const source of liveSources) {
-          triedParcelUrls.add(source.url.toLowerCase());
-          const liveAttempt: CountyParcelAttempt = {
-            label: source.label,
-            match: 'custom',
-            ok: false,
-            message: 'Probing live portal layer…',
-            featureCount: 0,
-            issue: 'unknown',
-          };
-          attempts.push(liveAttempt);
-          publish('loading', `Trying live portal layer: ${source.label}…`);
-          try {
-            const probe = await describeLiveParcelService(source.url, {
+          const liveSources = resolution.sources
+            .filter(source => source.verified && !triedParcelUrls.has(source.url.toLowerCase()))
+            .slice(0, 3);
+          for (const source of liveSources) {
+            triedParcelUrls.add(source.url.toLowerCase());
+            const liveAttempt: CountyParcelAttempt = {
               label: source.label,
-              state: cluster.jurisdiction?.state,
-            });
-            const result = await handleFetchParcels(probe.def, 'project', undefined, bbox, {
-              silent: options.silent,
-              clipToBoundary: useInclusion,
-              addToCanvas: options.addToCanvas,
-            });
-            liveAttempt.label = probe.def.label;
-            liveAttempt.ok = result.ok;
-            liveAttempt.message = result.message;
-            liveAttempt.featureCount = result.featureCount;
-            liveAttempt.issue = result.ok ? undefined : classifyParcelFetchIssue(result.message);
-            if (result.ok) {
-              publish('success', result.message, {
-                serviceLabel: probe.def.label,
-                attempts: [...attempts],
-                featureCount: result.featureCount,
-                usedStatewide: false,
-                guidance: 'Used a live county parcel layer resolved by the GIS resolver.',
+              match: 'custom',
+              ok: false,
+              message: source.fromIndex ? 'Fetching verified county parcel layer…' : 'Probing live portal layer…',
+              featureCount: 0,
+              issue: 'unknown',
+            };
+            attempts.push(liveAttempt);
+            publish(
+              'loading',
+              source.fromIndex
+                ? `Fetching ${source.label}…`
+                : `Trying live portal layer: ${source.label}…`,
+            );
+            try {
+              const serviceDef: import('./services/parcelGisService.ts').ParcelGisServiceDef = source.fromIndex
+                ? {
+                    id: source.id,
+                    label: source.label,
+                    region: source.county || source.state || 'Live GIS',
+                    url: source.url,
+                    state: source.state ?? cluster.jurisdiction?.state,
+                    county: source.county ?? cluster.jurisdiction?.county,
+                    scope: source.provider === 'state' ? 'statewide' : 'custom',
+                    parcelIdFields: Array.isArray(source.extra?.parcelIdFields)
+                      ? source.extra!.parcelIdFields as string[]
+                      : undefined,
+                    ownerFields: Array.isArray(source.extra?.ownerFields)
+                      ? source.extra!.ownerFields as string[]
+                      : undefined,
+                  }
+                : (await describeLiveParcelService(source.url, {
+                    label: source.label,
+                    state: cluster.jurisdiction?.state,
+                  })).def;
+              const result = await handleFetchParcels(serviceDef, 'project', undefined, bbox, {
+                silent: options.silent,
+                clipToBoundary: useInclusion,
+                addToCanvas: options.addToCanvas,
               });
-              return result;
+              liveAttempt.label = serviceDef.label;
+              liveAttempt.ok = result.ok;
+              liveAttempt.message = result.message;
+              liveAttempt.featureCount = result.featureCount;
+              liveAttempt.issue = result.ok ? undefined : classifyParcelFetchIssue(result.message);
+              if (result.ok) {
+                publish('success', result.message, {
+                  serviceLabel: serviceDef.label,
+                  attempts: [...attempts],
+                  featureCount: result.featureCount,
+                  usedStatewide: false,
+                  guidance: 'Used a verified county parcel layer resolved by the GIS resolver.',
+                });
+                return { matched: true as const, result };
+              }
+              if (source.fromIndex) {
+                reportGisSourceOutcome({
+                  url: source.url,
+                  ok: false,
+                  reason: result.message || 'parcel_fetch_failed',
+                  county: cluster.jurisdiction?.county,
+                  bboxWgs84: [bbox[0], bbox[1], bbox[2], bbox[3]],
+                });
+              }
+            } catch (error) {
+              liveAttempt.message = error instanceof Error ? error.message : String(error);
+              liveAttempt.issue = classifyParcelFetchIssue(liveAttempt.message);
+              if (source.fromIndex) {
+                reportGisSourceOutcome({
+                  url: source.url,
+                  ok: false,
+                  reason: liveAttempt.message,
+                  county: cluster.jurisdiction?.county,
+                  bboxWgs84: [bbox[0], bbox[1], bbox[2], bbox[3]],
+                });
+              }
             }
-          } catch (error) {
-            liveAttempt.message = error instanceof Error ? error.message : String(error);
-            liveAttempt.issue = classifyParcelFetchIssue(liveAttempt.message);
+            publish('loading', `${liveAttempt.label} could not be loaded — continuing…`);
           }
-          publish('loading', `${liveAttempt.label} could not be loaded — continuing…`);
+          return { matched: false as const, fromIndex: Boolean(resolution.fromIndex) };
+        };
+
+        const firstPass = await tryLiveParcelResolution(false);
+        if (firstPass.matched) return firstPass.result;
+        if (firstPass.fromIndex) {
+          const healedPass = await tryLiveParcelResolution(true);
+          if (healedPass.matched) return healedPass.result;
         }
       } catch {
         // Scout is optional; the structured failure below still applies.
@@ -14967,7 +17192,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     intent: { kind: ProjectLocationIntentKind; clusterIndex?: number; aoi?: 'cluster' | 'inclusion' },
   ): Promise<
     | { status: 'choice'; message: string; options: string[] }
-    | { status: 'done'; cluster: ProjectLocationCluster; result?: { ok: boolean; featureCount: number; message: string } }
+    | { status: 'done'; cluster: ProjectLocationCluster; result?: { ok: boolean; featureCount: number; message: string; parcels?: Parcel[] } }
   > => {
     const set = await ensureProjectClusterLocations();
     if (set.clusters.length === 0) {
@@ -15219,12 +17444,20 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
           });
         }
         openProjectLocationPanel();
+        const parcelRecords = outcome.result?.parcels ?? [];
+        const compactParcels = parcelRecords.slice(0, 250).map(parcelAgentRow);
         return ok(message, {
           fetched: outcome.result?.ok ?? false,
           layer,
           clusterIndex: outcome.cluster.index,
           jurisdiction: outcome.cluster.jurisdiction?.label,
           featureCount: outcome.result?.featureCount ?? 0,
+          parcelCount: parcelRecords.length,
+          ownerCount: new Set(parcelRecords.map(parcel => parcel.owner).filter(Boolean)).size,
+          owners: [...new Set(parcelRecords.map(parcel => parcel.owner).filter(Boolean))],
+          parcels: compactParcels,
+          returnedParcelCount: compactParcels.length,
+          dataCoverage: parcelDataCoverage(parcelRecords),
           message: outcome.result?.message ?? `Requested ${layer} for cluster ${outcome.cluster.index}.`,
         });
       } catch (error) {
@@ -15263,7 +17496,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
           source: recommendation?.source ?? null,
           jurisdiction: recommendation?.jurisdictionLabel ?? null,
           message: recommendation
-            ? `Projection from point cluster ${recommendation.clusterIndex}: ${recommendation.projection.state} · ${recommendation.projection.zoneName} (EPSG:${recommendation.projection.epsg}).`
+            ? `Projection from point cluster ${recommendation.clusterIndex}: ${recommendation.projection.state} · ${recommendation.projection.zoneName} (${projectionDisplayCode(recommendation.projection.epsg)}).`
             : 'No georeferenced point cluster is available for a projection recommendation.',
         });
       } catch (error) {
@@ -15299,7 +17532,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
           try {
             const detected = await detectProjectionFromBrowser();
             projection = detected.projection;
-            label = `${projection.zoneName ?? 'Local CRS'} (EPSG:${projection.epsg ?? '—'})`;
+            label = `${projection.zoneName ?? 'Local CRS'} (${projectionDisplayCode(projection.epsg)})`;
           } catch (error) {
             return fail(message, error instanceof Error ? error.message : String(error));
           }
@@ -15310,7 +17543,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
             return fail(message, 'No georeferenced point cluster is available for a projection recommendation.');
           }
           projection = recommendation.projection;
-          label = `${recommendation.projection.state} · ${recommendation.projection.zoneName} (EPSG:${recommendation.projection.epsg})`;
+          label = `${recommendation.projection.state} · ${recommendation.projection.zoneName} (${projectionDisplayCode(recommendation.projection.epsg)})`;
         }
 
         if (!projection) return fail(message, 'No projection could be resolved.');
@@ -15363,6 +17596,129 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       }
     });
 
+    const unsubParcelQuery = interAgentComm.onCommand('lsvz_query_parcels', async (message) => {
+      const payload = (message.data ?? {}) as {
+        owner?: string; parcelId?: string; query?: string; limit?: number; includeZeroOwner?: boolean;
+      };
+      try {
+        const ownerFilter = String(payload.owner ?? '').trim().toLowerCase();
+        const idFilter = String(payload.parcelId ?? '').trim().toLowerCase();
+        const textFilter = String(payload.query ?? '').trim().toLowerCase();
+        const matches = parcelRecords.filter(parcel => {
+          if (!payload.includeZeroOwner && !parcel.owner) return false;
+          if (ownerFilter && !(parcel.owner ?? '').toLowerCase().includes(ownerFilter)) return false;
+          if (idFilter && !(parcel.parcelId ?? '').toLowerCase().includes(idFilter)) return false;
+          if (textFilter) {
+            const haystack = [
+              parcel.parcelId, parcel.owner, parcel.ownerInfo?.mailingAddress,
+              parcel.legal?.situsAddress, parcel.legal?.description, parcel.legal?.subdivision,
+              parcel.deedRef, parcel.values?.assessed, parcel.values?.market, parcel.taxes?.annual,
+              ...parcel.sources.map(source => source.label),
+            ].filter(Boolean).join(' ').toLowerCase();
+            if (!haystack.includes(textFilter)) return false;
+          }
+          return true;
+        });
+        const limit = Math.min(500, Math.max(1, Number(payload.limit) || 250));
+        const rows = matches.slice(0, limit).map(parcelAgentRow);
+        const owners = [...new Set(matches.map(parcel => parcel.owner).filter((owner): owner is string => Boolean(owner)))];
+        return ok(message, {
+          count: matches.length,
+          returned: rows.length,
+          owners,
+          parcels: rows,
+          dataCoverage: parcelDataCoverage(matches),
+          summary: matches.length === 0
+            ? 'No parcel records match that filter. Fetch county parcels first or widen the query.'
+            : `${matches.length} parcel${matches.length === 1 ? '' : 's'}, ${owners.length} unique owner${owners.length === 1 ? '' : 's'}.`,
+        });
+      } catch (error) {
+        return fail(message, error instanceof Error ? error.message : String(error));
+      }
+    });
+
+    const unsubParcelResearch = interAgentComm.onCommand('lsvz_research_parcels', async (message) => {
+      try {
+        if (parcelRecords.length === 0) {
+          return fail(message, 'No parcel records are loaded. Fetch county parcels first, then research the full parcel data.');
+        }
+        const payload = (message.data ?? {}) as { clusterIndex?: number };
+        const set = await ensureProjectClusterLocations();
+        const cluster = Number.isFinite(payload.clusterIndex)
+          ? set.clusters.find(candidate => candidate.index === Number(payload.clusterIndex))
+          : set.clusters[0];
+        const bbox = cluster?.estimate.bboxWgs84;
+        if (!cluster || !bbox) return fail(message, 'No georeferenced project cluster is available for the Scout research pass.');
+        const scoutRun = beginScoutActivity('Researching full parcel data', cluster.jurisdiction?.label ?? cluster.label);
+        try {
+          const { researchParcelDataWithScout } = await import('./services/parcelResearchService.ts');
+          const research = await researchParcelDataWithScout({
+            parcels: parcelRecords,
+            bboxWgs84: [bbox[0], bbox[1], bbox[2], bbox[3]],
+            state: cluster.jurisdiction?.state,
+            county: cluster.jurisdiction?.county,
+            projectKey: cluster.label,
+            signal: scoutRun.signal,
+            onActivity: event => pushScoutActivity(scoutRun.id, event),
+          });
+          setParcelRecords(research.parcels);
+          recordParcelFacts(research.parcels, cluster.jurisdiction?.label ?? 'Scout parcel research');
+          setLastFetchedParcels(research.parcels.map(parcel => ({
+            parcelId: parcel.parcelId,
+            owner: parcel.owner,
+            deedBook: parcel.deedBook ?? null,
+            deedPage: parcel.deedPage ?? null,
+            block: parcel.block ?? null,
+            unit: parcel.unit ?? null,
+            deedRef: parcel.deedRef ?? null,
+            attributes: { ...(parcel.enrichmentAttributes ?? {}), ...parcel.attributes },
+          })));
+          finishScoutActivity(
+            scoutRun.id,
+            research.matched > 0 ? 'success' : 'error',
+            research.matched > 0 ? `${research.matched} parcel-data records joined.` : 'No additional parcel-data records found.',
+          );
+          return ok(message, {
+            researched: true,
+            parcelCount: research.parcels.length,
+            matched: research.matched,
+            sources: research.sources,
+            warnings: research.warnings,
+            dataCoverage: parcelDataCoverage(research.parcels),
+            message: research.matched > 0
+              ? `Scout joined ${research.matched} parcel-data records from ${research.sources.length} source(s).`
+              : 'Scout found no additional joined parcel-data records.',
+          });
+        } catch (error) {
+          finishScoutActivity(scoutRun.id, 'error', error instanceof Error ? error.message : String(error));
+          throw error;
+        }
+      } catch (error) {
+        return fail(message, error instanceof Error ? error.message : String(error));
+      }
+    });
+
+    const unsubOpenParcelData = interAgentComm.onCommand('lsvz_open_parcel_data', async (message) => {
+      const payload = (message.data ?? {}) as {
+        parcelId?: string;
+        mode?: 'view' | 'edit';
+        query?: string;
+      };
+      openParcelDataSurface({
+        parcelId: typeof payload.parcelId === 'string' ? payload.parcelId : null,
+        mode: payload.mode === 'edit' ? 'edit' : 'view',
+        query: typeof payload.query === 'string' ? payload.query : undefined,
+      });
+      return ok(message, {
+        opened: true,
+        parcelCount: parcelRecords.length,
+        parcelId: payload.parcelId,
+        message: parcelRecords.length > 0
+          ? `Opened parcel data for ${parcelRecords.length} record${parcelRecords.length === 1 ? '' : 's'}.`
+          : 'Parcel data dialog opened; no parcel records are loaded.',
+      });
+    });
+
     return () => {
       unsubLocations();
       unsubLocate();
@@ -15371,6 +17727,9 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       unsubGetProjection();
       unsubSetProjection();
       unsubOpenProjection();
+      unsubParcelQuery();
+      unsubParcelResearch();
+      unsubOpenParcelData();
     };
   }, [
     ensureProjectClusterLocations,
@@ -15380,6 +17739,11 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     applyProjectProjection,
     openProjectionControls,
     settings.projection,
+    parcelRecords,
+    openParcelDataSurface,
+    beginScoutActivity,
+    pushScoutActivity,
+    finishScoutActivity,
   ]);
 
   const handleSaveProfile = useCallback(() => {
@@ -16159,16 +18523,55 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       askPeerDepth > 0 ||
       query.startsWith('[CACP ') ||
       query.startsWith('[KB RECALL');
+    // Markup Pen turns carry images and a compact summary. Peek without a
+    // depth guard: if this call hands off before sending (CACP), the recursive
+    // turn must still carry the staged markup. The image block consumes it once.
+    const markupSubmission = markupPenStore.peekPendingSubmission();
+
+    // A standalone surface parked in chat owns the feed until the next turn.
+    // Retire it when a new external prompt starts so it cannot mask the answer;
+    // floating and tool-shelf placements stay exactly where the user put them.
+    if (!agentOverride && !isInternalFollowUp && askPeerDepth === 0 && standaloneA2UIMessage?.a2ui) {
+      const standaloneKey = `${standaloneA2UIMessage.a2ui.agent}:${standaloneA2UIMessage.a2ui.widgetType}`;
+      if (standaloneKey !== floatingA2UIKey && standaloneKey !== dockedA2UIKey) {
+        setStandaloneA2UIMessage(null);
+      }
+    }
 
     // Every external user utterance belongs on the timeline. If a sketch is
     // open the provider holds it with that sketch so the strip stays compact.
-    if (!isInternalFollowUp && askPeerDepth === 0 && query.trim()) {
+    if (!markupSubmission && !isInternalFollowUp && askPeerDepth === 0 && query.trim()) {
       const askedAgent = agentOverride ?? activeAgent;
       recordTimelineEvent(
         query.trim(),
         'question',
         `Asked ${agentConfig[askedAgent]?.label ?? askedAgent}`,
       );
+    }
+
+    // If the user clicked one of the live, AI-generated Visual QA options
+    // in Quick Thought, route it straight back into Visual QA so
+    // it executes with full continuity from the pass that asked the question.
+    const pendingVisionSnap = gimbalVisionStore.getSnapshot();
+    const trimmedExternalQuery = query.trim();
+    const matchedLiveRefineOption =
+      !agentOverride
+      && !isInternalFollowUp
+      && askPeerDepth === 0
+      && !markupSubmission
+      && pendingVisionSnap.needsUserFeedback
+      && pendingVisionSnap.canRefine
+      && pendingVisionSnap.refineOptions.some(
+        opt => opt.trim().toLowerCase() === trimmedExternalQuery.toLowerCase(),
+      );
+    if (matchedLiveRefineOption) {
+      const targetHistory = getSetHistoryForAgent(activeAgent || AgentType.LSVZ_AGENT);
+      targetHistory?.(prev => [
+        ...markPendingA2UICompleted(prev),
+        { role: MessageRole.USER, text: trimmedExternalQuery },
+      ]);
+      await gimbalVisionStore.triggerRefine('visual-qa', trimmedExternalQuery);
+      return;
     }
     // Developer / Testing: a forced agent pins interactive requests to one
     // specialist. Explicit agent overrides (CACP peer calls, C3D hand-offs,
@@ -16404,12 +18807,6 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
             case 'civil-drafter-context':
               openCivilDrafterContextSurface();
               break;
-            case 'civil-drafter-sample-raw':
-              handleCivilDrafterFileUploaded(exampleFileContent, exampleFileName);
-              break;
-            case 'raw-crawler-example':
-              handleFileUploaded(exampleFileContent, exampleFileName);
-              break;
             case 'centerline-example':
               handleClFileUploaded(exampleHighwayCl, 'example.highway.cl');
               break;
@@ -16465,16 +18862,39 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     // public service, not triangulate the survey points. A bare "contours"
     // request gets a Quick Thought choice before any model call.
     if (!agentOverride && askPeerDepth === 0 && !isInternalFollowUp) {
-      const contourSetHistory = getSetHistoryForAgent(AgentType.CONTOURING_AGENT);
       // A host-written contour prompt must land in the conversation the user is
       // already looking at. Writing only to the Contouring Agent's hidden feed
       // leaves the visible LSAI thread on its previous message (often the
       // call-in notice), which hides the Quick Thought until the user asks again.
-      const visibleContourSetHistory =
-        getSetHistoryForAgent(visibleBehaviorAgentRef.current) ?? setLsvzChatHistory;
+      const visibleContourSetHistory = setLsvzChatHistory;
+      const contourFeedback = (text: string): ChatMessage => ({
+        role: MessageRole.MODEL,
+        text,
+        behaviorAgent: AgentType.CONTOURING_AGENT,
+        relay: { agent: AgentType.CONTOURING_AGENT, status: 'complete' },
+      });
       const activateContourAgent = (openConversation = false) => {
         if (!initializedAgents.has(AgentType.CONTOURING_AGENT)) {
           initializeContouringAgent();
+        }
+        // Auto-routing activates the agent from inside this turn, so the
+        // selection effect would otherwise append its call-in notice after the
+        // live feedback. Post the marker first; the feedback below carries the
+        // Contouring Agent relay, which tells that effect the transition is
+        // already represented.
+        if (!settings.forceAgent && activeAgent !== AgentType.CONTOURING_AGENT) {
+          setLsvzChatHistory(prev => {
+            const last = prev[prev.length - 1];
+            if (last?.callInEvent?.agent === AgentType.CONTOURING_AGENT) return prev;
+            return [
+              ...prev,
+              {
+                role: MessageRole.MODEL,
+                text: buildCallInAnnouncement(AgentType.CONTOURING_AGENT),
+                callInEvent: { kind: 'called-in', agent: AgentType.CONTOURING_AGENT },
+              },
+            ];
+          });
         }
         setActiveAgent(AgentType.CONTOURING_AGENT);
         setSuggestedQuestions([...CONTOUR_AGENT_QUICK_THOUGHTS]);
@@ -16512,6 +18932,43 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
         openContourGenerationPanel();
       };
 
+      /**
+       * Point-contour requests also need one boundary. Ask which closed
+       * inclusion boundary / AOI to use when several exist; the chosen one is
+       * made active before the panel opens. Returns true when we asked.
+       */
+      const askContourBoundary = (sourceToken: string): boolean => {
+        const choices = closedTinBoundaryChoices;
+        const chosen = matchContourBoundaryChoice(query, choices);
+        if (chosen) {
+          if (chosen.kind === 'aoi') {
+            setActiveAoiBoundaryId(chosen.id);
+            setActiveInclusionBoundaryId(null);
+          } else {
+            setActiveInclusionBoundaryId(chosen.id);
+            setActiveAoiBoundaryId(null);
+          }
+          return false;
+        }
+        if (choices.length <= 1) return false;
+        activateContourAgent(false);
+        const options = contourBoundaryOptions(choices, sourceToken);
+        const question = contourBoundaryQuestionText(choices.length);
+        visibleContourSetHistory(prev => [
+          ...markPendingA2UICompleted(prev),
+          { role: MessageRole.USER, text: query },
+          {
+            ...contourFeedback(question),
+            result: question,
+            quickThoughtLabel: 'Contour boundary',
+            quickThoughtText: 'Choose the boundary that scopes the contours.',
+            questionOptions: options,
+          },
+        ]);
+        setSuggestedQuestions(options);
+        return true;
+      };
+
       // Quick Thoughts and free text can both open the controls without
       // immediately triangulating; generation only starts from the panel.
       const contourControlsRequest =
@@ -16525,13 +18982,10 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
 
       if (contourControlsRequest) {
         stagePointContourControls();
-        contourSetHistory?.(prev => [
+        visibleContourSetHistory(prev => [
           ...markPendingA2UICompleted(prev),
           { role: MessageRole.USER, text: query },
-          {
-            role: MessageRole.MODEL,
-            text: 'Contour controls are open. Review the interval, surface cleanup, labels, and constraints, then press <strong>Generate Contours</strong>. Nothing has been generated yet.',
-          },
+          contourFeedback('Contour controls are open. Review the interval, surface cleanup, labels, and constraints, then press <strong>Generate Contours</strong>. Nothing has been generated yet.'),
         ]);
         return;
       }
@@ -16542,14 +18996,12 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
         requestedInterval > 0 &&
         !mentionsGis
       ) {
+        if (askContourBoundary(`survey point ${requestedInterval}'`)) return;
         stagePointContourControls(requestedInterval, requestedMajor);
-        contourSetHistory?.(prev => [
+        visibleContourSetHistory(prev => [
           ...markPendingA2UICompleted(prev),
           { role: MessageRole.USER, text: query },
-          {
-            role: MessageRole.MODEL,
-            text: `Contour controls are open at <strong>${requestedInterval}'</strong>. Nothing has been drawn yet — review the settings and press <strong>Generate Contours</strong>.`,
-          },
+          contourFeedback(`Contour controls are open at <strong>${requestedInterval}'</strong>. Nothing has been drawn yet — review the settings and press <strong>Generate Contours</strong>.`),
         ]);
         return;
       }
@@ -16558,13 +19010,10 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
 
       if (openEsriSources) {
         openContourGisPanel();
-        contourSetHistory?.(prev => [
+        visibleContourSetHistory(prev => [
           ...markPendingA2UICompleted(prev),
           { role: MessageRole.USER, text: query },
-          {
-            role: MessageRole.MODEL,
-            text: 'ESRI REST contour sources are open. Choose <strong>USGS 3DEP</strong>, a state service, or a custom ArcGIS service, then pick the project extent, inside/outside the inclusion boundary, or describe an area.',
-          },
+          contourFeedback('ESRI REST contour sources are open. Choose <strong>USGS 3DEP</strong>, a state service, or a custom ArcGIS service, then pick the project extent, inside/outside the inclusion boundary, or describe an area.'),
         ]);
         return;
       }
@@ -16575,7 +19024,9 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
         // in the visible conversation without calling the Contouring Agent in
         // yet: the call-in announcement would become the newest message and
         // replace this prompt. Selecting a source calls the agent in for the work.
-        const question = 'Would you like contours from your <strong>survey points / TIN</strong>, or from a <strong>public GIS service</strong> (USGS 3DEP or state GIS)?';
+        const dynamicContourOptions = getContourSourceOptionsForState(detectedProjectStateAbbr);
+        const portalForQ = getStateGisPortal(detectedProjectStateAbbr);
+        const question = `Would you like contours from your <strong>survey points / TIN</strong>, or from a <strong>public GIS / LiDAR service</strong> (USGS 3DEP or ${portalForQ ? portalForQ.shortName : 'state GIS'})?`;
         visibleContourSetHistory?.(prev => [
           ...markPendingA2UICompleted(prev),
           { role: MessageRole.USER, text: query },
@@ -16585,22 +19036,21 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
             result: question,
             quickThoughtLabel: 'Contour source',
             quickThoughtText: 'Choose where the contours should come from.',
-            questionOptions: [...CONTOUR_SOURCE_OPTIONS],
+            questionOptions: dynamicContourOptions,
           },
         ]);
-        setSuggestedQuestions([...CONTOUR_SOURCE_OPTIONS]);
+        setSuggestedQuestions(dynamicContourOptions);
         return;
       }
 
       if (contourIntent?.kind === 'points') {
+        if (askContourBoundary(requestedInterval ? `survey point ${requestedInterval}'` : 'survey point')) return;
+        const pickedBoundary = matchContourBoundaryChoice(query, closedTinBoundaryChoices);
         stagePointContourControls(requestedInterval, requestedMajor);
-        contourSetHistory?.(prev => [
+        visibleContourSetHistory(prev => [
           ...markPendingA2UICompleted(prev),
           { role: MessageRole.USER, text: query },
-          {
-            role: MessageRole.MODEL,
-            text: 'Contour source set to survey points. Review the controls in the Contour Generation panel, then press <strong>Generate Contours</strong>; nothing has been drawn yet.',
-          },
+          contourFeedback(`Contour source set to survey points${pickedBoundary ? ` within the ${pickedBoundary.kind === 'aoi' ? 'AOI' : 'inclusion boundary'} <strong>"${pickedBoundary.name}"</strong>` : ''}. Review the controls in the Contour Generation panel, then press <strong>Generate Contours</strong>; nothing has been drawn yet.`),
         ]);
         return;
       }
@@ -16614,41 +19064,70 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
             /^(?:pa|pennsylvania)$/i.test(cluster.jurisdiction?.state?.trim() ?? ''),
           ) || [2271, 2272].includes(Number(settings.projection?.epsg));
         const usePasda = contourIntent.gisSourceId === 'state' && projectIsPennsylvania;
+        const activeStatePortal = getStateGisPortal(
+          contourIntent.namedStateAbbr ?? detectedProjectStateAbbr ?? (projectIsPennsylvania ? 'PA' : null),
+        );
+        const useStateAutoResolve = contourIntent.gisSourceId === 'state';
 
         // A custom service has no deterministic URL until the user supplies it.
         // Open the picker instead of choosing a provider for them.
         if (contourIntent.gisSourceId === 'custom' && !contourIntent.serviceUrl) {
           openContourGisPanel();
-          contourSetHistory?.(prev => [
+          visibleContourSetHistory(prev => [
             ...markPendingA2UICompleted(prev),
             { role: MessageRole.USER, text: query },
-            {
-              role: MessageRole.MODEL,
-              text: 'Choose or paste the <strong>custom ESRI REST contour service URL</strong>, then choose <strong>inside</strong> or <strong>outside</strong> the inclusion boundary. I will not substitute another source.',
-            },
+            contourFeedback('Choose or paste the <strong>custom ESRI REST contour service URL</strong>, then choose <strong>inside</strong> or <strong>outside</strong> the inclusion boundary. I will not substitute another source.'),
           ]);
           return;
         }
 
-        // Never assign a provider when the request only says "GIS" or "USGS".
-        if (contourIntent.needsSource) {
+        // Reuse the source the user already chose in the boundary question, so
+        // a click does not fall back to the generic GIS resolver.
+        const sourceToken = source
+          ? `USGS 3DEP ${source.id}`
+          : contourIntent.gisSourceId === 'state'
+            ? 'state GIS'
+            : contourIntent.serviceUrl
+              ? `custom ESRI (${contourIntent.serviceUrl})`
+              : 'GIS';
+
+        // Contours need one boundary. With several inclusion boundaries or
+        // AOIs, never fall through to the active one — ask which to use, even
+        // when an AOI is held. The chosen boundary is remembered for the
+        // inside/outside follow-up and passed explicitly to the fetch.
+        const boundaryChoices = closedTinBoundaryChoices;
+        const explicitBoundary = matchContourBoundaryChoice(query, boundaryChoices);
+        const pendingBoundary = !explicitBoundary &&
+          contourIntent.inclusionScope &&
+          pendingContourBoundaryRef.current &&
+          Date.now() - pendingContourBoundaryRef.current.at < 15 * 60 * 1000
+            ? pendingContourBoundaryRef.current.choice
+            : null;
+        const chosenBoundary = explicitBoundary ?? pendingBoundary;
+        if (chosenBoundary) {
+          if (chosenBoundary.kind === 'aoi') {
+            setActiveAoiBoundaryId(chosenBoundary.id);
+            setActiveInclusionBoundaryId(null);
+          } else {
+            setActiveInclusionBoundaryId(chosenBoundary.id);
+            setActiveAoiBoundaryId(null);
+          }
+          pendingContourBoundaryRef.current = contourIntent.inclusionScope
+            ? null
+            : { choice: chosenBoundary, at: Date.now() };
+        }
+        if (hasInclusion && boundaryChoices.length > 1 && !chosenBoundary) {
           activateContourAgent(false);
-          const askUsgsLayer = contourIntent.sourceHint === 'usgs';
-          const options = askUsgsLayer
-            ? [...USGS_CONTOUR_LAYER_OPTIONS]
-            : [...GIS_CONTOUR_SOURCE_OPTIONS];
-          const question = askUsgsLayer
-            ? 'Which <strong>USGS 3DEP</strong> layer should I use?'
-            : 'Which <strong>GIS source</strong> should I use? I will not pick one for you.';
-          contourSetHistory?.(prev => [
+          const options = contourBoundaryOptions(boundaryChoices, sourceToken);
+          const question = contourBoundaryQuestionText(boundaryChoices.length);
+          visibleContourSetHistory(prev => [
             ...markPendingA2UICompleted(prev),
             { role: MessageRole.USER, text: query },
             {
-              role: MessageRole.MODEL,
-              text: question,
+              ...contourFeedback(question),
               result: question,
-              quickThoughtLabel: 'GIS source',
-              quickThoughtText: 'Choose the GIS provider and layer.',
+              quickThoughtLabel: 'Contour boundary',
+              quickThoughtText: 'Choose the boundary that scopes the contours.',
               questionOptions: options,
             },
           ]);
@@ -16658,13 +19137,10 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
 
         if (contourIntent.inclusionScope && !hasInclusion) {
           activateContourAgent(false);
-          contourSetHistory?.(prev => [
+          visibleContourSetHistory(prev => [
             ...markPendingA2UICompleted(prev),
             { role: MessageRole.USER, text: query },
-            {
-              role: MessageRole.MODEL,
-              text: 'That scope needs an <strong>inclusion boundary</strong> and a project projection. Draw the boundary first, then ask again so I can keep the GIS contours outside it.',
-            },
+            contourFeedback('That scope needs an <strong>inclusion boundary</strong> and a project projection. Draw the boundary first, then ask again so I can keep the GIS contours outside it.'),
           ]);
           return;
         }
@@ -16672,24 +19148,20 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
         // Inside/outside is a user decision, not a default. Ask before any fetch.
         if (hasInclusion && !contourIntent.inclusionScope) {
           activateContourAgent(false);
-          const sourceToken = source
-            ? `USGS 3DEP ${source.id}`
-            : contourIntent.gisSourceId === 'state'
-              ? 'state GIS'
-              : contourIntent.serviceUrl
-                ? `custom ESRI (${contourIntent.serviceUrl})`
-                : 'GIS';
-          const scopeOptions = [
-            `Fetch ${sourceToken} contours inside the inclusion`,
-            `Fetch ${sourceToken} contours outside the inclusion`,
-          ];
-          const question = 'Should the GIS contours be generated <strong>inside</strong> or <strong>outside</strong> the inclusion boundary?';
-          contourSetHistory?.(prev => [
+          const scopeOptions = chosenBoundary
+            ? contourBoundaryScopeOptions(chosenBoundary, sourceToken)
+            : [
+                `Fetch ${sourceToken} contours inside the inclusion`,
+                `Fetch ${sourceToken} contours outside the inclusion`,
+              ];
+          const question = chosenBoundary
+            ? `Should the GIS contours be generated <strong>inside</strong> or <strong>outside</strong> the ${chosenBoundary.kind === 'aoi' ? 'AOI' : 'inclusion boundary'} <strong>"${chosenBoundary.name}"</strong>?`
+            : 'Should the GIS contours be generated <strong>inside</strong> or <strong>outside</strong> the inclusion boundary?';
+          visibleContourSetHistory(prev => [
             ...markPendingA2UICompleted(prev),
             { role: MessageRole.USER, text: query },
             {
-              role: MessageRole.MODEL,
-              text: question,
+              ...contourFeedback(question),
               result: question,
               quickThoughtLabel: 'Inclusion scope',
               quickThoughtText: 'Choose inside or outside the inclusion boundary.',
@@ -16711,12 +19183,12 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
           // needs an area. A direct fetch must leave the panel closed.
           openContourGisPanel();
           const sourceName = source?.name
-            ?? (usePasda ? 'PASDA PAMAP' : contourIntent.gisSourceId === 'state' ? 'state GIS' : 'the selected GIS source');
+            ?? (usePasda ? 'PASDA PAMAP' : contourIntent.gisSourceId === 'state' ? 'state GIS' : 'the automatic GIS source');
           const guidance = `I can fetch ${sourceName} contours, but I need an area first: draw an <strong>inclusion boundary</strong>, load <strong>georeferenced survey points</strong>, or use <strong>Describe Area</strong> in the panel.`;
-          contourSetHistory?.(prev => [
+          visibleContourSetHistory(prev => [
             ...markPendingA2UICompleted(prev),
             { role: MessageRole.USER, text: query },
-            { role: MessageRole.MODEL, text: guidance },
+            contourFeedback(guidance),
           ]);
           return;
         }
@@ -16724,36 +19196,42 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
         activateContourAgent(false);
         const sourceLabel = source
           ? `USGS 3DEP ${source.name.toLowerCase()}`
-          : usePasda
-            ? 'PASDA PAMAP 2ft contours'
+          : useStateAutoResolve
+            ? (activeStatePortal
+                ? `${activeStatePortal.shortName} (${activeStatePortal.state}) GIS / LiDAR contours`
+                : 'state GIS / LiDAR contours')
             : contourIntent.serviceUrl
               ? 'custom ESRI contours'
-              : 'state GIS contours';
+              : 'public GIS / LiDAR contours (best available source)';
+        const boundaryNote = chosenBoundary
+          ? `the ${chosenBoundary.kind === 'aoi' ? 'AOI' : 'inclusion boundary'} <strong>"${chosenBoundary.name}"</strong>`
+          : aoiMode === 'inclusion'
+            ? 'the inclusion boundary'
+            : 'the project extent';
         const scopeNote = contourIntent.inclusionScope
-          ? ` (${contourIntent.inclusionScope} the inclusion boundary)`
+          ? ` ${contourIntent.inclusionScope} ${boundaryNote}`
           : '';
-        contourSetHistory?.(prev => [
+        visibleContourSetHistory(prev => [
           ...markPendingA2UICompleted(prev),
           { role: MessageRole.USER, text: query },
-          {
-            role: MessageRole.MODEL,
-            text: `Fetching <strong>${sourceLabel}</strong>${scopeNote} for the ${aoiMode === 'inclusion' ? 'inclusion boundary' : 'project extent'}…`,
-          },
+          contourFeedback(`Fetching <strong>${sourceLabel}</strong>${scopeNote || ` for ${boundaryNote}`}…`),
         ]);
 
         const fetchOptions: ContourFetchOptions = {
           ...(source ? nationalContourFetchOptions(source) : {}),
           ...(contourIntent.inclusionScope ? { inclusionScope: contourIntent.inclusionScope } : {}),
+          ...(chosenBoundary ? { boundaryId: chosenBoundary.id } : {}),
         };
+        pendingContourBoundaryRef.current = null;
         const serviceUrlToFetch = contourIntent.serviceUrl ?? source?.url;
         const result = await handleFetchEsriContours(
-          usePasda || !serviceUrlToFetch ? undefined : serviceUrlToFetch,
+          useStateAutoResolve || !serviceUrlToFetch ? undefined : serviceUrlToFetch,
           aoiMode,
           undefined,
           Object.keys(fetchOptions).length > 0 ? fetchOptions : undefined,
         );
 
-        contourSetHistory?.(prev => {
+        visibleContourSetHistory(prev => {
           const next = [...prev];
           const last = next[next.length - 1];
           if (last && last.role === MessageRole.MODEL) {
@@ -16811,9 +19289,99 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       }
     }
 
-    // Deterministic app commands: "open settings" must open the dialog, not
-    // ask the model to describe where the gear icon is.
-    const localCommand = parseLocalChatCommand(query);
+    // Deterministic app commands: "open settings" must open the dialog, and
+    // "change the map to Pasda / KyFromAbove / NJGIN / USGS topo" switches the
+    // canvas basemap immediately across 2D and 3D.
+    const localCommand = parseLocalChatCommand(query, {
+      projectStateAbbr: detectedProjectStateAbbr,
+    });
+    if (localCommand?.action === 'switch-map' && !agentOverride && askPeerDepth === 0) {
+      const commandSetHistory = getSetHistoryForAgent(activeAgent || AgentType.LSVZ_AGENT);
+      applyResolvedMapBasemap(localCommand.target, localCommand.enabled);
+
+      const clusterBbox = displayedProjectLocationSet.clusters[0]?.estimate.bboxWgs84;
+      const targetState = localCommand.target?.stateAbbr;
+      const outsideCoverage = Boolean(
+        localCommand.enabled &&
+        targetState &&
+        clusterBbox &&
+        !isBboxNearState(clusterBbox, targetState),
+      );
+      const localPortal = detectedProjectStateAbbr ? getStateGisPortal(detectedProjectStateAbbr) : undefined;
+      const coverageNote = outsideCoverage
+        ? ` Note: your current project footprint appears outside **${targetState}**${
+            localPortal ? ` (detected in **${localPortal.state}** — try *"Change the map to ${localPortal.shortName}"*)` : ''
+          }.`
+        : '';
+      const projNote = localCommand.enabled && !settings.projection?.epsg
+        ? ' Set a project Coordinate System (EPSG) so tiles can align to your drawing.'
+        : '';
+
+      const vintageChips = (localCommand.target?.alternateCollections ?? [])
+        .slice(0, 3)
+        .map(src => `Change the map to ${src.id}`);
+      const nextSuggestions = [
+        ...vintageChips,
+        ...(outsideCoverage && localPortal ? [`Change the map to ${localPortal.shortName}`] : []),
+        'Change the map to NAIP',
+        'Change the map to 3DEP hillshade',
+        'Turn off the map',
+      ].slice(0, 4);
+
+      logActionToFieldbook(
+        localCommand.target
+          ? `Map basemap switched to ${localCommand.target.label}`
+          : localCommand.enabled
+            ? 'Map basemap enabled'
+            : 'Map basemap disabled',
+      );
+      const fullReply = `${localCommand.replyText}${coverageNote}${projNote}`;
+      commandSetHistory?.(prev => [
+        ...markPendingA2UICompleted(prev),
+        { role: MessageRole.USER, text: query },
+        {
+          role: MessageRole.MODEL,
+          text: fullReply,
+          result: fullReply,
+          quickThoughtLabel: localCommand.target?.shortLabel ?? (localCommand.enabled ? 'Map on' : 'Map off'),
+          quickThoughtText: fullReply.replace(/\*\*/g, ''),
+          questionOptions: vintageChips.length > 0 ? vintageChips : undefined,
+        },
+      ]);
+      setSuggestedQuestions(nextSuggestions);
+      return;
+    }
+
+    // Area is a local geometry answer, not a research request. Resolve it from
+    // the current selection / active scope / view before any model call so the
+    // result is deterministic and immediate.
+    if (localCommand?.action === 'measure-area' && !agentOverride && askPeerDepth === 0) {
+      const commandSetHistory = getSetHistoryForAgent(activeAgent || AgentType.LSVZ_AGENT);
+      const activeAoi = aoiBoundaries.find(boundary => boundary.id === activeAoiBoundaryId) ?? null;
+      const activeInclusion = inclusionBoundaries.find(boundary => boundary.id === activeInclusionBoundaryId) ?? null;
+      const result = measureAreaLocally({
+        scope: localCommand.scope,
+        selectedLines: canvas2dRef.current?.getSelectedLineGeometry?.() ?? [],
+        lines,
+        points,
+        boundaryFiles,
+        activeBoundaryFileId,
+        activeInclusion: activeAoi ?? activeInclusion,
+        inclusionBoundaries,
+        viewCenter: canvas2dRef.current?.getViewCenterWorld?.() ?? null,
+      });
+      if (result.ok) calcStore.setCurrentMeasurements(result.items);
+      commandSetHistory?.(prev => [
+        ...markPendingA2UICompleted(prev),
+        { role: MessageRole.USER, text: query },
+        { role: MessageRole.MODEL, text: result.message, result: result.message },
+      ]);
+      setSuggestedQuestions(result.ok
+        ? ['Hatch this area', 'Label the area', 'Measure another area']
+        : ['Select a closed polyline', 'Draw an inclusion boundary', 'Measure the area in view']);
+      return;
+    }
+
     if (localCommand?.action === 'open-settings' && !agentOverride && askPeerDepth === 0) {
       const commandSetHistory = getSetHistoryForAgent(activeAgent || AgentType.LSVZ_AGENT);
       const settingsPayload: A2UIPayload = {
@@ -16837,6 +19405,41 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
         'What can I change in Project Settings?',
         'Open the CACP manifests',
         'Show blocked CACP traffic',
+      ]);
+      return;
+    }
+
+    // Secret developer handshake: "it's me" tags this device for DevOps
+    // review. It grants nothing; approving the claim is manual in the console.
+    if (localCommand?.action === 'its-me' && !agentOverride && askPeerDepth === 0) {
+      const commandSetHistory = getSetHistoryForAgent(activeAgent || AgentType.LSVZ_AGENT);
+      const claim = await submitDeveloperClaim();
+      if (claim.status) {
+        setDeveloperSessionActive(applyDeveloperSessionStatus(claim.status, { explicit: true }));
+      }
+      commandSetHistory?.(prev => [
+        ...markPendingA2UICompleted(prev),
+        { role: MessageRole.USER, text: query },
+        {
+          role: MessageRole.MODEL,
+          text: claim.claimed
+            ? localCommand.replyText
+            : 'Could not tag this device right now. Try again in a moment.',
+        },
+      ]);
+      return;
+    }
+
+    // Natural-language exit for the dev session. The approved claim stays on
+    // record; only this device's cosmetic flag turns off, and a later
+    // "it's me" turns it back on.
+    if (localCommand?.action === 'its-not-me' && !agentOverride && askPeerDepth === 0) {
+      const commandSetHistory = getSetHistoryForAgent(activeAgent || AgentType.LSVZ_AGENT);
+      setDeveloperSessionActive(disableDeveloperSession());
+      commandSetHistory?.(prev => [
+        ...markPendingA2UICompleted(prev),
+        { role: MessageRole.USER, text: query },
+        { role: MessageRole.MODEL, text: localCommand.replyText },
       ]);
       return;
     }
@@ -17133,7 +19736,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
             const detected = await detectProjectionFromBrowser();
             applyProjectProjection(detected.projection);
             setProjectionGpsFix({ latitude: detected.latitude, longitude: detected.longitude });
-            const gpsLabel = `${detected.projection.zoneName ?? 'Local CRS'} (EPSG:${detected.projection.epsg ?? '—'})`;
+            const gpsLabel = `${detected.projection.zoneName ?? 'Local CRS'} (${projectionDisplayCode(detected.projection.epsg)})`;
             const options = ['Open projection controls', 'Where is my project?', 'Fetch county tax lines for cluster 1'];
             projectionHistory(prev => [
               ...markPendingA2UICompleted(prev),
@@ -17191,7 +19794,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
 
         if (!projection) {
           const currentLabel = currentEpsg != null
-            ? `${settings.projection.zoneName ?? 'Custom'} (EPSG:${currentEpsg})`
+            ? `${settings.projection.zoneName ?? 'Custom'} (${projectionDisplayCode(currentEpsg)})`
             : null;
           const options = [
             'Open projection controls',
@@ -17228,7 +19831,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
             { role: MessageRole.USER, text: query },
             {
               role: MessageRole.MODEL,
-              text: `Set the project projection to <strong>${label}</strong> from ${sourceNote}.${currentEpsg ? ` Previous: EPSG:${currentEpsg}.` : ''}`,
+              text: `Set the project projection to <strong>${label}</strong> from ${sourceNote}.${currentEpsg ? ` Previous: ${projectionDisplayCode(currentEpsg)}.` : ''}`,
               a2ui: buildProjectionSurfacePayload(targetAgent),
               questionOptions: options,
             },
@@ -17248,7 +19851,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
           { role: MessageRole.USER, text: query },
           {
             role: MessageRole.MODEL,
-            text: `Recommended <strong>${label}</strong> for ${sourceNote}. Current projection: ${currentEpsg ? `EPSG:${currentEpsg}` : 'none'}. Apply it below or open the controls.`,
+            text: `Recommended <strong>${label}</strong> for ${sourceNote}. Current projection: ${currentEpsg ? projectionDisplayCode(currentEpsg) : 'none'}. Apply it below or open the controls.`,
             a2ui: buildProjectionSurfacePayload(targetAgent),
             questionOptions: options,
             needsInput: true,
@@ -17417,6 +20020,56 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       }
     }
 
+    // Raw Replay scene settings are deterministic.
+    if (!agentOverride && askPeerDepth === 0 && activeAgent === AgentType.RAW_REPLAY) {
+      const sceneCommand = resolveRawReplaySceneSettingsCommand(query);
+      // Always land the confirmation in the visible thread, even when Raw
+      // Replay is called in rather than rendered as its own conversation.
+      const sceneSetHistory = visibleBehaviorAgentRef.current === AgentType.RAW_REPLAY
+        ? getSetHistoryForAgent(AgentType.RAW_REPLAY)
+        : setLsvzChatHistory;
+      if (sceneCommand && sceneSetHistory) {
+        if (sceneCommand.kind === 'apply') {
+          if (sceneCommand.settings) rawReplay.updateStyleSettings(sceneCommand.settings);
+          const toggles = sceneCommand.toggles;
+          if (toggles) {
+            if (toggles.showGrid !== undefined) rawReplay.setShowGrid(toggles.showGrid);
+            if (toggles.showProjectLines !== undefined) rawReplay.setShowProjectLines(toggles.showProjectLines);
+            if (toggles.showSurveyLines !== undefined) rawReplay.setShowSurveyLines(toggles.showSurveyLines);
+            if (toggles.showTraverse !== undefined) rawReplay.setShowTraverse(toggles.showTraverse);
+            if (toggles.showSightRays !== undefined) rawReplay.setShowSightRays(toggles.showSightRays);
+            if (toggles.showTower !== undefined) rawReplay.setShowTower(toggles.showTower);
+            if (toggles.showTin !== undefined) rawReplay.setShowTin(toggles.showTin);
+            if (toggles.showContours !== undefined) rawReplay.setShowContours(toggles.showContours);
+            if (toggles.showBasemap !== undefined) rawReplay.setShowBasemap(toggles.showBasemap);
+            if (toggles.showVegetation !== undefined) rawReplay.setShowVegetation(toggles.showVegetation);
+            if (toggles.showTrees !== undefined) rawReplay.setShowTrees(toggles.showTrees);
+            if (toggles.showWildlife !== undefined) rawReplay.setShowWildlife(toggles.showWildlife);
+            if (toggles.pointLabelMode) rawReplay.setPointLabelMode(toggles.pointLabelMode);
+          }
+          logActionToFieldbook(
+            `Raw Replay settings: ${sceneCommand.quickThoughtText ?? sceneCommand.replyText.replace(/<[^>]+>/g, '')}`,
+          );
+        }
+        sceneSetHistory(prev => [
+          ...markPendingA2UICompleted(prev),
+          { role: MessageRole.USER, text: query },
+          {
+            role: MessageRole.MODEL,
+            text: sceneCommand.replyText,
+            result: sceneCommand.replyText,
+            quickThoughtLabel: 'Raw Replay settings',
+            quickThoughtText: sceneCommand.quickThoughtText ?? sceneCommand.replyText,
+            ...(sceneCommand.kind === 'choices'
+              ? { questionOptions: sceneCommand.options, needsInput: true }
+              : {}),
+          },
+        ]);
+        setSuggestedQuestions(sceneCommand.suggestedQuestions);
+        return;
+      }
+    }
+
     // Latent A2UI surfaces: construct protocol, settings, and workspace tool
     // surfaces on demand when the chat request calls for one.
     if (!agentOverride && askPeerDepth === 0) {
@@ -17458,7 +20111,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
         }
         let surfacePayload: A2UIPayload;
         let surfaceReplyText = surfaceIntent.replyText;
-        let surfaceDockMode: 'floating' | null = null;
+        let surfaceDockMode: 'floating' | 'toolshelf' | null = null;
         if (surfaceIntent.surface === 'centerline-picker') {
           const form = {
             title: 'Which centerline?',
@@ -17519,6 +20172,30 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
             status: 'expanded',
             keyEntry: { focus: surfaceIntent.focus },
           };
+        } else if (surfaceIntent.surface === 'help-topic') {
+          surfacePayload = {
+            kind: 'help-topic',
+            agent: activeAgent || AgentType.LSVZ_AGENT,
+            widgetType: 'help-topic',
+            status: 'expanded',
+            helpTopicId: surfaceIntent.helpTopicId,
+          };
+          trackEvent('help_topic_opened', {
+            topic_id: surfaceIntent.helpTopicId,
+            source: 'agent',
+          });
+        } else if (surfaceIntent.surface === 'help-index') {
+          surfacePayload = {
+            kind: 'help-index',
+            agent: activeAgent || AgentType.LSVZ_AGENT,
+            widgetType: 'help-index',
+            status: 'expanded',
+            helpQuery: surfaceIntent.helpQuery,
+          };
+          trackEvent('help_index_opened', {
+            source: 'agent',
+            initial_query: surfaceIntent.helpQuery.slice(0, 80),
+          });
         } else if (surfaceIntent.surface === 'settings') {
           surfacePayload = {
             kind: 'settings',
@@ -17532,6 +20209,15 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
               precision: settings.coordinatePrecision,
               theme: settings.theme,
             },
+          };
+        } else if (surfaceIntent.surface === 'parcel-data') {
+          surfacePayload = {
+            kind: 'workspace-tool',
+            agent: AgentType.DEED_READER,
+            widgetType: 'parcel-data',
+            workspaceTool: 'parcel-data',
+            status: 'expanded',
+            parcelData: { mode: surfaceIntent.mode },
           };
         } else if (surfaceIntent.surface === 'point-list') {
           if (surfaceIntent.view === 'choice') {
@@ -17661,6 +20347,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
             contourChip: { chip: surfaceIntent.chip, generationId: surfaceIntent.generationId },
           };
         } else if (surfaceIntent.surface === 'workspace-tool') {
+          if (surfaceIntent.dockMode) surfaceDockMode = surfaceIntent.dockMode;
           surfacePayload = {
             kind: 'workspace-tool',
             agent: surfaceIntent.agent,
@@ -17690,10 +20377,12 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
               type: 'SET_STANDARD',
               payload: {
                 name: 'Custom CAD Standard',
+                version: '1.0',
                 description: 'Created in CAD Standards Spreadsheet Editor',
                 codes: [],
                 layers: [],
                 linetypes: [],
+                lastUpdated: new Date().toISOString(),
               },
             });
           }
@@ -17837,7 +20526,9 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       isFreeCadActive,
       isSuperUser,
       hasLandSurvKey,
-      hasServiceAccess,
+      hasLsaiEnablingKey,
+      hasServiceAccess: hasServiceAccess || hasActivePaidPlan,
+      computeCredits,
       userApiKey: settings.userApiKey,
       openaiApiKey: settings.openaiApiKey,
       xaiApiKey: settings.xaiApiKey,
@@ -17853,11 +20544,11 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
           if (trialIsDeed) clearPendingDeedComputation();
           if (consumed.reason === 'deed-limit') {
             setFreeCadExplainer({
-              title: 'Free CAD deed prompts used',
+              title: 'Free CAD stays free — free deed AI inferences used',
               message: hasStoredByokKey
-                ? 'Your 5 free deed prompts are used. Your API key is saved, but Free CAD keeps deed processing on the trial allowance until you sign the Terms of Service once. Signing moves this device to Business CAD and uses your key.'
-                : 'Your 5 free deed prompts are used. You can still draw, edit, save, and export your work. Deed processing needs a key or Business CAD.',
-              actionLabel: hasStoredByokKey ? 'Use my saved key' : 'Unlock deed processing',
+                ? 'Your 5 free deed inferences are used. Sign the Terms of Service once to activate your saved API key in Business CAD — Free CAD drawing, editing, saving, and DXF export stay free forever.'
+                : 'Your 5 free deed inferences are used. Free CAD drawing, editing, saving, and DXF export stay free forever — only AI inference has a compute cost. Connect your own AI key or a LandSurv key to process more deeds.',
+              actionLabel: hasStoredByokKey ? 'Use my saved key' : 'Add key or unlock AI',
               action: hasStoredByokKey ? 'legal' : 'upgrade',
             });
             return;
@@ -17869,16 +20560,11 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
             );
             return;
           }
-          setFreeCadExplainer({
-            title: consumed.reason === 'exhausted' ? 'CAD remains free — inference paused' : 'Inference is paused',
-            message: consumed.reason === 'exhausted'
-              ? hasStoredByokKey
-                ? 'Your 20 free assistant questions are used. Your API key is saved, but Free CAD runs on the trial until you sign the Terms of Service once. Signing moves this device to Business CAD and uses your key, so inference keeps working. Drawing, editing, saving, and exporting stay available either way.'
-                : 'Your 20 free assistant questions are used. Keep drawing, editing, saving, and exporting — CAD remains free. Only inference is paused. Add a key or move to Business CAD when you want the assistant back.'
-              : 'We could not verify your free prompt count. Keep drawing, editing, saving, and exporting — CAD remains free. Inference is paused until the trial counter is reachable.',
-            actionLabel: hasStoredByokKey ? 'Use my saved key' : 'Unlock inference',
-            action: hasStoredByokKey ? 'legal' : 'upgrade',
-          });
+          if (consumed.reason === 'exhausted') {
+            // One quiet, self-dismissing status banner — never a modal or upsell.
+            trackEvent('free_prompt_exhausted', { mode: trialSnapshot?.mode ?? 'lifetime' });
+            setFreeCadExhaustionNotice(true);
+          }
           return;
         }
         setTrialUseNotice(prev => ({
@@ -17891,7 +20577,6 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     const requestedAgent = agentOverride ?? forcedAgent ?? activeAgent;
     if (isFreeTierTimeLocked && requestedAgent !== AgentType.DEED_READER) {
       setIsLockDismissed(false);
-      setShowHostCostReminder(true);
       return;
     }
 
@@ -17949,8 +20634,11 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     const lastRelayAgent = [...lsvzChatHistory].reverse().find(message => message.relay)?.relay?.agent ?? null;
     const hasDrafterPdfPlans =
       calledInAgent === AgentType.CIVIL_DRAFTER && Boolean(planFiles && planFiles.length > 0);
+    // Compute the CACP intent route once per turn and reuse it across relay,
+    // handoff, and offerRequest instead of running regex/scoring 3 times.
+    const calledInRoute = calledInAgent ? routeIntent(query, calledInAgent) : undefined;
     const relayTurn = !agentOverride && !forcedAgent && !!calledInAgent
-      && (hasDrafterPdfPlans || shouldRelayToCalledIn(query, calledInAgent, lastRelayAgent));
+      && (hasDrafterPdfPlans || shouldRelayToCalledIn(query, calledInAgent, lastRelayAgent, calledInRoute));
     const agent = agentOverride ?? forcedAgent ?? (relayTurn ? calledInAgent! : AgentType.LSVZ_AGENT);
     const isRelayTurn = relayTurn && !agentOverride && !forcedAgent && agent !== AgentType.LSVZ_AGENT;
     let chat: Chat | null = null;
@@ -18028,7 +20716,9 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
         if (agent === AgentType.LSVZ_AGENT) {
           initialFileContext = getLightweightLsvzManifest({
             jobInfo, settings, pointLists, lines, centerlines, boundaryFiles, closureReports,
-            inclusionBoundaries, steepSlopeRuns, soilMapUnits, cadManagerState,
+            inclusionBoundaries, steepSlopeRuns, soilMapUnits, cadManagerState: cadManagerManifestState,
+            aoiBoundaries, activeAoiBoundaryId, aoiAreas,
+            parcels: parcelRecords,
             rawFile, deedFile, dxfFile, clFile, gisFile, planFiles, imageFiles, generatedFiles,
           });
         }
@@ -18127,14 +20817,18 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     // from a clean context: system prompt + point database + imagery + the one
     // new instruction. Rebuilding is the uniform way to clear history across
     // the Gemini SDK, Vertex, and Claude chat implementations.
+    const drafterConfig = getEffectiveCivilDrafterTuning();
+    const queryIsDraw = isDrawIntent(query);
+    const queryIsRoad = isRoadGroundingQuery(query);
+    let chatJustReset = false;
+
     if (agent === AgentType.CIVIL_DRAFTER || agent === AgentType.ROADING_AGENT) {
       const cdCtx = getCivilDrafterContextConfig();
       if (cdCtx) {
         civilDrafterTurnsSinceResetRef.current += 1;
-        const drawIntent = isDrawIntent(query);
         const hitTurnLimit = cdCtx.autoResetTurns > 0
           && civilDrafterTurnsSinceResetRef.current > cdCtx.autoResetTurns;
-        const wantReset = (cdCtx.freshContextPerDraw && drawIntent) || hitTurnLimit;
+        const wantReset = (cdCtx.freshContextPerDraw && queryIsDraw) || hitTurnLimit;
         const cdFileContext: string | SessionFile[] | null =
           (planFiles && planFiles.length > 0) ? planFiles
           : (rawFile ? rawFile.content : '');
@@ -18144,6 +20838,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
           if (agent === AgentType.CIVIL_DRAFTER) setCivilDrafterChat(freshChat);
           else setRoadingChat(freshChat);
           chat = freshChat;
+          chatJustReset = true;
           civilDrafterTurnsSinceResetRef.current = 1;
           const fixedTextChars = typeof cdFileContext === 'string'
             ? cdFileContext.length
@@ -18227,6 +20922,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     if (
       agent === AgentType.LSVZ_AGENT &&
       !forcedAgent &&
+      drafterConfig.cacpAutoHandoff === 'enforced' &&
       shouldHandoffLsvzDrafting(agent, query, isInternalFollowUp, isAutoDraftLsvzTurn)
     ) {
       const fromLabel = agentConfig[agent]?.label || agent;
@@ -18266,12 +20962,9 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       return;
     }
 
-    if (!isInternalFollowUp && !forcedAgent && agentRegistry.isCacpEnabled(agent)) {
-      // CACP intent gate — ENFORCED, not advisory. If the request clearly
-      // belongs to another specialist, hand it to that agent before this one
-      // runs a single token. Previously this route was only broadcast/logged,
-      // so a Point Editor could "draw the road" itself instead of consulting
-      // the Roading Agent. LSAI keeps its own orchestration/delegation flow.
+    if (!isInternalFollowUp && !forcedAgent && drafterConfig.cacpAutoHandoff !== 'off' && agentRegistry.isCacpEnabled(agent)) {
+      // CACP intent gate — configurable between enforced (auto-switch) and
+      // advisory (log & suggest only). Reuse the turn's cached IntentRoute.
       const isAutoDraftTurn =
         query.includes('**AUTO DRAFT') ||
         query.includes('**STAGE ') ||
@@ -18279,8 +20972,14 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       const isLoadedDocumentTurn =
         ((agent === AgentType.CIVIL_PLAN_EXPERT || agent === AgentType.CIVIL_DRAFTER) && Boolean(planFiles && planFiles.length > 0)) ||
         (agent === AgentType.DEED_READER && Boolean(deedFile));
-      const handoff = agent !== AgentType.LSVZ_AGENT && !isAutoDraftTurn && !isLoadedDocumentTurn
-        ? resolveIntentHandoff(query, agent)
+      const turnRoute = calledInAgent === agent && calledInRoute
+        ? calledInRoute
+        : routeIntent(query, agent);
+      const handoff = drafterConfig.cacpAutoHandoff === 'enforced'
+        && agent !== AgentType.LSVZ_AGENT
+        && !isAutoDraftTurn
+        && !isLoadedDocumentTurn
+        ? resolveIntentHandoff(query, agent, turnRoute)
         : null;
       if (handoff && handoff.agent !== agent) {
         const fromLabel = agentConfig[agent]?.label || agent;
@@ -18310,9 +21009,9 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
         setTimeout(() => { void handleSendMessage(query, handoff.agent, askPeerDepth + 1, undefined, handoffText); }, 0);
         return;
       }
-      // No mismatch: broadcast the user's request so peers can claim it (ask-
-      // around) and the routing decision is captured in the CACP Activity Log.
-      void interAgentComm.offerRequest(agent, query).catch(() => { /* non-fatal */ });
+      // No mismatch (or advisory mode): broadcast the request using the cached
+      // route so the CACP Activity Log captures it without re-scoring.
+      void interAgentComm.offerRequest(agent, query, undefined, turnRoute).catch(() => { /* non-fatal */ });
     }
 
     const isSpecialistTurn = isRelayTurn || isVisibleOverride || (!!agentOverride && agent !== AgentType.LSVZ_AGENT);
@@ -18323,11 +21022,297 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
         : {}),
     };
 
+    // ── DETERMINISTIC FIELD-TO-FINISH (F2F) POINT-TO-FEATURE FAST PATH ───────
+    // For standard coded feature draws from survey points (roads, curbs, paint,
+    // driveways, breaklines, fences, "draw features from points"), build clean,
+    // curve-safe, non-crossing rails locally in milliseconds instead of asking
+    // an LLM to transcribe hundreds of point numbers out of a 2,000+ point DB.
+    const isSyntheticSystemPrompt =
+      query.startsWith('[CACP ')
+      || query.startsWith('[KB RECALL')
+      || query.includes('**AUTO DRAFT')
+      || query.includes('**STAGE ')
+      || pendingAutoDraftImagesRef.current.length > 0;
+    const canTryDeterministicF2F =
+      (agent === AgentType.CIVIL_DRAFTER || agent === AgentType.ROADING_AGENT)
+      && drafterConfig.deterministicPointDrafting
+      && !isSyntheticSystemPrompt
+      && !gimbalVisionStore.getSnapshot().needsUserFeedback
+      && !(planFiles && planFiles.length > 0);
+    if (canTryDeterministicF2F) {
+      const f2fPoints = pointLists
+        .filter(l => l.includeInContext !== false)
+        .flatMap(l => l.points);
+      if (f2fPoints.length >= 2) {
+        const f2fResult = draftFeaturesFromPoints(f2fPoints, query, {
+          existingLines: lines,
+          fitCurves: settings.pointCurveFitting === true,
+          resolveLayerForCode: (codeOrDesc) => {
+            if (!cadManagerContext.state.standard) return null;
+            let res = cadManagerContext.resolveCode(codeOrDesc);
+            if (res.source === 'unknown' && codeOrDesc.includes(' ')) {
+              res = cadManagerContext.resolveCode(codeOrDesc.split(' ')[0].trim());
+            }
+            return res.source === 'unknown' ? null : { lineLayer: res.lineLayer, lineType: res.lineType };
+          },
+        });
+        if (f2fResult.handled && f2fResult.abortedAsMess && f2fResult.lines.length === 0) {
+          const replyText = formatPointDraftingReply(f2fResult);
+          const abortMessage: ChatMessage = {
+            role: MessageRole.MODEL,
+            text: replyText,
+            result: replyText,
+            quickThoughtText: handoffQuickThought,
+            ...turnMetadata,
+            ...(turnMetadata.relay ? { relay: { ...turnMetadata.relay, status: 'done' as const } } : {}),
+          };
+          if (isInternalFollowUp) {
+            setHistory(prev => [...prev, abortMessage]);
+          } else {
+            closeCanvasFlashInput();
+            setHistory(prev => [
+              ...markPendingA2UICompleted(prev),
+              { role: MessageRole.USER, text: query },
+              abortMessage,
+            ]);
+          }
+          logActionToFieldbook('Field-to-Finish: held back drawing rather than emitting tangled linework.');
+          return;
+        }
+        if (f2fResult.handled && f2fResult.lines.length > 0) {
+          civilDrafterDiagnostics.startTurn({ agent, query });
+          civilDrafterDiagnostics.beginPhase('model', 'Deterministic Field-to-Finish');
+          if (f2fResult.derivedPoints.length > 0) {
+            setPointLists(prev => {
+              const workingIdx = prev.findIndex(list => list.id === 'working');
+              if (workingIdx === -1) {
+                return [...prev, { id: 'working', name: 'Derived Width Features', points: f2fResult.derivedPoints, isVisible: true }];
+              }
+              const next = [...prev];
+              next[workingIdx] = {
+                ...next[workingIdx],
+                points: [...next[workingIdx].points, ...f2fResult.derivedPoints],
+              };
+              return next;
+            });
+          }
+          const pointLookup = new Map<string, SurveyPoint>(
+            [...f2fPoints, ...f2fResult.derivedPoints].map(p => [p.pointNumber, p]),
+          );
+          const anchored = anchorLineEndpoints(f2fResult.lines, pointLookup);
+          const newLines = anchored.lines;
+          if (newLines.length > 0) {
+            setLines(prev => cleanupOverlappingLines([...prev, ...newLines], pointLookup).lines);
+            // The deterministic engine is never trusted on its own: one fast
+            // Gemini Helium check always follows every F2F draw.
+            const qaEligible = hasAnyInferenceKey && !stopGenerationRef.current;
+            const replyText = formatPointDraftingReply(f2fResult)
+              + (qaEligible ? "\n\n👁️ *Running the fast visual check on the finished linework…*" : '');
+            const f2fMessage: ChatMessage = {
+              role: MessageRole.MODEL,
+              text: replyText,
+              result: replyText,
+              quickThoughtText: handoffQuickThought,
+              ...turnMetadata,
+              ...(turnMetadata.relay ? { relay: { ...turnMetadata.relay, status: 'done' as const } } : {}),
+            };
+            if (isInternalFollowUp) {
+              setHistory(prev => [...prev, f2fMessage]);
+            } else {
+              closeCanvasFlashInput();
+              setHistory(prev => [
+                ...markPendingA2UICompleted(prev),
+                { role: MessageRole.USER, text: query },
+                f2fMessage,
+              ]);
+            }
+            setSuggestedQuestions([
+              `${query} (refine with AI)`,
+              'Draw driveways from points',
+              'Draw breaklines (TB/BB)',
+              'Draw all features from points',
+            ]);
+            logActionToFieldbook(
+              `Field-to-Finish: drafted ${newLines.length} segment(s) in ${f2fResult.durationMs} ms ` +
+              `(${f2fResult.summaries.map(s => `${s.label}: ${s.railCount} rail(s)`).join(', ')}).`,
+            );
+            civilDrafterDiagnostics.endPhase('model', 'ok', `${newLines.length} segments in ${f2fResult.durationMs} ms (F2F)`);
+            requestAnimationFrame(() => canvas2dRef.current?.redraw());
+
+            // ── POST-DRAW VISUAL QA PATCHER ──────────────────────────────────
+            // Runs asynchronously AFTER the instant F2F lines are already on
+            // the canvas. Renders 1 overview + up to 2 gap close-ups of the
+            // finished linework and applies a small, guardrail-checked JSON patch.
+            if (qaEligible) {
+              const qaStart = Date.now();
+              const qaContext = buildVisualQaContext(newLines, [...f2fPoints, ...f2fResult.derivedPoints]);
+              const qaSetHistory = setHistory;
+              void (async () => {
+                setIsGimbalInspecting(true);
+                civilDrafterDiagnostics.beginPhase('vision', 'Visual QA');
+                try {
+                  await new Promise(resolve => setTimeout(resolve, 0));
+                  const eyeSize = resolveVisualQaFrameSize(drafterConfig);
+                  // The map sanity frame is only worth its latency when a
+                  // defect window already exists; the clean case stays lean.
+                  const wantGoogleMapRef =
+                    qaContext.failureWindows.length > 0
+                    && Boolean(fetchGoogleMapSanityCheckRef.current);
+                  const [qaSurvey, googleMapRef] = await Promise.all([
+                    captureVisionSurvey(f2fPoints, newLines, {
+                      boundaryFiles,
+                      draftInspection: true,
+                      canvasWidth: eyeSize.width,
+                      canvasHeight: eyeSize.height,
+                      // Overview + at most one defect close-up.
+                      maxCorridorFrames: qaContext.failureWindows.length > 0 ? 0 : 1,
+                      maxClusterFrames: 0,
+                      maxDetailFrames: 0,
+                      failureWindows: qaContext.failureWindows.length > 0 ? qaContext.failureWindows : undefined,
+                      defectMarkers: qaContext.defectMarkers.length > 0 ? qaContext.defectMarkers : undefined,
+                      aoiBounds: activeAoiBoundsRef.current ?? undefined,
+                    }),
+                    wantGoogleMapRef && fetchGoogleMapSanityCheckRef.current
+                      ? fetchGoogleMapSanityCheckRef.current(f2fPoints, newLines)
+                      : Promise.resolve(null),
+                  ]);
+                  setGimbalDraftSurvey(qaSurvey);
+                  setShowVisionHUD(true);
+                  if (googleMapRef?.dataUrl) {
+                    gimbalVisionStore.update({ googleMapSanityUrl: googleMapRef.dataUrl });
+                  }
+
+                  const qaFrames = qaSurvey.frames.slice(0, 2);
+                  if (qaFrames.length === 0) {
+                    civilDrafterDiagnostics.endPhase('vision', 'skipped', 'no QA frames rendered');
+                    return;
+                  }
+
+                  const qaPrompt = buildVisualQaPrompt(
+                    qaContext,
+                    query,
+                    qaFrames.map(f => f.label),
+                    { hasGoogleMapSanityCheck: Boolean(googleMapRef) },
+                  );
+                  const qaModelFrames: FastVisualQaFrame[] = qaFrames.map(frame => ({
+                    base64: frame.base64,
+                    mimeType: 'image/png',
+                    label: frame.label,
+                  }));
+                  if (googleMapRef) {
+                    qaModelFrames.push({
+                      base64: googleMapRef.base64,
+                      mimeType: googleMapRef.mimeType,
+                      label: 'GOOGLE MAPS HYBRID REFERENCE (SANITY CHECK ONLY — verify road extents, intersections, and missing segments; NEVER invent coordinates from this image)',
+                    });
+                  }
+
+                  // Gemini Helium, Fast thinking, tiny system prompt and a
+                  // hard timeout — never the drafter chat or its model.
+                  const qaResponseText = await runFastVisualQaPass(
+                    { prompt: qaPrompt, frames: qaModelFrames },
+                    settings,
+                  );
+                  const patch = parseVisualQaResponse(qaResponseText);
+                  const qaMs = Date.now() - qaStart;
+
+                  if (!patch) {
+                    civilDrafterDiagnostics.endPhase('vision', 'error', 'unparseable QA verdict');
+                    return;
+                  }
+
+                  let appliedSummary = patch.summary;
+                  let appliedChanged = false;
+                  let addedSegs = 0;
+                  let removedSegs = 0;
+                  let cleanedOverlaps = 0;
+                  let rejectedOps = 0;
+
+                  const previewApply = applyVisualQaPatch(newLines, patch, pointLookup);
+                  if (patch.status === 'patched' || previewApply.cleanedOverlaps > 0) {
+                    setLines(prev => {
+                      const applied = applyVisualQaPatch(prev, patch, pointLookup);
+                      appliedChanged = applied.changed;
+                      addedSegs = applied.addedSegments;
+                      removedSegs = applied.removedSegments;
+                      cleanedOverlaps = applied.cleanedOverlaps;
+                      rejectedOps = applied.rejectedOps;
+                      return applied.changed ? applied.lines : prev;
+                    });
+                    if (!appliedChanged && previewApply.changed) {
+                      appliedChanged = previewApply.changed;
+                      addedSegs = previewApply.addedSegments;
+                      removedSegs = previewApply.removedSegments;
+                      cleanedOverlaps = previewApply.cleanedOverlaps;
+                      rejectedOps = previewApply.rejectedOps;
+                    }
+                    if (appliedChanged) {
+                      requestAnimationFrame(() => canvas2dRef.current?.redraw());
+                    }
+                  }
+
+                  const qaSec = (qaMs / 1000).toFixed(1);
+                  const patchStats: string[] = [];
+                  if (addedSegs > 0) patchStats.push(`+${addedSegs} stitched`);
+                  if (removedSegs > 0) patchStats.push(`-${removedSegs} removed`);
+                  if (cleanedOverlaps > 0) patchStats.push(`${cleanedOverlaps} overlaps cleaned`);
+                  if (rejectedOps > 0) patchStats.push(`${rejectedOps} unsafe skipped`);
+                  const statsText = patchStats.length > 0 ? ` (${patchStats.join(', ')})` : '';
+                  const qaNote = `\n\n👁️ **Visual QA (${qaSec} s):** ${appliedSummary}${statsText}`;
+
+                  const updatedReply = formatPointDraftingReply(f2fResult) + qaNote;
+                  qaSetHistory(prev => {
+                    const next = [...prev];
+                    for (let idx = next.length - 1; idx >= 0; idx--) {
+                      if (next[idx]?.role === MessageRole.MODEL && next[idx].text === replyText) {
+                        next[idx] = { ...next[idx], text: updatedReply, result: updatedReply };
+                        break;
+                      }
+                    }
+                    return next;
+                  });
+                  logActionToFieldbook(
+                    `Visual QA (${qaSec} s): ${appliedSummary}${statsText}`,
+                  );
+                  gimbalVisionStore.update({
+                    lastRefineNote: `Visual QA (${qaSec} s): ${appliedSummary}${statsText}`,
+                    refineQuestion: !appliedChanged ? (patch.question ?? null) : null,
+                    refineOptions: !appliedChanged ? (patch.options ?? []) : [],
+                  });
+                  civilDrafterDiagnostics.endPhase(
+                    'vision',
+                    'ok',
+                    appliedChanged ? `patched${statsText}` : 'clean',
+                  );
+                } catch (qaErr) {
+                  console.warn('[VisualQA] post-draw check skipped:', qaErr);
+                  civilDrafterDiagnostics.endPhase(
+                    'vision',
+                    'error',
+                    qaErr instanceof Error ? qaErr.message : 'QA failed',
+                  );
+                } finally {
+                  setIsGimbalInspecting(false);
+                  gimbalVisionStore.update({ isRefining: false });
+                }
+              })();
+            }
+            return;
+          }
+        }
+      }
+    }
+
     if (isInternalFollowUp) {
       setHistory(prev => [...prev, { role: MessageRole.MODEL, text: '', quickThoughtText: handoffQuickThought, ...turnMetadata }]);
     } else {
       closeCanvasFlashInput();
-      const userMessage: ChatMessage = { role: MessageRole.USER, text: query };
+      const markupAttachment = markupPenStore.takePendingAttachment();
+      const userMessage: ChatMessage = {
+        role: MessageRole.USER,
+        text: query,
+        ...(markupAttachment ? { markupAttachment } : {}),
+      };
       setHistory(prev => [...markPendingA2UICompleted(prev), userMessage, { role: MessageRole.MODEL, text: '', quickThoughtText: handoffQuickThought, ...turnMetadata }]);
     }
     setIsLoading(true);
@@ -18339,49 +21324,154 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     // Only include lists the user has opted into agent context (undefined = included by default).
     const contextPointLists = pointLists.filter(l => l.includeInContext !== false);
 
-    // Gimbal Pass A is point + parcel geometry, never background imagery. Pull
-    // county parcels now when they are not already on the canvas so the vision
-    // pass and road grounding share the same frontage evidence on this turn.
-    // Every draw turn gets a receipt so an empty or slow draft can be explained
-    // after the fact instead of leaving the user with a blank canvas.
+    // Pre-model grounding (parcels, RAG lessons, OSM ways) — only run what
+    // this query actually needs and execute them concurrently under a single
+    // bounded timeout instead of stacking sequential network waits.
     const drafterDrawTurn =
       (agent === AgentType.CIVIL_DRAFTER || agent === AgentType.ROADING_AGENT)
-      && isDrawIntent(query);
-    // New drafting/Surveyor's Eye knobs still apply when the legacy context
-    // manager is switched off, so fall back to the persisted config.
-    const drafterConfig = getCivilDrafterContextConfig() ?? loadCivilDrafterContextConfig();
+      && queryIsDraw;
     if (drafterDrawTurn) {
       civilDrafterDiagnostics.startTurn({ agent, query });
       civilDrafterDiagnostics.beginPhase('grounding', 'Grounding & preflight');
     }
-    let autoParcelGrounding: SurveyLine[] = [];
-    const parcelGroundingEnabled = drafterDrawTurn
-      ? (drafterConfig?.autoParcelGrounding ?? true)
-      : true;
-    if (parcelGroundingEnabled && shouldFetchParcelLineGrounding(agent, query) && isDrawIntent(query)) {
-      try {
-        // Grounding is supporting evidence, not a reason to hold the draw open.
-        // A county parcel service can be slow or cold; cap the wait and draft
-        // from the field shots when frontage does not arrive in time.
-        let parcelTimedOut = false;
-        autoParcelGrounding = await Promise.race([
-          ensureParcelGroundingForRoadDraw(),
-          new Promise<SurveyLine[]>(resolve => {
-            setTimeout(() => {
-              parcelTimedOut = true;
-              resolve([]);
-            }, 4_000);
-          }),
-        ]);
-        if (parcelTimedOut) {
-          logActionToFieldbook(
-            'Gimbal Pass A: parcel grounding took longer than 4 s — drafting from field shots and existing linework.',
-          );
-        }
-      } catch (parcelErr) {
-        console.warn('[Gimbal] automatic parcel grounding failed:', parcelErr);
+    const groundingTimeoutMs = drafterConfig.groundingTimeoutMs;
+    const wantParcelGrounding =
+      (drafterDrawTurn ? drafterConfig.autoParcelGrounding : true)
+      && shouldFetchParcelLineGrounding(agent, query)
+      && queryIsDraw;
+    const wantDraftingLessons =
+      agent === AgentType.CIVIL_DRAFTER
+      && (queryIsDraw || isBreaklineRequest(query))
+      && drafterConfig.useDraftingLessons;
+
+    // Pre-compute bounds for road-only OSM grounding so it can run in parallel.
+    let osmBounds: { minE: number; maxE: number; minN: number; maxN: number } | null = null;
+    let osmCacheKey: string | null = null;
+    const groundEpsg = settings.projection?.epsg;
+    if (
+      (agent === AgentType.CIVIL_DRAFTER || agent === AgentType.ROADING_AGENT)
+      && queryIsDraw
+      && queryIsRoad
+      && drafterConfig.autoOsmGrounding
+      && typeof groundEpsg === 'number'
+    ) {
+      let minE = Infinity, maxE = -Infinity, minN = Infinity, maxN = -Infinity;
+      const includePoint = (e: number, n: number) => {
+        if (!Number.isFinite(e) || !Number.isFinite(n)) return;
+        if (e < minE) minE = e;
+        if (e > maxE) maxE = e;
+        if (n < minN) minN = n;
+        if (n > maxN) maxN = n;
+      };
+      for (const p of points) includePoint(p.easting, p.northing);
+      for (const l of lines) {
+        if (l.fromPt) includePoint(l.fromPt.x, l.fromPt.y);
+        if (l.toPt) includePoint(l.toPt.x, l.toPt.y);
+      }
+      if (Number.isFinite(minE) && maxE > minE && maxN > minN) {
+        osmBounds = { minE, maxE, minN, maxN };
+        osmCacheKey = `${groundEpsg}:${minE.toFixed(0)}:${minN.toFixed(0)}:${maxE.toFixed(0)}:${maxN.toFixed(0)}`;
       }
     }
+    const needOsmFetch = Boolean(
+      osmBounds && osmCacheKey && (!roadGroundingOsmRef.current || roadGroundingOsmRef.current.key !== osmCacheKey),
+    );
+
+    const parcelPromise: Promise<SurveyLine[]> = wantParcelGrounding
+      ? (async () => {
+          try {
+            let parcelTimedOut = false;
+            const fetched = await Promise.race([
+              ensureParcelGroundingForRoadDraw(),
+              new Promise<SurveyLine[]>(resolve => {
+                setTimeout(() => {
+                  parcelTimedOut = true;
+                  resolve([]);
+                }, groundingTimeoutMs);
+              }),
+            ]);
+            if (parcelTimedOut) {
+              logActionToFieldbook(
+                `Gimbal Pass A: parcel grounding exceeded ${groundingTimeoutMs} ms — drafting from field shots and existing linework.`,
+              );
+            }
+            return fetched;
+          } catch (parcelErr) {
+            console.warn('[Gimbal] automatic parcel grounding failed:', parcelErr);
+            return [];
+          }
+        })()
+      : Promise.resolve([]);
+
+    const lessonsPromise: Promise<string> = wantDraftingLessons
+      ? (async () => {
+          civilDrafterDiagnostics.beginPhase('rag', 'Approved RAG lessons');
+          try {
+            const draftedLessons = await fetchDraftingLessons(query, {
+              limit: 4,
+              timeoutMs: groundingTimeoutMs,
+            });
+            civilDrafterDiagnostics.endPhase('rag', 'ok', `${draftedLessons.length} lesson(s)`);
+            return buildDraftingLessonsContext(draftedLessons);
+          } catch (lessonErr) {
+            console.warn('[Civil Drafter] approved lesson lookup skipped:', lessonErr);
+            civilDrafterDiagnostics.endPhase(
+              'rag',
+              'error',
+              lessonErr instanceof Error ? lessonErr.message : 'retrieval failed',
+            );
+            return '';
+          }
+        })()
+      : (async () => {
+          if (agent === AgentType.CIVIL_DRAFTER && (queryIsDraw || isBreaklineRequest(query))) {
+            civilDrafterDiagnostics.recordRag({ status: 'skipped', hitCount: 0, latencyMs: 0 });
+          }
+          return '';
+        })();
+
+    const osmPromise: Promise<void> = needOsmFetch && osmBounds && osmCacheKey && typeof groundEpsg === 'number'
+      ? (async () => {
+          if (drafterDrawTurn) civilDrafterDiagnostics.beginPhase('osm', 'OSM road grounding');
+          try {
+            const fetched = await Promise.race([
+              fetchOsmGroundingWays(osmBounds, groundEpsg),
+              new Promise<Awaited<ReturnType<typeof fetchOsmGroundingWays>>>(resolve => {
+                setTimeout(() => resolve([]), groundingTimeoutMs);
+              }),
+            ]);
+            roadGroundingOsmRef.current = { key: osmCacheKey, ways: fetched };
+            lastRoadTakeReviewRef.current = null;
+            if (drafterDrawTurn) {
+              civilDrafterDiagnostics.endPhase('osm', 'ok', `${fetched.length} OSM way(s)`);
+            }
+          } catch (osmErr) {
+            console.warn('[Civil Drafter] OSM grounding failed:', osmErr);
+            if (drafterDrawTurn) {
+              civilDrafterDiagnostics.endPhase('osm', 'error', 'lookup failed');
+            }
+          }
+        })()
+      : Promise.resolve().then(() => {
+          if (drafterDrawTurn && !osmCacheKey) {
+            civilDrafterDiagnostics.beginPhase('osm', 'OSM road grounding');
+            civilDrafterDiagnostics.endPhase(
+              'osm',
+              'skipped',
+              !queryIsRoad
+                ? 'non-road draw'
+                : !drafterConfig.autoOsmGrounding
+                  ? 'disabled in settings'
+                  : 'no project CRS/bounds',
+            );
+          }
+        });
+
+    const [autoParcelGrounding, preloadedLessonContext] = await Promise.all([
+      parcelPromise,
+      lessonsPromise,
+      osmPromise,
+    ]);
     if (drafterDrawTurn) {
       civilDrafterDiagnostics.endPhase(
         'grounding',
@@ -18393,7 +21483,9 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     if (agent === AgentType.LSVZ_AGENT) {
         const manifestStr = getLightweightLsvzManifest({
             jobInfo, settings, pointLists, lines, centerlines, boundaryFiles, closureReports,
-            inclusionBoundaries, steepSlopeRuns, soilMapUnits, cadManagerState,
+            inclusionBoundaries, steepSlopeRuns, soilMapUnits, cadManagerState: cadManagerManifestState,
+            aoiBoundaries, activeAoiBoundaryId, aoiAreas,
+            parcels: parcelRecords,
             rawFile, deedFile, dxfFile, clFile, gisFile, planFiles, imageFiles, generatedFiles,
         });
         context = `---BEGIN LSAI PROJECT MANIFEST---\n${manifestStr}\n---END LSAI PROJECT MANIFEST---\n\n`;
@@ -18447,56 +21539,44 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     } else if (agent === AgentType.GNSS_AGENT || agent === AgentType.DRONE_AGENT) {
       // GNSS and Drone agents have their own context handling
     } else if (agent === AgentType.CIVIL_DRAFTER || agent === AgentType.ROADING_AGENT) {
-        // Civil Drafter and Roading Agent get the full point database so they can reference
-        // session points in addition to the uploaded file content baked into their system prompt.
-        // The context panel can suppress this large per-turn block to shrink requests.
+        // Civil Drafter and Roading Agent get the session point database. When
+        // compactPointContext is enabled, serialize compact PNEZD rows (~75%
+        // fewer tokens than pretty-printed JSON) with zero data loss.
         const cdCtx = getCivilDrafterContextConfig();
         if (!cdCtx || cdCtx.includePointDatabase) {
-            context = `---BEGIN POINT DATABASE---\n${JSON.stringify(contextPointLists, null, 2)}\n---END POINT DATABASE---\n\n`;
+            if (drafterConfig.compactPointContext) {
+                const compactLists = contextPointLists
+                    .map(list => {
+                        const rows = list.points.map(p =>
+                            `${p.pointNumber},${Number(p.northing).toFixed(3)},${Number(p.easting).toFixed(3)},${Number(p.elevation ?? 0).toFixed(2)},${(p.description ?? '').replace(/[\r\n,]+/g, ' ').trim()}`,
+                        );
+                        return `# ${list.name} (${list.points.length} pts: Pt,N,E,Z,Desc)\n${rows.join('\n')}`;
+                    })
+                    .join('\n\n');
+                context = `---BEGIN POINT DATABASE---\n${compactLists}\n---END POINT DATABASE---\n\n`;
+            } else {
+                context = `---BEGIN POINT DATABASE---\n${JSON.stringify(contextPointLists, null, 2)}\n---END POINT DATABASE---\n\n`;
+            }
         }
         if (agent === AgentType.ROADING_AGENT && centerlines.length > 0) {
-            context += `---BEGIN CENTERLINE DATA---\n${JSON.stringify(centerlines, null, 2)}\n---END CENTERLINE DATA---\n\n`;
+            context += `---BEGIN CENTERLINE DATA---\n${JSON.stringify(centerlines)}\n---END CENTERLINE DATA---\n\n`;
         }
         // Manually drawn CAD entities live in `lines`, not the point database.
         // Without this block the drafter cannot see circles, arrays, polylines,
         // or other geometry already on the canvas.
         const lineworkContext = buildCivilDrafterLineworkContext(lines, points);
         if (lineworkContext) context += lineworkContext;
-        // Surveyor's eye: name the breakline chains the shots actually support
-        // and the coded shots that cannot form one (single shots, isolated
-        // gaps). This is what keeps a lone TOE shot or a BRK modifier tag from
-        // being turned into a bank line across ground nobody shot.
-        const breaklineInventory = buildBreaklineChainInventory(points);
-        if (breaklineInventory) context += breaklineInventory;
-        // Approved SurveyBrain lessons are the reviewed drafting memory. Keep
-        // this lookup to true drafting turns and never let a RAG outage block
-        // the actual drawing request.
-        if (agent === AgentType.CIVIL_DRAFTER && (isDrawIntent(query) || isBreaklineRequest(query))) {
-          const lessonsEnabled = drafterConfig?.useDraftingLessons ?? true;
-          if (!lessonsEnabled) {
-            civilDrafterDiagnostics.recordRag({ status: 'skipped', hitCount: 0, latencyMs: 0 });
-          } else {
-            civilDrafterDiagnostics.beginPhase('rag', 'Approved RAG lessons');
-            try {
-              const draftedLessons = await fetchDraftingLessons(query, { limit: 4 });
-              const lessonContext = buildDraftingLessonsContext(draftedLessons);
-              if (lessonContext) context += lessonContext;
-              civilDrafterDiagnostics.endPhase('rag', 'ok', `${draftedLessons.length} lesson(s)`);
-            } catch (lessonErr) {
-              console.warn('[Civil Drafter] approved lesson lookup skipped:', lessonErr);
-              civilDrafterDiagnostics.endPhase(
-                'rag',
-                'error',
-                lessonErr instanceof Error ? lessonErr.message : 'retrieval failed',
-              );
-            }
-          }
+        // Visual QA: only inject the breakline inventory when the user
+        // actually asked for breaklines, banks/embankments, streams, or all
+        // features — never on a road-only or driveway-only turn.
+        if (shouldInjectBreaklineInventory(query)) {
+          const breaklineInventory = buildBreaklineChainInventory(points);
+          if (breaklineInventory) context += breaklineInventory;
         }
-        // Road grounding: tax-parcel frontage already on the canvas plus OSM road
-        // ways for the work area. This is what keeps the drafter honest when the
-        // aerial is unusable (all canopy/shadow) — the road still has to follow a
-        // known street or the legal frontage.
-        if (isDrawIntent(query)) {
+        if (preloadedLessonContext) context += preloadedLessonContext;
+        // Road grounding: attach tax-parcel frontage and OSM road ways only
+        // for road/boundary grounding turns so point-only feature draws stay lean.
+        if (queryIsDraw && (queryIsRoad || shouldFetchParcelLineGrounding(agent, query))) {
           const canvasGrounding = extractRoadGrounding(lines);
           const parcelGrounding = shouldFetchParcelLineGrounding(agent, query)
             ? autoParcelGrounding.length > 0
@@ -18504,44 +21584,14 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
               : canvasGrounding.parcelLines
             : [];
           const parcelGapRoads = inferParcelGapRoads(parcelGrounding);
-          let osmWays = canvasGrounding.osmWays ?? [];
-          let minE = Infinity, maxE = -Infinity, minN = Infinity, maxN = -Infinity;
-          const includePoint = (e: number, n: number) => {
-            if (!Number.isFinite(e) || !Number.isFinite(n)) return;
-            if (e < minE) minE = e;
-            if (e > maxE) maxE = e;
-            if (n < minN) minN = n;
-            if (n > maxN) maxN = n;
-          };
-          for (const p of points) includePoint(p.easting, p.northing);
-          for (const l of lines) {
-            if (l.fromPt) includePoint(l.fromPt.x, l.fromPt.y);
-            if (l.toPt) includePoint(l.toPt.x, l.toPt.y);
-          }
-          const groundEpsg = settings.projection?.epsg;
-          const osmGroundingEnabled = drafterConfig?.autoOsmGrounding ?? true;
-          if (osmGroundingEnabled && Number.isFinite(minE) && maxE > minE && maxN > minN && typeof groundEpsg === 'number') {
-            const key = `${groundEpsg}:${minE.toFixed(0)}:${minN.toFixed(0)}:${maxE.toFixed(0)}:${maxN.toFixed(0)}`;
-            if (!roadGroundingOsmRef.current || roadGroundingOsmRef.current.key !== key) {
-              if (drafterDrawTurn) civilDrafterDiagnostics.beginPhase('osm', 'OSM road grounding');
-              const fetched = await fetchOsmGroundingWays({ minE, maxE, minN, maxN }, groundEpsg);
-              roadGroundingOsmRef.current = { key, ways: fetched };
-              // A new work area invalidates the previous take's critique.
-              lastRoadTakeReviewRef.current = null;
-              if (drafterDrawTurn) {
-                civilDrafterDiagnostics.endPhase('osm', 'ok', `${fetched.length} OSM way(s)`);
-              }
-            }
-            if (roadGroundingOsmRef.current?.ways.length) osmWays = roadGroundingOsmRef.current.ways;
-          } else if (drafterDrawTurn) {
-            civilDrafterDiagnostics.beginPhase('osm', 'OSM road grounding');
-            civilDrafterDiagnostics.endPhase('osm', 'skipped', osmGroundingEnabled ? 'no project CRS/bounds' : 'disabled in settings');
-          }
+          const osmWays = queryIsRoad && roadGroundingOsmRef.current?.ways.length
+            ? roadGroundingOsmRef.current.ways
+            : (queryIsRoad ? (canvasGrounding.osmWays ?? []) : []);
           context += buildRoadGroundingContext({
             parcelLines: parcelGrounding,
             osmWays,
             parcelGapRoads,
-            review: lastRoadTakeReviewRef.current,
+            review: queryIsRoad ? lastRoadTakeReviewRef.current : null,
           });
         }
     } else if (agent === AgentType.DXF_ANALYZER || agent === AgentType.CIVIL_PLAN_EXPERT || agent === AgentType.IMAGE_ANALYZER) {
@@ -18580,8 +21630,10 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     }
 
     // CACP: Inject live session Knowledge Base facts and recent cached peer
-    // answers per turn so already-initialized chats see facts learned mid-session.
-    if (agentRegistry.isCacpEnabled(agent)) {
+    // answers per turn on multi-turn chats so already-initialized chats see
+    // facts learned mid-session. Skip when chatJustReset because the rebuilt
+    // system prompt already embeds the exact same live KB and cache.
+    if (!chatJustReset && drafterConfig.cacpPromptMode !== 'off' && agentRegistry.isCacpEnabled(agent)) {
       const liveKb = knowledgeBase.getSummaryMarkdown(20);
       const liveCached = interAgentComm.listCachedResults().slice(0, 5);
       if (liveKb || liveCached.length > 0) {
@@ -18613,16 +21665,54 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       }
     }
 
+    // If the user is replying in chat/Quick Thought to a pending Visual QA
+    // question, pass that live observation into Civil Drafter context and clear
+    // the pending prompt so the agent answers with full awareness.
+    if (agent === AgentType.CIVIL_DRAFTER) {
+      const visionSnap = gimbalVisionStore.getSnapshot();
+      if (visionSnap.needsUserFeedback && (visionSnap.lastRefineNote || visionSnap.refineQuestion)) {
+        const visionContext = [visionSnap.lastRefineNote, visionSnap.refineQuestion]
+          .filter((part): part is string => Boolean(part && part.trim()))
+          .join('\n');
+        context = `---BEGIN PRIOR VISUAL QA OBSERVATION---\n${visionContext}\n---END PRIOR VISUAL QA OBSERVATION---\n\n` + context;
+        gimbalVisionStore.update({
+          needsUserFeedback: false,
+          refineQuestion: null,
+          refineOptions: [],
+        });
+      }
+    }
+
     let fullResponse = '';
     let queryToSend: string | Part[] = context + queryPrefix + query;
 
-    // -- CIVIL DRAFTER & ROADING AGENT: GIMBAL VISION SURVEY ------------------
-    // When the user sends a draw-intent message to the Civil Drafter or Roading
-    // Agent and there are survey points loaded, we render the scene at multiple
-    // zoom levels and inject the resulting PNG frames as Gemini Vision inlineData
-    // Parts. This gives the model spatial context it would otherwise never have.
+    // -- CIVIL DRAFTER & ROADING AGENT: VISUAL QA SURVEY ---------------------
+    // Triggered according to visionTriggerMode ('road-only' | 'all-draws' | 'off')
+    // and attachVisionImagery so point-only feature draws stay fast while roads
+    // (or all draws when enabled) receive Visual QA frames.
     const hasDrafterContext = points.length > 0 || (boundaryFiles && boundaryFiles.length > 0) || lines.length > 0;
-    if ((agent === AgentType.CIVIL_DRAFTER || agent === AgentType.ROADING_AGENT) && hasDrafterContext && isDrawIntent(query) && (getCivilDrafterContextConfig()?.attachVisionImagery ?? true)) {
+    const visionAllowedByTrigger =
+      drafterConfig.visionTriggerMode === 'all-draws'
+      || (drafterConfig.visionTriggerMode === 'road-only' && (queryIsRoad || agent === AgentType.ROADING_AGENT));
+    const shouldCaptureVision =
+      (agent === AgentType.CIVIL_DRAFTER || agent === AgentType.ROADING_AGENT)
+      && hasDrafterContext
+      && queryIsDraw
+      && (getCivilDrafterContextConfig()?.attachVisionImagery ?? drafterConfig.attachVisionImagery)
+      && visionAllowedByTrigger;
+    if (drafterDrawTurn && !shouldCaptureVision) {
+      civilDrafterDiagnostics.beginPhase('vision', 'Visual QA capture');
+      civilDrafterDiagnostics.endPhase(
+        'vision',
+        'skipped',
+        !hasDrafterContext
+          ? 'no spatial data'
+          : drafterConfig.visionTriggerMode === 'off' || !(getCivilDrafterContextConfig()?.attachVisionImagery ?? drafterConfig.attachVisionImagery)
+            ? 'disabled in tuning'
+            : 'road-only mode (point draw)',
+      );
+    }
+    if (shouldCaptureVision) {
         // Decide whether to re-scan: first time, point/feature set changed >5 %,
         // the AOI moved, or road mode changed how parcel frontage is rendered.
         const prevCount  = lastVisionPointCountRef.current;
@@ -18667,9 +21757,9 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
         if (needScan) {
             setIsVisionScanning(true);
             setShowVisionHUD(true);
-            if (drafterDrawTurn) civilDrafterDiagnostics.beginPhase('vision', "Surveyor's Eye capture");
+            if (drafterDrawTurn) civilDrafterDiagnostics.beginPhase('vision', 'Visual QA capture');
             try {
-                const eyeFrameSize = resolveSurveyorsEyeFrameSize(
+                const eyeFrameSize = resolveVisualQaFrameSize(
                     drafterConfig ?? DEFAULT_CIVIL_DRAFTER_CONTEXT_CONFIG,
                 );
                 activeSurvey = await captureVisionSurvey(points, geometryLines, {
@@ -18708,145 +21798,44 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                 setIsVisionScanning(false);
             }
         } else if (drafterDrawTurn) {
-            civilDrafterDiagnostics.beginPhase('vision', "Surveyor's Eye capture");
+            civilDrafterDiagnostics.beginPhase('vision', 'Visual QA capture');
             civilDrafterDiagnostics.endPhase('vision', 'skipped', 'cached survey reused');
         }
 
         // Best-effort NAIP aerial of the survey extent � fetched once per scan and
         // cached so every draw request carries georeferenced imagery as reference.
         const projEpsg = settings.projection?.epsg;
-        if ((needScan || !visionAerialRef.current) && typeof projEpsg === 'number') {
+        const wantPassBAerial = drafterConfig.attachPassBAerial && drafterConfig.maxPassBFrames > 0;
+        if (wantPassBAerial && (needScan || !visionAerialRef.current) && typeof projEpsg === 'number') {
             if (needScan) visionAerialRef.current = null;
             try {
-                let minE = Infinity, maxE = -Infinity, minN = Infinity, maxN = -Infinity;
-                for (const p of points) {
-                    if (!Number.isFinite(p.easting) || !Number.isFinite(p.northing)) continue;
-                    if (p.easting < minE) minE = p.easting;
-                    if (p.easting > maxE) maxE = p.easting;
-                    if (p.northing < minN) minN = p.northing;
-                    if (p.northing > maxN) maxN = p.northing;
-                }
-                for (const l of lines) {
-                    if (l.fromPt && Number.isFinite(l.fromPt.x) && Number.isFinite(l.fromPt.y)) {
-                        if (l.fromPt.x < minE) minE = l.fromPt.x;
-                        if (l.fromPt.x > maxE) maxE = l.fromPt.x;
-                        if (l.fromPt.y < minN) minN = l.fromPt.y;
-                        if (l.fromPt.y > maxN) maxN = l.fromPt.y;
-                    }
-                    if (l.toPt && Number.isFinite(l.toPt.x) && Number.isFinite(l.toPt.y)) {
-                        if (l.toPt.x < minE) minE = l.toPt.x;
-                        if (l.toPt.x > maxE) maxE = l.toPt.x;
-                        if (l.toPt.y < minN) minN = l.toPt.y;
-                        if (l.toPt.y > maxN) maxN = l.toPt.y;
-                    }
-                }
-                if (boundaryFiles && boundaryFiles.length > 0) {
-                    const bGeom = extractBoundaryGeometry(boundaryFiles);
-                    for (const v of bGeom.vertices) {
-                        if (!Number.isFinite(v.easting) || !Number.isFinite(v.northing)) continue;
-                        if (v.easting < minE) minE = v.easting;
-                        if (v.easting > maxE) maxE = v.easting;
-                        if (v.northing < minN) minN = v.northing;
-                        if (v.northing > maxN) maxN = v.northing;
-                    }
-                }
-                if (Number.isFinite(minE) && maxE > minE && maxN > minN) {
-                    // Surveyors Eye is AOI-scoped: when an AOI is active, the
-                    // background reference uses exactly those extents instead
-                    // of padding out into neighboring parcels.
-                    const activeAoiBounds = activeAoiBoundsRef.current;
-                    if (activeAoiBounds) {
-                        minE = activeAoiBounds.minE;
-                        maxE = activeAoiBounds.maxE;
-                        minN = activeAoiBounds.minN;
-                        maxN = activeAoiBounds.maxN;
-                    }
-                    const padX = activeAoiBounds ? 0 : Math.max((maxE - minE) * 0.15, 30);
-                    const padY = activeAoiBounds ? 0 : Math.max((maxN - minN) * 0.15, 30);
-                    const w = (maxE - minE) + padX * 2;
-                    const h = (maxN - minN) + padY * 2;
-                    // Variable high-resolution aerial reference: 1280px cap for crisp
-                    // feature identification, corridor edge alignment, and optical centering.
-                    const maxDim = 1280;
-                    const pxScale = maxDim / Math.max(w, h);
-                    let naip: any = null;
-                    let naipBounds: { minE: number; maxE: number; minN: number; maxN: number } | null = null;
-                    const requestedBounds = {
-                        minE: minE - padX,
-                        maxE: maxE + padX,
-                        minN: minN - padY,
-                        maxN: maxN + padY,
-                    };
-                    try {
-                        naip = await getStaticMap({
-                            lat: 0, lng: 0,
-                            maptype: 'naip',
-                            projectedBbox: [requestedBounds.minE, requestedBounds.minN, requestedBounds.maxE, requestedBounds.maxN],
-                            sr: projEpsg,
-                            width: Math.max(256, Math.min(1280, Math.round(w * pxScale))),
-                            height: Math.max(256, Math.min(1280, Math.round(h * pxScale))),
-                        }, { geminiKey: settings.userApiKey, mapsKey: settings.googleMaps?.apiKey });
-                        naipBounds = naip?.extent
-                            ? { minE: naip.extent[0], minN: naip.extent[1], maxE: naip.extent[2], maxN: naip.extent[3] }
-                            : requestedBounds;
-                    } catch (directErr) {
-                        try {
-                            const c0 = proj4(`EPSG:${projEpsg}`, 'EPSG:3857', [minE - padX, minN - padY]) as [number, number];
-                            const c1 = proj4(`EPSG:${projEpsg}`, 'EPSG:3857', [maxE + padX, maxN + padY]) as [number, number];
-                            naip = await getStaticMap({
-                                lat: 0, lng: 0,
-                                maptype: 'naip',
-                                projectedBbox: [Math.min(c0[0], c1[0]), Math.min(c0[1], c1[1]), Math.max(c0[0], c1[0]), Math.max(c0[1], c1[1])],
-                                sr: 3857,
-                                width: Math.max(128, Math.round(w * pxScale)),
-                                height: Math.max(128, Math.round(h * pxScale)),
-                            }, { geminiKey: settings.userApiKey, mapsKey: settings.googleMaps?.apiKey });
-                            // This fallback image is in EPSG:3857, not the project CRS;
-                            // do not co-register it as a matched Pass B frame.
-                            naipBounds = null;
-                        } catch {
-                            throw directErr;
-                        }
-                    }
-                    if (naip?.base64) {
-                        const aerialImage = naip.dataUrl
-                            ? await decodeImageCached(naip.dataUrl).catch(() => null)
-                            : null;
-                        if (activeSurvey && activeSurvey.frames.length > 0 && aerialImage && naipBounds) {
-                            // Pass B is captured at the same extents as Pass A, so
-                            // the model can compare matched zoom levels instead of
-                            // guessing how one full-extent thumbnail maps to them.
-                            const matchedPassB = captureMatchedBackgroundPass(activeSurvey, {
-                                backgroundImage: { image: aerialImage, bounds: naipBounds },
-                                maxFrames: 8,
-                            });
-                            if (matchedPassB.length > 0) visionAerialRef.current = matchedPassB;
-                        }
-                        if (!visionAerialRef.current || visionAerialRef.current.length === 0) {
-                            visionAerialRef.current = [{
-                                mimeType: naip.mimeType,
-                                data: naip.base64,
-                                label: naipBounds
-                                    ? 'GIMBAL PASS B — background imagery only, full survey extent, north up, co-registered to the survey. Separate from Pass A. Use only for rough context (canopy, buildings, driveways, visible pavement); never to overrule point/parcel geometry or trace precise road edges.'
-                                    : 'GIMBAL PASS B — background imagery only, full extent, NOT co-registered to the project frame. Use only as rough context; do not assume pixel alignment with a Pass A frame.',
-                            }];
-                        }
-                    }
+                // Fast Google Maps hybrid reference — STRICTLY for visual sanity
+                // checking (never trace pixels, invent coordinates, or synthesize).
+                const gmap = fetchGoogleMapSanityCheckRef.current
+                    ? await fetchGoogleMapSanityCheckRef.current(points, lines)
+                    : null;
+                if (gmap?.base64) {
+                    visionAerialRef.current = [{
+                        mimeType: gmap.mimeType,
+                        data: gmap.base64,
+                        label: 'GOOGLE MAPS HYBRID REFERENCE (SANITY CHECK ONLY — verify road extents, intersections, and parking-lot separation; NEVER trace pixels, invent coordinates, or synthesize linework from this image).',
+                    }];
+                    gimbalVisionStore.update({ googleMapSanityUrl: gmap.dataUrl });
                 }
             } catch (aerialErr) {
-                console.warn('[CivilDrafterVision] aerial reference fetch failed:', aerialErr);
+                console.warn('[CivilDrafterVision] Google Maps sanity-check fetch failed:', aerialErr);
             }
         }
 
         // Pass B is a separate background-only capture. If the static aerial is
         // unavailable, render the active basemap with NO survey points or vector
         // linework — never recycle a Pass A frame as imagery.
-        if ((!visionAerialRef.current || visionAerialRef.current.length === 0) && activeCanvasTiles.length > 0) {
+        if (wantPassBAerial && (!visionAerialRef.current || visionAerialRef.current.length === 0) && activeCanvasTiles.length > 0) {
             try {
                 if (activeSurvey && activeSurvey.frames.length > 0) {
                     const matchedPassB = captureMatchedBackgroundPass(activeSurvey, {
                         mapTiles: activeCanvasTiles,
-                        maxFrames: 8,
+                        maxFrames: drafterConfig.maxPassBFrames,
                     });
                     if (matchedPassB.length > 0) visionAerialRef.current = matchedPassB;
                 }
@@ -18874,14 +21863,11 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
         }
 
         if (activeSurvey && activeSurvey.frames.length > 0) {
-            // Always attach the co-registered Pass B frames. Auto Draft images
-            // are additional context appended below; they do not replace the
-            // matched background pass.
             queryToSend = buildVisionParts(
                 activeSurvey,
                 query,
                 context + queryPrefix,
-                visionAerialRef.current ?? [],
+                wantPassBAerial ? (visionAerialRef.current ?? []).slice(0, drafterConfig.maxPassBFrames) : [],
             ) as Part[];
         }
     }
@@ -18986,6 +21972,28 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
         queryToSend = typeof queryToSend === 'string'
             ? [{ text: queryToSend }, autoDraftNote, ...imageParts]
             : [...queryToSend, autoDraftNote, ...imageParts];
+    }
+
+    // -- MARKUP PEN: VIEWPORT + DETAIL CROP -------------------------------
+    // Ink is explained by two images (full context + tight crop) and a compact
+    // summary. The submission is consumed once; failures keep the ink so the
+    // user can retry without redrawing.
+    const markupForImages = markupPenStore.takePendingSubmission();
+    if (markupForImages) {
+        const toImagePart = (dataUrl: string): Part | null => {
+            const match = /^data:(image\/[a-zA-Z+]+);base64,(.+)$/.exec(dataUrl);
+            return match ? { inlineData: { mimeType: match[1], data: match[2] } } : null;
+        };
+        const markupParts: Part[] = [
+            { text: 'MARKUP IMAGE 1 — FULL VIEWPORT AT DRAWING TIME' },
+            ...(toImagePart(markupForImages.snapshot.viewportDataUrl) ? [toImagePart(markupForImages.snapshot.viewportDataUrl)!] : []),
+            { text: 'MARKUP IMAGE 2 — 2x DETAIL CROP OF THE INK' },
+            ...(toImagePart(markupForImages.snapshot.cropDataUrl) ? [toImagePart(markupForImages.snapshot.cropDataUrl)!] : []),
+            { text: buildMarkupPromptText(markupForImages) },
+        ];
+        queryToSend = typeof queryToSend === 'string'
+            ? [{ text: queryToSend }, ...markupParts]
+            : [...queryToSend, ...markupParts];
     }
 
     let civilDrafterRequestVolume: Pick<
@@ -19129,6 +22137,18 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
         );
       }
       civilDrafterRequestCompleted = !stopGenerationRef.current;
+      if (markupSubmission) {
+        if (!stopGenerationRef.current) {
+          recordTimelineEvent(
+            formatMarkupTimelineLabel(markupSubmission),
+            'ai',
+            formatMarkupTimelineDetail(markupSubmission),
+          );
+          markupPenStore.settleSuccess();
+        } else {
+          markupPenStore.settleFailure("Markup wasn't sent. Your ink is still here.");
+        }
+      }
       
       console.log('[handleSendMessage] Finished processing chunks. Full response length:', fullResponse.length);
 
@@ -19288,6 +22308,9 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
 
     } catch (err) {
       if (agent === AgentType.DEED_READER) clearPendingDeedComputation();
+      if (markupSubmission) {
+        markupPenStore.settleFailure("Markup wasn't sent. Your ink is still here.");
+      }
       skipFinallyUpdate = true;
       if (stopGenerationRef.current) {
         console.log("Stream stopped by user.");
@@ -19684,9 +22707,27 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
           // both Text and Sheet views, and strip the payload from the bubble.
           if (parsedJson.open_spreadsheet) {
             const spreadsheetPayload = buildSpreadsheetA2UIPayload(agent, parsedJson.open_spreadsheet);
-            if (spreadsheetPayload?.spreadsheet) {
-              const surfaceTitle = spreadsheetPayload.spreadsheet.title?.trim() || 'Spreadsheet';
-              const surfaceText = `Here is **${surfaceTitle}** as a live A2UI surface. Use the **Text** and **Sheet** tabs to switch views.`;
+            // A parcel roster emitted as a sheet is redirected to the parcel
+            // dialog. Explicit spreadsheet wording keeps the model's sheet.
+            const explicitSpreadsheet = /\b(?:spreadsheet|sheet|grid|excel|csv|tsv)\b/i.test(query);
+            const parcelTable = !explicitSpreadsheet && isParcelRecordSpreadsheetSpec(spreadsheetPayload?.spreadsheet);
+            const surfacePayload: A2UIPayload | null = parcelTable
+              ? {
+                  kind: 'workspace-tool',
+                  agent: AgentType.DEED_READER,
+                  widgetType: 'parcel-data',
+                  workspaceTool: 'parcel-data',
+                  status: 'expanded',
+                  parcelData: { mode: 'view' },
+                }
+              : spreadsheetPayload;
+            if (surfacePayload) {
+              const surfaceTitle = parcelTable
+                ? 'Parcel Data'
+                : (spreadsheetPayload?.spreadsheet?.title?.trim() || 'Spreadsheet');
+              const surfaceText = parcelTable
+                ? `The **${parcelRecords.length} parcel record${parcelRecords.length === 1 ? '' : 's'}** open in the dedicated **A2UI parcel data** dialog — review, edit, and export CSV, GeoJSON, or JSON without a spreadsheet.`
+                : `Here is **${surfaceTitle}** as a live A2UI surface. Use the **Text** and **Sheet** tabs to switch views.`;
               setHistory(prev => {
                 const next = [...prev];
                 const last = next[next.length - 1];
@@ -19700,19 +22741,23 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                     ...last,
                     text: cleanedText || surfaceText,
                     result: cleanedText || surfaceText,
-                    a2ui: spreadsheetPayload,
+                    a2ui: surfacePayload,
                   };
                 } else {
                   next.push({
                     role: MessageRole.MODEL,
                     text: surfaceText,
                     result: surfaceText,
-                    a2ui: spreadsheetPayload,
+                    a2ui: surfacePayload,
                   });
                 }
                 return next;
               });
-              logActionToFieldbook(`Opened A2UI spreadsheet "${surfaceTitle}" from the model response.`);
+              logActionToFieldbook(
+                parcelTable
+                  ? `Opened the A2UI parcel data dialog from the model response (${parcelRecords.length} records).`
+                  : `Opened A2UI spreadsheet "${surfaceTitle}" from the model response.`,
+              );
             }
           }
 
@@ -19836,19 +22881,24 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                 return;
               }
               if (isGeoSkill) {
-                // Immediately replace raw askPeer JSON in chat bubble with clean status
+                // Aerial synthesis / vectorization is disabled — Google Maps
+                // imagery is used strictly for fast visual sanity checks, never
+                // to synthesize or trace linework onto the canvas.
                 setHistory(prev => {
                   const newHist = [...prev];
                   const last = newHist[newHist.length - 1];
                   if (last && last.role === MessageRole.MODEL) {
                     newHist[newHist.length - 1] = {
                       ...last,
-                      text: `🛣️ **Extracting Geospatial Features**\n\nVectorizing ${payload.featureType || 'driveway'} corridor from aerial imagery onto layer \`${payload.targetLayer || 'L-DRIVEWAY'}\`...`,
+                      text: `🛑 **Aerial synthesis is disabled**\n\nI draft roads, driveways, and site linework strictly from your field survey points and use **Google Maps** imagery only for visual sanity checks (never tracing or synthesizing from imagery).`,
                       result: undefined,
                     };
                   }
                   return newHist;
                 });
+                logActionToFieldbook(`Civil Drafter: blocked aerial synthesis skill "${skillId}" (points-only drafting + Google Maps sanity check mode).`);
+                skipFinallyUpdate = true;
+                return;
               } else {
                 // Replace raw askPeer JSON in chat bubble with a concise delegation pill
                 setHistory(prev => {
@@ -20920,16 +23970,29 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                  return next;
                });
              }
+             // On a road-only or driveway-only turn, strip any unrequested
+             // embankment/bank chains (TB, BB, TOB, BOB, TOE, EW) or stray
+             // embankment shots mixed into road chains, and do not run
+             // project-wide bank recovery.
+             const roadOrDrivewayOnly = isCorridorDrafter && isRoadOrDrivewayOnlyRequest(query);
+             const embankmentFiltered = isCorridorDrafter
+               ? filterUnrequestedEmbankmentChains(widthExpanded.chains, query, (pn) => chainLookup.get(pn))
+               : { chains: widthExpanded.chains, droppedChains: 0, strippedPoints: 0 };
+             if (embankmentFiltered.droppedChains > 0 || embankmentFiltered.strippedPoints > 0) {
+               logActionToFieldbook(
+                 `Civil Drafter: excluded ${embankmentFiltered.droppedChains} unrequested embankment/bank chain(s) and ${embankmentFiltered.strippedPoints} TB/BB/TOE shot(s) from road/driveway linework.`,
+               );
+             }
              // Feed every breakline-coded shot in the project back to the bank
-             // repair. The repair only adds shots to a code group the model
-             // already declared, so an omitted TB/BB/TOE shot still completes
-             // its continuous chain instead of leaving a hole in the bank.
-             const bankCandidatePointNumbers = chainPoints
-               .filter(p => isBreaklinePointDescription(p.description))
-               .map(p => p.pointNumber);
-             const bankRepairedChains = isCorridorDrafter
-               ? repairBankCorridorChains(widthExpanded.chains, (pn) => chainLookup.get(pn), bankCandidatePointNumbers)
-               : widthExpanded.chains;
+             // repair only when breaklines/banks/all-features are in scope.
+             const bankCandidatePointNumbers = !roadOrDrivewayOnly
+               ? chainPoints
+                   .filter(p => isBreaklinePointDescription(p.description))
+                   .map(p => p.pointNumber)
+               : [];
+             const bankRepairedChains = isCorridorDrafter && !roadOrDrivewayOnly
+               ? repairBankCorridorChains(embankmentFiltered.chains, (pn) => chainLookup.get(pn), bankCandidatePointNumbers)
+               : embankmentFiltered.chains;
              const repairedChains = isCorridorDrafter
                ? repairRoadCorridorChains(bankRepairedChains, (pn) => chainLookup.get(pn))
                : bankRepairedChains;
@@ -20990,11 +24053,30 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
             const pointLookup = new Map<string, SurveyPoint>(allPoints.map(p => [p.pointNumber, p]));
 
             // Remap AI-assigned from/to labels ? CACP numbers (populated during point renumbering above)
-            const remappedLines: SurveyLine[] = (parsedJson.lines as SurveyLine[]).map((line: SurveyLine) => ({
+            let remappedLines: SurveyLine[] = (parsedJson.lines as SurveyLine[]).map((line: SurveyLine) => ({
               ...line,
               from: aiToCacpMap.get(line.from) ?? line.from,
               to: aiToCacpMap.get(line.to) ?? line.to,
             }));
+            // On a pure road/driveway draw, also guard raw `lines` against
+            // unrequested embankment/bank segments (TB, BB, TOB, BOB, TOE, EW).
+            if (
+              (agent === AgentType.CIVIL_DRAFTER || agent === AgentType.ROADING_AGENT)
+              && isRoadOrDrivewayOnlyRequest(query)
+            ) {
+              const beforeEmbankmentLineFilter = remappedLines.length;
+              remappedLines = remappedLines.filter(line => {
+                const fromDesc = pointLookup.get(line.from)?.description;
+                const toDesc = pointLookup.get(line.to)?.description;
+                return !isPureEmbankmentBankDescription(fromDesc) && !isPureEmbankmentBankDescription(toDesc);
+              });
+              const droppedEmbankmentLines = beforeEmbankmentLineFilter - remappedLines.length;
+              if (droppedEmbankmentLines > 0) {
+                logActionToFieldbook(
+                  `Civil Drafter: filtered out ${droppedEmbankmentLines} raw line segment(s) referencing TB/BB/TOE embankment points on a road/driveway request.`,
+                );
+              }
+            }
             
             // Enrich lines with fromPt/toPt coordinates if points exist
             // Also resolve layers via CAD Manager (SSOT) based on the "from" point's description.
@@ -21124,8 +24206,8 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                   isCircle: true,
                   isCurve: true,
                   circleCenter: center,
-                  fromPt: center || l1.fromPt,
-                  toPt: center || l1.toPt,
+                  fromPt: center ? { ...center, z: center.z ?? 0 } : l1.fromPt,
+                  toPt: center ? { ...center, z: center.z ?? 0 } : l1.toPt,
                   arcLength: l1.arcLength || 2 * Math.PI * l1.curveRadius,
                 });
                 usedCircleIndices.add(i);
@@ -21237,15 +24319,19 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
               const roadTakeIntent = (() => {
                 if (agent !== AgentType.CIVIL_DRAFTER && agent !== AgentType.ROADING_AGENT) return false;
                 if (/\b(road|roadway|street|pavement|paved|curb|gutter|intersection|corridor|centerline|centreline|driveway|shoulder|right[- ]of[- ]way)\b/i.test(query)) return true;
-                return linesToPlot.some(line => {
+                if (linesToPlot.length < 2) return false;
+                // Only treat an implicit draw as a road take when a majority of
+                // the drafted segments explicitly carry road/pavement layers so
+                // generic "draw features from points" turns do not get pulled
+                // into the road acceptance pipeline.
+                let roadLayerCount = 0;
+                for (const line of linesToPlot) {
                   const lineValue = `${line.layer ?? ''} ${line.polylineId ?? ''}`;
-                  if (/\b(road|roadway|street|pave|curb|gutter|edge|eop|ep|er|dep|centerline|centreline)\b/i.test(lineValue)) return true;
-                  const from = pointLookup.get(line.from);
-                  const to = pointLookup.get(line.to);
-                  return [from, to].some(point =>
-                    Boolean(point?.description && /\b(EP|EOP|ER|EDGE|CURB|GUTTER|CL|CTR|SHLD|TC|BC|DEP|EC)\b/i.test(point.description)),
-                  );
-                });
+                  if (/\b(road|roadway|street|pave|curb|gutter|eop|dyl|swl|centerline|centreline)\b/i.test(lineValue)) {
+                    roadLayerCount += 1;
+                  }
+                }
+                return roadLayerCount >= 2 && roadLayerCount >= Math.ceil(linesToPlot.length * 0.5);
               })();
               if (roadTakeIntent) {
                 linesToPlot = linesToPlot.map(line => {
@@ -21294,6 +24380,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
               // Parcel and OSM grounding justify stitching a broad survey gap.
               if (
                 (agent === AgentType.CIVIL_DRAFTER || agent === AgentType.ROADING_AGENT)
+                && roadTakeIntent
                 && linesToPlot.length > 0
               ) {
                 setRoadTakeReview(null);
@@ -21351,32 +24438,41 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                   logActionToFieldbook(formatGimbalMathSummary(passOneMath));
                   setShowVisionHUD(true);
 
-                  // Pass-1 draft inspection: capture the road as drawn BEFORE
-                  // any redraw. These are the frames the user sees in the HUD
-                  // and the images the redraw model gets to inspect itself.
-                  setIsGimbalInspecting(true);
-                  try {
-                    await new Promise(resolve => setTimeout(resolve, 0));
-                    passOneFrames = await captureVisionSurvey(points, linesToPlot, {
-                      boundaryFiles,
-                      draftInspection: true,
-                      maxClusterFrames: 0,
-                      maxDetailFrames: 0,
-                      aoiBounds: activeAoiBoundsRef.current ?? undefined,
-                    });
-                    setGimbalDraftSurvey(passOneFrames);
-                    setGimbalTargetSurvey(passOneFrames);
-                    setShowVisionHUD(true);
-                    logActionToFieldbook(
-                      passOneFrames.frames.length > 0
-                        ? `Gimbal second pass: captured ${passOneFrames.frames.length} draft-inspection frame${passOneFrames.frames.length === 1 ? '' : 's'} of the drawn road.`
-                        : 'Gimbal second pass: the drafted road produced no inspection frames.',
-                    );
-                  } catch (inspectionFrameErr) {
-                    console.warn('[RoadTakeReview] pass-1 draft inspection frames failed:', inspectionFrameErr);
-                    logActionToFieldbook('  ! Gimbal could not capture the drawn road — continuing with the math model only.');
-                  } finally {
-                    setIsGimbalInspecting(false);
+                  // Pass-1 draft inspection: only render the extra inspection
+                  // survey when explicitly enabled or when multi-turn road
+                  // redraws are configured.
+                  const configuredRoadTurns = Math.max(
+                    1,
+                    Math.min(
+                      MAX_ROAD_TURNS,
+                      drafterConfig?.maxRoadTurns ?? DEFAULT_CIVIL_DRAFTER_CONTEXT_CONFIG.maxRoadTurns,
+                    ),
+                  );
+                  if (drafterConfig.enableDraftInspection || configuredRoadTurns > 1) {
+                    setIsGimbalInspecting(true);
+                    try {
+                      await new Promise(resolve => setTimeout(resolve, 0));
+                      passOneFrames = await captureVisionSurvey(points, linesToPlot, {
+                        boundaryFiles,
+                        draftInspection: true,
+                        maxClusterFrames: 0,
+                        maxDetailFrames: 0,
+                        aoiBounds: activeAoiBoundsRef.current ?? undefined,
+                      });
+                      setGimbalDraftSurvey(passOneFrames);
+                      setGimbalTargetSurvey(passOneFrames);
+                      setShowVisionHUD(true);
+                      logActionToFieldbook(
+                        passOneFrames.frames.length > 0
+                          ? `Gimbal second pass: captured ${passOneFrames.frames.length} draft-inspection frame${passOneFrames.frames.length === 1 ? '' : 's'} of the drawn road.`
+                          : 'Gimbal second pass: the drafted road produced no inspection frames.',
+                      );
+                    } catch (inspectionFrameErr) {
+                      console.warn('[RoadTakeReview] pass-1 draft inspection frames failed:', inspectionFrameErr);
+                      logActionToFieldbook('  ! Gimbal could not capture the drawn road — continuing with the math model only.');
+                    } finally {
+                      setIsGimbalInspecting(false);
+                    }
                   }
                   if (drafterDrawTurn) {
                     civilDrafterDiagnostics.endPhase(
@@ -21498,40 +24594,42 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                           setIsGimbalInspecting(false);
                         }
                       },
-                      reviewWithCritic: async ({ turn, confirmation, verdict, frames }) => {
-                        // Fresh conversation every turn: no drafter prose, no
-                        // prior take explanation. The critic sees only the gate
-                        // table and labelled frames.
-                        try {
-                          const criticChat = startGeminiChat(
-                            AgentType.CIVIL_DRAFTER,
-                            '',
-                            currentModelName,
-                            settings,
-                          );
-                          const parts: Part[] = [{
-                            text: buildRoadCriticPrompt({
-                              turn,
-                              confirmation,
-                              verdict,
-                              frameLabels: frames.map(frame => frame.label),
-                            }),
-                          }];
-                          for (const frame of frames.slice(0, 6)) {
-                            parts.push({ text: `CRITIC FRAME — ${frame.label}` });
-                            parts.push({ inlineData: { mimeType: 'image/png', data: frame.base64 } });
+                      reviewWithCritic: drafterConfig.enableRoadCritic
+                        ? async ({ turn, confirmation, verdict, frames }) => {
+                            // Fresh conversation every turn: no drafter prose, no
+                            // prior take explanation. The critic sees only the gate
+                            // table and labelled frames.
+                            try {
+                              const criticChat = startGeminiChat(
+                                AgentType.CIVIL_DRAFTER,
+                                '',
+                                currentModelName,
+                                settings,
+                              );
+                              const parts: Part[] = [{
+                                text: buildRoadCriticPrompt({
+                                  turn,
+                                  confirmation,
+                                  verdict,
+                                  frameLabels: frames.map(frame => frame.label),
+                                }),
+                              }];
+                              for (const frame of frames.slice(0, 6)) {
+                                parts.push({ text: `CRITIC FRAME — ${frame.label}` });
+                                parts.push({ inlineData: { mimeType: 'image/png', data: frame.base64 } });
+                              }
+                              const response = await criticChat.sendMessage({ message: parts });
+                              const critic = parseRoadCriticResponse(response.text ?? '');
+                              if (!critic) {
+                                logActionToFieldbook(`  · Independent critic turn ${turn}: no usable verdict.`);
+                              }
+                              return critic;
+                            } catch (criticErr) {
+                              console.warn('[RoadAcceptance] critic unavailable:', criticErr);
+                              return null;
+                            }
                           }
-                          const response = await criticChat.sendMessage({ message: parts });
-                          const critic = parseRoadCriticResponse(response.text ?? '');
-                          if (!critic) {
-                            logActionToFieldbook(`  · Independent critic turn ${turn}: no usable verdict.`);
-                          }
-                          return critic;
-                        } catch (criticErr) {
-                          console.warn('[RoadAcceptance] critic unavailable:', criticErr);
-                          return null;
-                        }
-                      },
+                        : undefined,
                       redraw: async ({ prompt, frames }) => {
                         const parts: Part[] = [{ text: prompt }];
                         for (const frame of frames) {
@@ -21703,7 +24801,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                   });
                 }
               }
-              // ── GIMBAL VISION · SYNTHESIS QA (PASS 2) ────────────────────────
+              // ── VISUAL QA · SYNTHESIS QA (PASS 2) ─────────────────────────────
               // The model has committed pavement linework. Before it reaches the
               // canvas, re-examine it against the actual background pixels: a
               // line drawn through the road bed is snapped onto the visible
@@ -21713,7 +24811,8 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
               // improves, so it can never make a clean draft worse.
               if (
                 (agent === AgentType.CIVIL_DRAFTER || agent === AgentType.ROADING_AGENT)
-                && (drafterConfig?.runSynthesisQa ?? true)
+                && roadTakeIntent
+                && (drafterConfig?.runSynthesisQa ?? false)
                 && linesToPlot.length > 0
               ) {
                 try {
@@ -21792,9 +24891,9 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                   unresolved: unresolvedLineCount,
                   byType,
                 });
-                setLines(prevLines => [...prevLines, ...linesToPlot]);
+                setLines(prevLines => cleanupOverlappingLines([...prevLines, ...linesToPlot], pointLookup).lines);
                 logActionToFieldbook(
-                  `Civil Drafter: committed ${linesToPlot.length} line segment(s) to the canvas.`,
+                  `Civil Drafter: committed ${linesToPlot.length} line segment(s) to the canvas (overlapping duplicates cleaned).`,
                 );
               } else if (unresolvedLineCount > 0) {
                 logActionToFieldbook(
@@ -22845,7 +25944,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
           } else if (drafterDrawTurn) {
             const emptyReason = unresolvedLineCount > 0
               ? `The model returned ${unresolvedLineCount} segment(s), but none had resolvable endpoints. Check that the point references exist in the project database.`
-              : 'The model returned no linework for this request. Open the Draft tab in Surveyor\'s Eye for phase timings, vision/RAG status and the raw receipt.';
+              : 'The model returned no linework for this request. Open the Draft tab in Visual QA for phase timings, vision/RAG status and the raw receipt.';
             civilDrafterDiagnostics.finishTurn({
               status: committedLineCount > 0 ? 'committed' : 'empty',
               ...(committedLineCount > 0 ? {} : { reason: emptyReason }),
@@ -22903,7 +26002,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     }
   }, [
     isFreeTierTimeLocked, isLocked, isSuperUser, hasApiKey,
-    activeAgent, rawChat, deedChat, stationingChat, pointEditorChat, gpsStakeoutChat, lsvzChat, planExpertChat, dxfChat, imageAnalyzerChat, gisFile, gisChat, gisChatHistory, contouringChat, profileChat,
+    activeAgent, rawChat, deedChat, stationingChat, pointEditorChat, gpsStakeoutChat, lsvzChat, planExpertChat, dxfChat, imageAnalyzerChat, gisFile, gisChat, gisChatHistory, contouringChat, profileChat, standaloneA2UIMessage, floatingA2UIKey, dockedA2UIKey,
     standardsComplianceChat, standardsComplianceChatHistory, standardsComplianceSourceMode, standardsComplianceChecks,
     standardsComplianceControlFile, standardsComplianceSubjectFile, standardsComplianceLastReport,
     centerlines, pointLists, lines, rawFile, deedFile, clFile, planFiles, dxfFile, imageFiles, generatedFiles, jobInfo, settings, rawChatHistory, deedChatHistory, dxfChatHistory,
@@ -22913,6 +26012,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     attributeScale, pointLayers, showView, logActionToFieldbook, highlights, pdfViewerFiles, textEditorContent, activeTextEditorFile, currentPosition, handleOpenFileInEditor, offlineMapAreas,
     wmsServices, activeWmsLayers, addHighlights, plotGeoJsonFile, customSymbols, handleGenerateContours, points, textAnnotations, activeAnnotationTextStyle, customAnnotations,
     handleFetchFirmette, handleFetchSoils, handleDownloadSoilReport, handleDownloadSoilLimitationsReport, soilMapUnits, getInclusionBboxWgs84, activeInclusionBoundaryId,
+    boundaryFiles, activeBoundaryFileId, aoiBoundaries, activeAoiBoundaryId, inclusionBoundaries,
     contourSettings, contourLabels, linesVisible, centerlinesVisible,
     lineLabelScale, hasConfirmedApiKey, setStandardsComplianceLastReport, formatComplianceReportText, buildStandardsComplianceReport, runVisualComplianceAudit, cadManagerContext,
     applySymbolVisibilityCommand, addNotification, getSetHistoryForAgent, handleFetchEsriContours, toggleToolDock, initializeContouringAgent,
@@ -22925,6 +26025,957 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
   // CACP hand-offs from the Civil 3D connector arrive on the sync socket, which
   // is wired up long before these callbacks are declared — refs bridge the gap.
   handleSendMessageRef.current = handleSendMessage;
+
+  /* ── LSAI proactive awareness ────────────────────────────────────────────
+     The host notices meaningful events, a tiny Helium-LOW call phrases one
+     observation, and the Quick Thought card presents it. Nothing below runs
+     an action: a chip is a prefilled user turn. */
+  const awarenessPendingRef = useRef<{ event: LsaiAwarenessEvent; offers: ReturnType<typeof buildAoiAwarenessOffers> } | null>(null);
+  const awarenessDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const awarenessRunTokenRef = useRef(0);
+  const awarenessAoiSnapshotRef = useRef<{ documentId: string; context: AoiAwarenessContext | null } | null>(null);
+  const awarenessIdleFiredRef = useRef<string | null>(null);
+  const awarenessCountersRef = useRef<{
+    documentId: string;
+    points: number;
+    parcels: number;
+    flood: number;
+    soils: number;
+    contours: number;
+    tins: number;
+    boundaries: number;
+    closures: number;
+    epsg: number | null;
+  } | null>(null);
+  const awarenessAgentEditRef = useRef<{
+    documentId: string;
+    segments: number;
+    wasLoading: boolean;
+  } | null>(null);
+  const awarenessLastShownAtRef = useRef(0);
+  const awarenessColdStartRef = useRef<string | null>(null);
+
+  const currentJurisdictionLabel = useCallback((): string | null => {
+    const fact = knowledgeBase.queryFacts({ category: 'project.location' })[0];
+    const value = fact?.value as unknown;
+    if (typeof value === 'string' && value.trim()) return value.trim();
+    if (value && typeof value === 'object') {
+      const record = value as Record<string, unknown>;
+      const label = record.label ?? record.place ?? record.county;
+      if (typeof label === 'string' && label.trim()) return label.trim();
+    }
+    return null;
+  }, []);
+
+  const currentAoiAwarenessContext = useCallback((): AoiAwarenessContext | null => {
+    const aoi = aoiBoundaries.find(boundary => boundary.id === activeAoiBoundaryId);
+    if (!aoi) return null;
+    const segmentCount = lines.filter(
+      line => line.type === 'inclusion' && line.polylineId === aoi.polylineId && !line.hidden,
+    ).length;
+    return {
+      aoi: {
+        id: aoi.id,
+        name: aoi.name,
+        source: aoi.source,
+        areaSqFt: aoiAreas[aoi.id] ?? null,
+        segmentCount,
+      },
+      jurisdiction: currentJurisdictionLabel(),
+      jurisdictionConfidence: currentJurisdictionLabel() ? 'high' : null,
+      hasProjection: typeof settings.projection?.epsg === 'number',
+      counts: {
+        points: pointLists.reduce((total, list) => total + (list.points?.length ?? 0), 0),
+        parcels: parcelRecords.length,
+        flood: lastFloodAreas.length,
+        soils: soilMapUnits.length,
+        contours: contourGenerations.length,
+        tins: tinSurfaces.length,
+      },
+      linearUnits: settings.linearUnits,
+      allowIntent: settings.lsaiAwarenessIntentPrompt !== false
+        && knowledgeBase.queryFacts({ category: 'project.intent' }).length === 0,
+    };
+  }, [
+    activeAoiBoundaryId, aoiAreas, aoiBoundaries, contourGenerations.length,
+    currentJurisdictionLabel, knowledgeBase, lastFloodAreas.length, lines,
+    parcelRecords.length, pointLists, settings.linearUnits, settings.projection?.epsg,
+    settings.lsaiAwarenessIntentPrompt, soilMapUnits.length, tinSurfaces.length,
+  ]);
+
+  const currentProjectIntent = useCallback((): string | null => {
+    const fact = knowledgeBase.queryFacts({ category: 'project.intent' })[0];
+    const value = fact?.value as unknown;
+    return typeof value === 'string' && value.trim() ? value.trim() : null;
+  }, []);
+
+  const commitAwarenessObservation = useCallback((observation: LsaiAwarenessObservation) => {
+    const setHistory = getSetHistoryForAgent(activeAgent) ?? setLsvzChatHistory;
+    setHistory(prev => {
+      if (prev.some(message => message.lsaiAwareness?.eventId === observation.eventId)) return prev;
+      return [
+        ...prev,
+        {
+          role: MessageRole.MODEL,
+          text: observation.text,
+          lsaiAwareness: {
+            eventId: observation.eventId,
+            kind: observation.kind,
+            facts: observation.facts,
+            offerIds: observation.offers.map(offer => offer.id),
+            offers: observation.offers,
+            why: observation.why,
+            createdAt: observation.createdAt,
+          },
+        },
+      ];
+    });
+  }, [activeAgent, getSetHistoryForAgent, setLsvzChatHistory]);
+
+  const presentAwarenessObservation = useCallback((observation: LsaiAwarenessObservation) => {
+    recordAwarenessMetric(observation.kind, 'shown');
+    if (isChatPanelVisible) {
+      commitAwarenessObservation(observation);
+      return;
+    }
+    lsaiAwarenessStore.show(observation, { ambient: false });
+  }, [commitAwarenessObservation, isChatPanelVisible]);
+
+  const flushAwarenessPending = useCallback(async () => {
+    const pending = awarenessPendingRef.current;
+    if (!pending) return;
+    if (isLoading || isSessionLoading) return;
+    const config = normalizeAwarenessSettings(settings);
+    if (!isAwarenessEnabled(settings) || settings.forceAgent) {
+      awarenessPendingRef.current = null;
+      return;
+    }
+    if (lsaiAwarenessStore.getSnapshot().muted) {
+      awarenessPendingRef.current = null;
+      return;
+    }
+    if (config.cooldownMs > 0 && Date.now() - awarenessLastShownAtRef.current < config.cooldownMs) {
+      awarenessPendingRef.current = null;
+      return;
+    }
+    awarenessPendingRef.current = null;
+    const runToken = ++awarenessRunTokenRef.current;
+    const context = currentAoiAwarenessContext();
+    const aoiManifest = buildAoiManifestSummary(aoiBoundaries, activeAoiBoundaryId, aoiAreas);
+    const manifest = {
+      job: jobInfo?.jobName ?? null,
+      projectionEpsg: settings.projection?.epsg ?? null,
+      linearUnits: settings.linearUnits,
+      totalPoints: pointLists.reduce((total, list) => total + (list.points?.length ?? 0), 0),
+      aoi: aoiManifest,
+      inclusionBoundaries: inclusionBoundaries.length,
+      parcels: parcelRecords.length,
+      floodAreas: lastFloodAreas.length,
+      soilMapUnits: soilMapUnits.length,
+      contours: contourGenerations.length,
+      tins: tinSurfaces.length,
+      loadedFiles: {
+        raw: rawFile?.name ?? null,
+        deed: deedFile?.name ?? null,
+        dxf: dxfFile?.name ?? null,
+        cl: clFile?.name ?? null,
+        plans: planFiles?.map(file => file.name) ?? [],
+        images: imageFiles?.map(file => file.name) ?? [],
+      },
+      activeAoi: context?.aoi ?? null,
+      jurisdiction: context?.jurisdiction ?? null,
+    };
+    const result = await runLsaiAwarenessPass({
+      event: pending.event,
+      offers: pending.offers,
+      manifest,
+      calledInAgent: activeAgent !== AgentType.LSVZ_AGENT ? activeAgent : null,
+      intent: currentProjectIntent(),
+      recentMessages: lsvzChatHistory.slice(-2).map(message => (message.text || message.result || '').slice(0, 240)),
+    }, settings, { config });
+    if (runToken !== awarenessRunTokenRef.current) return;
+    if (result.kind === 'observation') {
+      awarenessLastShownAtRef.current = Date.now();
+      presentAwarenessObservation(result.observation);
+    }
+  }, [
+    activeAgent, activeAoiBoundaryId, aoiAreas, aoiBoundaries, clFile, contourGenerations.length,
+    currentAoiAwarenessContext, currentProjectIntent, deedFile, dxfFile, imageFiles,
+    inclusionBoundaries.length, isChatPanelVisible, isLoading, isSessionLoading, jobInfo?.jobName,
+    lastFloodAreas.length, lsvzChatHistory, parcelRecords.length, planFiles, pointLists, presentAwarenessObservation,
+    rawFile, settings, soilMapUnits.length, tinSurfaces.length,
+  ]);
+
+  const queueAwarenessEvent = useCallback((event: LsaiAwarenessEvent, offers: ReturnType<typeof buildAoiAwarenessOffers>) => {
+    const config = normalizeAwarenessSettings(settings);
+    if (!isAwarenessEnabled(settings)) return;
+    if (!isAwarenessEventEnabled(event.kind, config)) return;
+    if (settings.forceAgent) return;
+    if (isInitialScreen) return;
+    if (lsaiAwarenessStore.getSnapshot().muted) return;
+    if (event.suppressBecauseAgentAsked) return;
+    awarenessPendingRef.current = { event, offers: offers.filter(offer => offer.available) };
+    if (awarenessDebounceRef.current) clearTimeout(awarenessDebounceRef.current);
+    awarenessDebounceRef.current = setTimeout(() => {
+      awarenessDebounceRef.current = null;
+      void flushAwarenessPending();
+    }, config.debounceMs);
+  }, [flushAwarenessPending, isInitialScreen, settings]);
+
+  useEffect(() => {
+    if (!isLoading && !isSessionLoading) void flushAwarenessPending();
+  }, [flushAwarenessPending, isLoading, isSessionLoading]);
+
+  // Keep the normal setting, the developer chip count, and the per-project mute
+  // in the store. The cold-start eligibility flag is owned by the effect below.
+  useEffect(() => {
+    lsaiAwarenessStore.setEnabled(isAwarenessEnabled(settings));
+    lsaiAwarenessStore.setVisibleOffers(normalizeAwarenessSettings(settings).visibleOffers);
+  }, [settings.lsaiAwarenessEnabled, settings.lsaiAwarenessDev?.visibleOffers]);
+
+  // The DevOps Console kill switch flips local storage outside React; reflect
+  // it immediately without waiting for a settings change.
+  useEffect(() => {
+    const onKillSwitch = () => {
+      const enabled = isAwarenessEnabled(settings);
+      lsaiAwarenessStore.setEnabled(enabled);
+      if (!enabled) {
+        awarenessPendingRef.current = null;
+        if (awarenessDebounceRef.current) {
+          clearTimeout(awarenessDebounceRef.current);
+          awarenessDebounceRef.current = null;
+        }
+      }
+    };
+    window.addEventListener(AWARENESS_KILL_SWITCH_EVENT, onKillSwitch);
+    return () => window.removeEventListener(AWARENESS_KILL_SWITCH_EVENT, onKillSwitch);
+  }, [settings]);
+
+  // ── AOI held / replaced / released ──────────────────────────────────────
+  useEffect(() => {
+    const documentId = timeline.document.id;
+    const context = currentAoiAwarenessContext();
+    const prior = awarenessAoiSnapshotRef.current;
+    if (!prior || prior.documentId !== documentId) {
+      awarenessAoiSnapshotRef.current = { documentId, context };
+      return;
+    }
+    const priorId = prior.context?.aoi.id ?? null;
+    const nextId = context?.aoi.id ?? null;
+    awarenessAoiSnapshotRef.current = { documentId, context };
+    if (priorId === nextId) return;
+
+    if (!context) {
+      if (!priorId) return;
+      const intentOffers = buildIntentOffers({
+        hasProjection: typeof settings.projection?.epsg === 'number',
+        counts: {
+          points: pointLists.reduce((total, list) => total + (list.points?.length ?? 0), 0),
+          parcels: parcelRecords.length,
+          flood: lastFloodAreas.length,
+          soils: soilMapUnits.length,
+          contours: contourGenerations.length,
+          tins: tinSurfaces.length,
+        },
+      });
+      queueAwarenessEvent(
+        buildAwarenessEvent({
+          kind: 'aoi.released',
+          dedupeKey: `aoi-release:${priorId}`,
+          facts: [
+            { label: 'Released', value: prior.context?.aoi.name ?? 'the active AOI', key: 'aoi' },
+            { label: 'Data kept', value: 'existing imports stay on the canvas', key: 'data' },
+          ],
+        }),
+        [
+          {
+            id: 'restore-aoi',
+            label: 'Restore the AOI',
+            prompt: `Restore the last AOI (${prior.context?.aoi.name ?? 'the previous AOI'}).`,
+            group: 'scope',
+            available: true,
+            confidence: 0.9,
+            reason: 'The released AOI scoped the last fetch',
+          },
+          ...intentOffers,
+        ],
+      );
+      return;
+    }
+
+    if (!aoiAnswerChanged(prior.context, context, prior.context?.aoi.areaSqFt)) return;
+    queueAwarenessEvent(
+      buildAoiHeldEvent(context, prior.context),
+      buildAoiAwarenessOffers(context),
+    );
+  }, [
+    activeAoiBoundaryId, aoiBoundaries, contourGenerations.length, currentAoiAwarenessContext,
+    lastFloodAreas.length, parcelRecords.length, pointLists, queueAwarenessEvent,
+    settings.projection?.epsg, soilMapUnits.length, timeline.document.id, tinSurfaces.length,
+  ]);
+
+  // ── Cold start: one deterministic LSAI-noticed card on a blank workspace ──
+  // This is host-authored and immediate so the predetermined opening options
+  // never flash first. It replaces those options while awareness is on.
+  useEffect(() => {
+    if (isInitialScreen || isLoading || isSessionLoading) return;
+    const config = normalizeAwarenessSettings(settings);
+    const empty =
+      pointLists.every(list => list.points.length === 0)
+      && lines.length === 0
+      && centerlines.length === 0
+      && (boundaryFiles?.length ?? 0) === 0
+      && aoiBoundaries.length === 0
+      && parcelRecords.length === 0
+      && lastFloodAreas.length === 0
+      && soilMapUnits.length === 0
+      && contourGenerations.length === 0
+      && tinSurfaces.length === 0
+      && !rawFile
+      && !deedFile
+      && !dxfFile
+      && !clFile
+      && (planFiles?.length ?? 0) === 0
+      && (imageFiles?.length ?? 0) === 0;
+    const hasWelcome = lsvzChatHistory.some(message => message.role === MessageRole.MODEL);
+    const hasUserTurn = lsvzChatHistory.some(message => message.role === MessageRole.USER);
+    const eligible =
+      activeAgent === AgentType.LSVZ_AGENT
+      && isAwarenessEnabled(settings)
+      && !settings.forceAgent
+      && isAwarenessEventEnabled('cold.start', config)
+      && settings.lsaiAwarenessIntentPrompt !== false
+      && knowledgeBase.queryFacts({ category: 'project.intent' }).length === 0
+      && !lsaiAwarenessStore.getSnapshot().muted
+      && empty
+      && hasWelcome
+      && !hasUserTurn;
+    // This flag lets the terminal suppress the predetermined opening options
+    // only when this card is actually eligible, so neither surface flashes.
+    // Before the welcome arrives, keep suppression on rather than briefly
+    // releasing the stacked options for one frame.
+    lsaiAwarenessStore.setColdStartOfferEnabled(eligible || !hasWelcome);
+    if (!eligible) return;
+    const documentId = timeline.document.id;
+    if (awarenessColdStartRef.current === documentId) return;
+    awarenessColdStartRef.current = documentId;
+    presentAwarenessObservation(buildColdStartObservation({
+      hasProjection: typeof settings.projection?.epsg === 'number',
+      projectName: jobInfo?.jobName ?? null,
+    }));
+  }, [
+    activeAgent, aoiBoundaries.length, boundaryFiles?.length, centerlines.length, clFile,
+    contourGenerations.length, deedFile, dxfFile, imageFiles?.length, isInitialScreen,
+    isLoading, isSessionLoading, jobInfo?.jobName, knowledgeBase, lastFloodAreas.length,
+    lines.length, lsvzChatHistory, parcelRecords.length, planFiles?.length, pointLists,
+    presentAwarenessObservation, rawFile, settings, soilMapUnits.length, tinSurfaces.length,
+    timeline.document.id,
+  ]);
+
+  // ── Uploads, analysis results, and projection changes ──────────────────
+  useEffect(() => {
+    const documentId = timeline.document.id;
+    const points = pointLists.reduce((total, list) => total + (list.points?.length ?? 0), 0);
+    const next = {
+      documentId,
+      points,
+      parcels: parcelRecords.length,
+      flood: lastFloodAreas.length,
+      soils: soilMapUnits.length,
+      contours: contourGenerations.length,
+      tins: tinSurfaces.length,
+      boundaries: boundaryFiles.length,
+      closures: closureReports.length,
+      epsg: typeof settings.projection?.epsg === 'number' ? settings.projection.epsg : null,
+    };
+    const prior = awarenessCountersRef.current;
+    awarenessCountersRef.current = next;
+    if (!prior || prior.documentId !== documentId) return;
+    if (isLoading || isSessionLoading) return;
+
+    const events: LsaiAwarenessEvent[] = [];
+    if (next.points > prior.points) {
+      events.push(buildAwarenessEvent({
+        kind: 'upload',
+        dedupeKey: `upload:points:${next.points}`,
+        facts: [
+          { label: 'Points', value: `${next.points} total`, key: 'points' },
+          { label: 'Uploaded', value: `${next.points - prior.points} new`, key: 'new' },
+        ],
+      }));
+    }
+    if (next.boundaries > prior.boundaries || next.closures > prior.closures) {
+      events.push(buildAwarenessEvent({
+        kind: 'deed.boundary',
+        dedupeKey: `boundary:${next.boundaries}:${next.closures}`,
+        facts: [
+          { label: 'Boundary', value: `${next.boundaries} boundary file${next.boundaries === 1 ? '' : 's'}`, key: 'boundary' },
+          { label: 'Closure reports', value: `${next.closures}`, key: 'closures' },
+        ],
+      }));
+    }
+    const resultLabels: Array<[keyof typeof next, string, string]> = [
+      ['parcels', 'parcels', 'parcel records'],
+      ['flood', 'flood areas', 'flood areas'],
+      ['soils', 'soil polygons', 'soil polygons'],
+      ['contours', 'contours', 'contours'],
+      ['tins', 'TINs', 'TIN surfaces'],
+    ];
+    for (const [key, label, noun] of resultLabels) {
+      const before = prior[key] as number;
+      const after = next[key] as number;
+      if (after <= before) continue;
+      events.push(buildAwarenessEvent({
+        kind: 'analysis.result',
+        dedupeKey: `analysis:${key}:${after}`,
+        facts: [{ label: 'Result', value: `${after} ${label} (${after - before} new ${noun})`, key: key as string }],
+      }));
+    }
+    if (next.epsg && next.epsg !== prior.epsg) {
+      events.push(buildAwarenessEvent({
+        kind: 'projection.location',
+        dedupeKey: `projection:${next.epsg}`,
+        facts: [{ label: 'Projection', value: `EPSG ${next.epsg}`, key: 'epsg' }],
+      }));
+    }
+    if (events.length === 0) return;
+    const primary = [...events].sort((a, b) => b.priority - a.priority)[0];
+    const context = currentAoiAwarenessContext();
+    const offers = context
+      ? buildAoiAwarenessOffers(context)
+      : buildIntentOffers({
+          hasProjection: Boolean(next.epsg),
+          counts: {
+            points: next.points,
+            parcels: next.parcels,
+            flood: next.flood,
+            soils: next.soils,
+            contours: next.contours,
+            tins: next.tins,
+          },
+        });
+    queueAwarenessEvent(
+      {
+        ...primary,
+        facts: [...primary.facts, ...events.flatMap(event => event.facts)].slice(0, 4),
+      },
+      offers,
+    );
+  }, [
+    boundaryFiles.length, closureReports.length, contourGenerations.length,
+    currentAoiAwarenessContext, isLoading, isSessionLoading,
+    lastFloodAreas.length, parcelRecords.length, pointLists, queueAwarenessEvent,
+    settings.projection?.epsg, soilMapUnits.length, timeline.document.id, tinSurfaces.length,
+  ]);
+
+  // ── Agent-authored canvas edits ────────────────────────────────────────
+  useEffect(() => {
+    const documentId = timeline.document.id;
+    const prior = awarenessAgentEditRef.current;
+    awarenessAgentEditRef.current = { documentId, segments: lines.length, wasLoading: isLoading };
+    if (!prior || prior.documentId !== documentId) return;
+    if (!prior.wasLoading || isLoading || isSessionLoading) return;
+    if (!isAwarenessEnabled(settings) || settings.forceAgent) return;
+    const added = lines.length - prior.segments;
+    if (added <= 0) return;
+    const context = currentAoiAwarenessContext();
+    const intentOffers = context
+      ? buildAoiAwarenessOffers(context)
+      : buildIntentOffers({
+          hasProjection: typeof settings.projection?.epsg === 'number',
+          counts: {
+            points: pointLists.reduce((total, list) => total + (list.points?.length ?? 0), 0),
+            parcels: parcelRecords.length,
+            flood: lastFloodAreas.length,
+            soils: soilMapUnits.length,
+            contours: contourGenerations.length,
+            tins: tinSurfaces.length,
+          },
+        });
+    queueAwarenessEvent(
+      buildAwarenessEvent({
+        kind: 'agent.edit',
+        dedupeKey: `agent-edit:${timeline.document.id}:${lines.length}`,
+        facts: [
+          { label: 'New linework', value: `${added} segment${added === 1 ? '' : 's'}`, key: 'lines' },
+          ...(context ? [{ label: 'AOI', value: context.aoi.name, key: 'aoi' }] : []),
+        ],
+      }),
+      // Linework QA/description is outside the supported scope; only the intent
+      // ask remains for this event.
+      intentOffers.filter(offer => offer.id === 'intent'),
+    );
+  }, [
+    contourGenerations.length, currentAoiAwarenessContext, isLoading,
+    isSessionLoading, lastFloodAreas.length, lines.length, parcelRecords.length,
+    pointLists, queueAwarenessEvent, settings, soilMapUnits.length,
+    timeline.document.id, tinSurfaces.length,
+  ]);
+
+  // ── Idle stall ──────────────────────────────────────────────────────────
+  useEffect(() => {
+    const config = normalizeAwarenessSettings(settings);
+    if (!isAwarenessEnabled(settings) || settings.forceAgent || isInitialScreen) return;
+    if (!activeAoiBoundaryId || isLoading || isSessionLoading) return;
+    if (!isAwarenessEventEnabled('idle', config)) return;
+    const firedFor = awarenessIdleFiredRef.current;
+    if (firedFor === activeAoiBoundaryId) return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const arm = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        if (lsaiAwarenessStore.getSnapshot().observation) return;
+        const context = currentAoiAwarenessContext();
+        if (!context) return;
+        awarenessIdleFiredRef.current = context.aoi.id;
+        queueAwarenessEvent(
+          buildAwarenessEvent({
+            kind: 'idle',
+            dedupeKey: `idle:${context.aoi.id}`,
+            facts: [
+              { label: 'Quiet for', value: `${Math.round(config.idleMs / 1000)} s`, key: 'idle' },
+              ...(context.jurisdiction ? [{ label: 'Jurisdiction', value: context.jurisdiction, key: 'jurisdiction' }] : []),
+            ],
+          }),
+          buildAoiAwarenessOffers(context),
+        );
+      }, config.idleMs);
+    };
+    arm();
+    window.addEventListener('pointerdown', arm, { passive: true });
+    window.addEventListener('keydown', arm);
+    return () => {
+      if (timer) clearTimeout(timer);
+      window.removeEventListener('pointerdown', arm);
+      window.removeEventListener('keydown', arm);
+    };
+  }, [
+    activeAoiBoundaryId, currentAoiAwarenessContext, isInitialScreen, isLoading, isSessionLoading,
+    queueAwarenessEvent, settings,
+  ]);
+
+  useEffect(() => registerLsaiAwarenessHandlers({
+    onOffer: (offer, observation) => {
+      recordAwarenessMetric(observation.kind, 'accepted');
+      commitAwarenessObservation(observation);
+      void handleSendMessage(offer.prompt);
+    },
+    onIntent: (intent, observation) => {
+      recordAwarenessMetric(observation.kind, 'accepted');
+      commitAwarenessObservation(observation);
+      knowledgeBase.recordFact({
+        category: 'project.intent',
+        subject: jobInfo?.jobName || 'project',
+        predicate: 'intent',
+        value: intent,
+        source: 'user',
+        confidence: 1,
+        context: 'LSAI awareness intent prompt',
+      });
+      void handleSendMessage(intent);
+    },
+    onOpen: observation => commitAwarenessObservation(observation),
+    onDismiss: observation => {
+      recordAwarenessMetric(observation.kind, 'dismissed');
+    },
+    onMute: () => {},
+  }), [commitAwarenessObservation, handleSendMessage, jobInfo?.jobName]);
+
+  // An inline awareness card is already a committed message, so it records its
+  // intent answer through this event instead of the store's submitIntent path.
+  useEffect(() => {
+    const onIntentAnswer = (event: Event) => {
+      const intent = String((event as CustomEvent<unknown>).detail ?? '').trim();
+      if (!intent) return;
+      knowledgeBase.recordFact({
+        category: 'project.intent',
+        subject: jobInfo?.jobName || 'project',
+        predicate: 'intent',
+        value: intent,
+        source: 'user',
+        confidence: 1,
+        context: 'LSAI awareness intent prompt (inline)',
+      });
+    };
+    window.addEventListener(AWARENESS_INTENT_EVENT, onIntentAnswer);
+    return () => window.removeEventListener(AWARENESS_INTENT_EVENT, onIntentAnswer);
+  }, [jobInfo?.jobName, knowledgeBase]);
+
+
+  // Best-effort Google Maps hybrid static image of the survey extent used
+  // strictly as a visual SANITY CHECK (never traced or drawn from).
+  const fetchGoogleMapSanityCheck = useCallback(async (
+    pts: ReadonlyArray<SurveyPoint>,
+    drawn: ReadonlyArray<SurveyLine>,
+  ): Promise<{ base64: string; mimeType: string; dataUrl: string } | null> => {
+    const epsg = settings.projection?.epsg;
+    if (typeof epsg !== 'number') return null;
+    try {
+      const aoi = activeAoiBoundsRef.current;
+      let minE = Infinity, maxE = -Infinity, minN = Infinity, maxN = -Infinity;
+      if (aoi) {
+        minE = aoi.minE; maxE = aoi.maxE; minN = aoi.minN; maxN = aoi.maxN;
+      } else {
+        for (const p of pts) {
+          if (!Number.isFinite(p.easting) || !Number.isFinite(p.northing)) continue;
+          if (p.easting < minE) minE = p.easting;
+          if (p.easting > maxE) maxE = p.easting;
+          if (p.northing < minN) minN = p.northing;
+          if (p.northing > maxN) maxN = p.northing;
+        }
+        for (const l of drawn) {
+          if (l.fromPt && Number.isFinite(l.fromPt.x) && Number.isFinite(l.fromPt.y)) {
+            if (l.fromPt.x < minE) minE = l.fromPt.x;
+            if (l.fromPt.x > maxE) maxE = l.fromPt.x;
+            if (l.fromPt.y < minN) minN = l.fromPt.y;
+            if (l.fromPt.y > maxN) maxN = l.fromPt.y;
+          }
+          if (l.toPt && Number.isFinite(l.toPt.x) && Number.isFinite(l.toPt.y)) {
+            if (l.toPt.x < minE) minE = l.toPt.x;
+            if (l.toPt.x > maxE) maxE = l.toPt.x;
+            if (l.toPt.y < minN) minN = l.toPt.y;
+            if (l.toPt.y > maxN) maxN = l.toPt.y;
+          }
+        }
+      }
+      if (!Number.isFinite(minE) || maxE <= minE || maxN <= minN) return null;
+
+      const projKey = projectionProj4Key(epsg);
+      const sw = proj4(projKey, 'EPSG:4326', [minE, minN]) as [number, number];
+      const ne = proj4(projKey, 'EPSG:4326', [maxE, maxN]) as [number, number];
+      const centerLng = (sw[0] + ne[0]) / 2;
+      const centerLat = (sw[1] + ne[1]) / 2;
+      if (!Number.isFinite(centerLat) || !Number.isFinite(centerLng)) return null;
+
+      const latSpan = Math.max(1e-5, Math.abs(ne[1] - sw[1]) * 1.25);
+      const lngSpan = Math.max(1e-5, Math.abs(ne[0] - sw[0]) * 1.25);
+      const cosLat = Math.max(0.2, Math.cos((centerLat * Math.PI) / 180));
+      const zoomLng = Math.log2((360 * 640) / (256 * lngSpan));
+      const zoomLat = Math.log2((360 * 640 * cosLat) / (256 * latSpan));
+      const zoom = Math.max(13, Math.min(20, Math.floor(Math.min(zoomLng, zoomLat))));
+
+      const result = await getStaticMap(
+        { lat: centerLat, lng: centerLng, zoom, width: 640, height: 640, maptype: 'hybrid' },
+        { geminiKey: settings.userApiKey, mapsKey: settings.googleMaps?.apiKey },
+        { timeoutMs: 6_000 },
+      );
+      if (!result?.base64) return null;
+      return { base64: result.base64, mimeType: result.mimeType || 'image/png', dataUrl: result.dataUrl };
+    } catch (err) {
+      console.warn('[VisualQA] Google Maps sanity-check fetch skipped:', err);
+      return null;
+    }
+  }, [settings.googleMaps?.apiKey, settings.projection?.epsg, settings.userApiKey]);
+  fetchGoogleMapSanityCheckRef.current = fetchGoogleMapSanityCheck;
+
+  // On-demand Visual QA Refinement Pass — lets the user click "Refine pass"
+  // or "AI Redraft" directly in the Visual QA panel, optionally explain
+  // what looks wrong, and run a visual + Google Maps sanity-check refinement.
+  const handleVisualQaRefine = useCallback(async (
+    mode: 'visual-qa' | 'ai-redraft',
+    userFeedback?: string,
+    markup?: MarkupSubmission,
+  ) => {
+    if (mode === 'ai-redraft') {
+      const trimmedFeedback = userFeedback?.trim();
+      gimbalVisionStore.update({
+        needsUserFeedback: false,
+        refineQuestion: null,
+        refineOptions: [],
+        lastRefineNote: 'Handed off to Civil Drafter for full AI refinement…',
+      });
+      void handleSendMessageRef.current?.(
+        trimmedFeedback
+          ? `${trimmedFeedback} (refine with AI)`
+          : 'Review and refine the drafted linework on the canvas. (refine with AI)',
+        AgentType.CIVIL_DRAFTER,
+      );
+      return;
+    }
+
+    const activePoints = (pointListsRef.current || pointLists)
+      .filter(list => list.includeInContext !== false)
+      .flatMap(list => list.points);
+    const liveLines = lines;
+
+    if (activePoints.length < 2) {
+      gimbalVisionStore.update({ lastRefineNote: 'Load survey points before running a refinement pass.' });
+      if (markup) markupPenStore.settleFailure('Load survey points before running a refinement pass.');
+      return;
+    }
+
+    const qaStart = Date.now();
+    const tuning = getEffectiveCivilDrafterTuning();
+    const qaContext = buildVisualQaContext(liveLines, activePoints);
+    const pointLookup = new Map<string, SurveyPoint>(activePoints.map(p => [p.pointNumber, p]));
+    const priorVision = gimbalVisionStore.getSnapshot();
+    const previousNote = priorVision.lastRefineNote ?? priorVision.refineQuestion ?? undefined;
+
+    setIsGimbalInspecting(true);
+    gimbalVisionStore.update({
+      isRefining: true,
+      needsUserFeedback: false,
+      refineQuestion: null,
+      refineOptions: [],
+      lastRefineNote: userFeedback?.trim()
+        ? `Refining "${userFeedback.trim()}" with Visual QA + Google Maps sanity check…`
+        : 'Capturing Visual QA frames + Google Maps sanity check…',
+    });
+    civilDrafterDiagnostics.startTurn({
+      agent: AgentType.CIVIL_DRAFTER,
+      query: userFeedback?.trim()
+        ? `Visual QA refinement: ${userFeedback.trim()}`
+        : 'Visual QA manual refinement pass',
+    });
+    civilDrafterDiagnostics.beginPhase('vision', 'Visual QA (manual)');
+
+    try {
+      await new Promise(resolve => setTimeout(resolve, 0));
+      const eyeSize = resolveVisualQaFrameSize(tuning);
+      const [qaSurvey, googleMapRef] = await Promise.all([
+        captureVisionSurvey(activePoints, liveLines, {
+          boundaryFiles,
+          draftInspection: true,
+          canvasWidth: eyeSize.width,
+          canvasHeight: eyeSize.height,
+          maxCorridorFrames: qaContext.failureWindows.length > 0 ? 0 : 2,
+          maxClusterFrames: 0,
+          maxDetailFrames: 0,
+          failureWindows: qaContext.failureWindows.length > 0 ? qaContext.failureWindows : undefined,
+          defectMarkers: qaContext.defectMarkers.length > 0 ? qaContext.defectMarkers : undefined,
+          aoiBounds: activeAoiBoundsRef.current ?? undefined,
+        }),
+        fetchGoogleMapSanityCheck(activePoints, liveLines),
+      ]);
+      setGimbalDraftSurvey(qaSurvey);
+      setShowVisionHUD(true);
+      if (googleMapRef?.dataUrl) {
+        gimbalVisionStore.update({ googleMapSanityUrl: googleMapRef.dataUrl });
+      }
+
+      const qaFrames = qaSurvey.frames.slice(0, 3);
+      if (qaFrames.length === 0) {
+        gimbalVisionStore.update({ lastRefineNote: 'Could not capture Visual QA frames for the current view.' });
+        if (markup) markupPenStore.settleFailure('Could not capture Visual QA frames. Your ink is still here.');
+        civilDrafterDiagnostics.endPhase('vision', 'skipped', 'no QA frames');
+        return;
+      }
+
+      const refineGoal =
+        userFeedback?.trim()
+        || markup?.note?.trim()
+        || 'Inspect the drafted linework and survey points, and patch any clear visual defects.';
+      const qaPrompt = buildVisualQaPrompt(
+        qaContext,
+        refineGoal,
+        qaFrames.map(f => f.label),
+        {
+          userFeedback,
+          hasGoogleMapSanityCheck: Boolean(googleMapRef),
+          previousNote,
+        },
+      ) + (markup ? `\n\n${buildMarkupPromptText(markup)}` : '');
+      const currentModelName = activeModel === 'auto'
+        ? resolveModelForAgent(AgentType.CIVIL_DRAFTER, activeModel)
+        : activeModel;
+      const qaChat = startGeminiChat(AgentType.CIVIL_DRAFTER, '', currentModelName, settings);
+      const qaParts: Part[] = [{ text: qaPrompt }];
+      for (const frame of qaFrames) {
+        qaParts.push({ text: `VISUAL QA FRAME — ${frame.label}` });
+        qaParts.push({ inlineData: { mimeType: 'image/png', data: frame.base64 } });
+      }
+      if (markup) {
+        for (const [label, dataUrl] of [
+          ['MARKUP IMAGE 1 — FULL VIEWPORT AT DRAWING TIME', markup.snapshot.viewportDataUrl],
+          ['MARKUP IMAGE 2 — 2x DETAIL CROP OF THE INK', markup.snapshot.cropDataUrl],
+        ] as const) {
+          const match = /^data:(image\/[a-zA-Z+]+);base64,(.+)$/.exec(dataUrl);
+          if (!match) continue;
+          qaParts.push({ text: label });
+          qaParts.push({ inlineData: { mimeType: match[1], data: match[2] } });
+        }
+      }
+      if (googleMapRef) {
+        qaParts.push({
+          text: 'GOOGLE MAPS HYBRID REFERENCE (SANITY CHECK ONLY — verify road extents, intersections, and missing segments; NEVER invent coordinates from this image)',
+        });
+        qaParts.push({ inlineData: { mimeType: googleMapRef.mimeType, data: googleMapRef.base64 } });
+      }
+
+      const qaResponse = await qaChat.sendMessage({ message: qaParts });
+      const patch = parseVisualQaResponse(qaResponse.text ?? '');
+      const qaSec = ((Date.now() - qaStart) / 1000).toFixed(1);
+
+      if (!patch) {
+        gimbalVisionStore.update({
+          needsUserFeedback: true,
+          refineQuestion: null,
+          refineOptions: [],
+          lastRefineNote: `Refinement pass (${qaSec} s) could not parse a structured patch — describe what you'd like adjusted below.`,
+        });
+        if (markup) {
+          recordTimelineEvent(
+            formatMarkupTimelineLabel(markup),
+            'ai',
+            formatMarkupTimelineDetail(markup),
+          );
+          markupPenStore.settleSuccess();
+        }
+        civilDrafterDiagnostics.endPhase('vision', 'error', 'unparseable QA verdict');
+        return;
+      }
+
+      const preview = applyVisualQaPatch(liveLines, patch, pointLookup);
+      const appliedChanged = preview.changed;
+      const addedSegs = preview.addedSegments;
+      const removedSegs = preview.removedSegments;
+      const cleanedOverlaps = preview.cleanedOverlaps;
+      const rejectedOps = preview.rejectedOps;
+
+      if (preview.changed) {
+        setLines(prev => {
+          const next = applyVisualQaPatch(prev, patch, pointLookup);
+          return next.changed ? next.lines : prev;
+        });
+        requestAnimationFrame(() => canvas2dRef.current?.redraw());
+      }
+
+      const patchStats: string[] = [];
+      if (addedSegs > 0) patchStats.push(`+${addedSegs} stitched`);
+      if (removedSegs > 0) patchStats.push(`-${removedSegs} removed`);
+      if (cleanedOverlaps > 0) patchStats.push(`${cleanedOverlaps} overlaps cleaned`);
+      if (rejectedOps > 0) patchStats.push(`${rejectedOps} unsafe skipped`);
+      const statsText = patchStats.length > 0 ? ` (${patchStats.join(', ')})` : '';
+      const mapNote = patch.sanityCheckNotes ? ` · Map check: ${patch.sanityCheckNotes}` : '';
+      const liveOptions = patch.options ?? [];
+      const needsFeedback = !appliedChanged && Boolean(
+        patch.question || liveOptions.length > 0 || userFeedback?.trim() || markup,
+      );
+      const askNote = !appliedChanged && patch.question ? ` — ${patch.question}` : '';
+      const summaryLine = `Refinement (${qaSec} s): ${patch.summary}${statsText}${mapNote}${askNote}`;
+
+      gimbalVisionStore.update({
+        lastRefineNote: summaryLine,
+        needsUserFeedback: needsFeedback,
+        refineQuestion: needsFeedback ? (patch.question ?? null) : null,
+        refineOptions: needsFeedback ? liveOptions : [],
+      });
+      if (markup) {
+        recordTimelineEvent(
+          formatMarkupTimelineLabel(markup),
+          'ai',
+          formatMarkupTimelineDetail(markup),
+        );
+        markupPenStore.settleSuccess();
+      }
+      logActionToFieldbook(`Visual QA ${summaryLine}`);
+      const targetHistory = getSetHistoryForAgent(activeAgent || AgentType.LSVZ_AGENT);
+      targetHistory?.(prev => [
+        ...prev,
+        {
+          role: MessageRole.MODEL,
+          text: `👁️ **Visual QA ${summaryLine}**`,
+          result: `👁️ **Visual QA ${summaryLine}**`,
+          behaviorAgent: AgentType.CIVIL_DRAFTER,
+          quickThoughtLabel: 'Visual QA',
+          quickThoughtText: needsFeedback && patch.question ? patch.question : summaryLine,
+          ...(needsFeedback
+            ? {
+                needsInput: true,
+                ...(liveOptions.length > 0 ? { questionOptions: liveOptions } : {}),
+              }
+            : {}),
+        },
+      ]);
+      civilDrafterDiagnostics.endPhase(
+        'vision',
+        'ok',
+        appliedChanged ? `patched${statsText}` : 'no changes — asked user',
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Refinement failed';
+      console.warn('[VisualQA] manual refinement failed:', err);
+      if (markup) markupPenStore.settleFailure(`Refinement failed: ${msg}. Your ink is still here.`);
+      gimbalVisionStore.update({
+        lastRefineNote: `Refinement error: ${msg}`,
+        needsUserFeedback: true,
+        refineQuestion: null,
+        refineOptions: [],
+      });
+      civilDrafterDiagnostics.endPhase('vision', 'error', msg);
+    } finally {
+      setIsGimbalInspecting(false);
+      gimbalVisionStore.update({ isRefining: false });
+    }
+  }, [
+    activeAgent, activeModel, boundaryFiles, fetchGoogleMapSanityCheck,
+    getSetHistoryForAgent, lines, logActionToFieldbook, pointLists, settings,
+  ]);
+
+  /**
+   * Captures the current ink + view and routes it to Chat, Refine pass or AI
+   * Redraft. Ink is frozen here and only cleared when the turn completes.
+   */
+  const handleMarkupSend = useCallback(async (targetOverride?: MarkupSubmitTarget) => {
+    const ink = markupPenStore.getSnapshot();
+    if (ink.isSubmitting || !isMarkupAgent(activeAgent)) return;
+    if (ink.strokes.length === 0 && !ink.note.trim()) return;
+
+    const capture = canvas2dRef.current?.captureMarkupSnapshot?.(ink.strokes) ?? null;
+    if (!capture) {
+      markupPenStore.setLastError('Could not capture the markup view. Try again or send as text.');
+      return;
+    }
+
+    const view: MarkupViewContext = capture.view ?? {
+      scale: 1,
+      offsetX: 0,
+      offsetY: 0,
+      width: capture.viewportSize.width,
+      height: capture.viewportSize.height,
+      devicePixelRatio: typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1,
+      worldBounds: capture.cropWorldBounds,
+      rotation: 0,
+    };
+    const submission: MarkupSubmission = {
+      id: `markup-${Date.now().toString(36)}`,
+      createdAt: Date.now(),
+      note: ink.note,
+      agent: activeAgent,
+      // One master send: Civil Drafter ink runs the consolidated Refine pass;
+      // every other drafting agent receives the same markup in chat.
+      target: targetOverride ?? (activeAgent === AgentType.CIVIL_DRAFTER ? 'refine' : 'chat'),
+      strokes: ink.strokes,
+      summary: buildMarkupSummary(ink.strokes, view, settings.linearUnits),
+      snapshot: capture,
+    };
+    // Freeze the ink before the async thumbnail encode so a double-click cannot
+    // stage two submissions from the same strokes.
+    markupPenStore.stageSubmission(submission);
+    const attachment = await buildMarkupAttachment(submission);
+    markupPenStore.setPendingAttachment(attachment);
+
+    if (submission.target === 'refine' || submission.target === 'redraft') {
+      await gimbalVisionStore.triggerRefine(
+        submission.target === 'refine' ? 'visual-qa' : 'ai-redraft',
+        submission.note,
+        submission,
+      );
+      return;
+    }
+
+    await handleSendMessageRef.current?.(
+      submission.note.trim() || 'Apply the marked-up change.',
+      activeAgent,
+    );
+  }, [activeAgent, settings.linearUnits]);
+
+  useEffect(() => {
+    gimbalVisionStore.setRefineHandler(handleVisualQaRefine);
+    return () => {
+      gimbalVisionStore.setRefineHandler(null);
+    };
+  }, [handleVisualQaRefine]);
 
   // Structures Agent: deterministic, client-side rectifier (v26.05.31).
   // Replaces the prior Gemini-prompt approach (which produced only centroids
@@ -22960,7 +27011,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       let unitsPerFoot = 1;
       try {
         const proj4mod = (await import('proj4')).default;
-        const def = (proj4mod as unknown as { defs: (code: string) => { units?: string } | undefined }).defs(`EPSG:${epsg}`);
+        const def = (proj4mod as unknown as { defs: (code: string) => { units?: string } | undefined }).defs(projectionProj4Key(epsg));
         const u = (def?.units ?? '').toLowerCase();
         if (u === 'm' || u === 'meter' || u === 'metre') unitsPerFoot = 0.3048;
         else if (u.includes('ft') || u === 'us-ft') unitsPerFoot = 1;
@@ -23151,7 +27202,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
         }
 
         const fromProj = 'EPSG:4326'; // WGS84
-        const toProj = `EPSG:${settings.projection.epsg}`;
+        const toProj = projectionProj4Key(settings.projection.epsg);
         
         const [easting, northing] = proj4(fromProj, toProj, [longitude, latitude]);
 
@@ -23220,7 +27271,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     try {
       const { latitude, longitude, altitude } = position.coords;
       const fromProj = 'EPSG:4326'; // WGS84
-      const toProj = `EPSG:${settings.projection.epsg}`;
+      const toProj = projectionProj4Key(settings.projection.epsg);
 
       const [easting, northing] = proj4(fromProj, toProj, [longitude, latitude]);
 
@@ -23367,7 +27418,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       northing: projectedPosition?.northing ?? null,
       easting: projectedPosition?.easting ?? null,
       epsg: settings.projection.epsg ?? null,
-      projectionLabel: settings.projection.epsg ? `EPSG:${settings.projection.epsg}` : 'No projection',
+      projectionLabel: settings.projection.epsg ? projectionDisplayCode(settings.projection.epsg) : 'No projection',
       targetPointNumber: stakeoutTargetPointNumber,
       targetPoint: target
         ? {
@@ -23482,10 +27533,12 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
         type: 'SET_STANDARD',
         payload: {
           name: 'Custom CAD Standard',
+          version: '1.0',
           description: 'Created in CAD Standards Spreadsheet Editor',
           codes: [],
           layers: [],
           linetypes: [],
+          lastUpdated: new Date().toISOString(),
         },
       });
     }
@@ -23609,6 +27662,21 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
 
     if (agent === AgentType.REDLINE_AGENT && !isExperimentalAgentEnabled(AgentType.REDLINE_AGENT)) {
       setError('Redline Agent is experimental and disabled. Enable it in Settings > Experimental Agents to use it.');
+      return;
+    }
+
+    if (agent === AgentType.GNSS_AGENT && !isExperimentalAgentEnabled(AgentType.GNSS_AGENT)) {
+      setError('RINEX Agent is experimental and disabled. Enable it in Settings > Experimental Agents to use it.');
+      return;
+    }
+
+    if (agent === AgentType.DRONE_AGENT && !isExperimentalAgentEnabled(AgentType.DRONE_AGENT)) {
+      setError('Drone Agent is experimental and disabled. Enable it in Settings > Experimental Agents to use it.');
+      return;
+    }
+
+    if (agent === AgentType.AR_AGENT && !isExperimentalAgentEnabled(AgentType.AR_AGENT)) {
+      setError('AR View Agent is experimental and disabled. Enable it in Settings > Experimental Agents to use it.');
       return;
     }
 
@@ -23857,6 +27925,38 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
 
   handleAgentChangeRef.current = handleAgentChange;
 
+  /**
+   * Tutorials & Guides reader. It renders static registry content, so it is safe
+   * before a project, signature, or API key exists.
+   */
+  const openTutorialsSurface = useCallback((source: TutorialOpenSource) => {
+    trackEvent('tutorial_open', {
+      tutorial_id: 'steep-slopes-from-points',
+      source,
+      app_version: APP_VERSION,
+    });
+    openA2UISurface({
+      key: 'workspace-tutorials',
+      definitionId: 'workspace-tutorials',
+      title: 'Tutorials & Guides',
+      subtitle: 'Reviewed task recipes',
+      category: 'workspace',
+      accent: 'cyan',
+      size: settings.a2ui?.defaultSize ?? 'standard',
+      placement: 'center',
+      source: `workspace:tutorials:${source}`,
+      content: (
+        <A2UITutorials
+          source={source}
+          onOpenAgent={agent => {
+            closeA2UISurface('workspace-tutorials');
+            handleAgentChange(agent);
+          }}
+        />
+      ),
+    });
+  }, [handleAgentChange, settings.a2ui?.defaultSize]);
+
   // If Roading is disabled while active (or a saved session restores it), move
   // the workspace to Civil Drafter instead of leaving an experimental road
   // agent in control.
@@ -23879,12 +27979,13 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     if (normalizedModel === activeModel) return;
     if (!confirmFableSelection(normalizedModel)) return;
     setActiveModel(normalizedModel);
-    handleReset();
+    handleReset({ preserveProjection: true });
   }, [activeModel, confirmFableSelection, handleReset]);
 
-  // Normal uses the Auto fast/Hydrogen routing. High Thinking pins every agent
-  // to the configured high-reasoning model (Carbon by default). Clear legacy
-  // per-agent overrides so the command-bar choice applies globally.
+  // Normal uses Auto routing (Flash Lite for light work, Helium for LSAI,
+  // Neon for the other complex agents). High Thinking pins every agent to the
+  // configured high-reasoning model (Neon by default). Clear legacy per-agent
+  // overrides so the command-bar choice applies globally.
   const handleModelModeSelect = useCallback((mode: 'normal' | 'high') => {
     if (mode === 'high' && !confirmFableSelection(autoHighThinkingModel)) return;
     setAgentModelOverrides(prev => (Object.keys(prev).length > 0 ? {} : prev));
@@ -23942,6 +28043,35 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     handleAgentChange(AgentType.DEED_READER);
   }, [handleAgentChange, setShowWelcome, setWelcomeInitialMode]);
 
+  // Raw Replay reads a field record deterministically and never calls inference,
+  // so it enters through the no-signature trial-terms shortcut instead of the
+  // full TOS signature gate Business CAD uses.
+  const handleOpenRawReplay = useCallback(() => {
+    setFreeCadBlockNotice(null);
+    if (hasLegalSignature) {
+      handleAgentChange(AgentType.RAW_REPLAY);
+      return;
+    }
+    if (!hasAcceptedTrialTerms()) {
+      pendingFreeCadActionRef.current = { kind: 'agent', agent: AgentType.RAW_REPLAY };
+      setShowFreeCadTrialGate(true);
+      return;
+    }
+    writeCadEntryMode('free');
+    setCadEntryMode('free');
+    handleAgentChange(AgentType.RAW_REPLAY);
+  }, [handleAgentChange, hasLegalSignature]);
+
+  // raw-replay.landsurv.ai links here with ?launch=raw-replay so the public
+  // "Open Raw Replay" CTA lands in the workspace instead of the welcome
+  // screen. Consume the one-shot flag before paint; the trial-terms gate still
+  // applies to devices that have not accepted it yet.
+  useLayoutEffect(() => {
+    if (!consumeRawReplayLaunch()) return;
+    setShowWelcome(false);
+    handleOpenRawReplay();
+  }, [handleOpenRawReplay, setShowWelcome]);
+
   const handleOpenDeedUpload = useCallback(() => {
     if (isFreeCadActive) {
       openFreeDeedUpload();
@@ -23963,6 +28093,21 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     openFreeDeedUpload();
   }, [hasLegalSignature, isFreeCadActive, openFreeDeedUpload, setShowWelcome, setWelcomeInitialMode]);
 
+  const runWithHomeGate = useCallback((action: () => void) => {
+    if (hasLegalSignature || hasSignedLegalAgreement()) {
+      action();
+      return;
+    }
+    if (readCadEntryMode() === 'free' || hasAcceptedTrialTerms()) {
+      writeCadEntryMode('free');
+      setCadEntryMode('free');
+      action();
+      return;
+    }
+    pendingFreeCadActionRef.current = { kind: 'callback', run: action };
+    setShowFreeCadTrialGate(true);
+  }, [hasLegalSignature]);
+
   const handleFreeCadTrialGateAccepted = useCallback(async (record: TrialAcceptanceRecord) => {
     await acceptTrialTerms(record);
     writeCadEntryMode('free');
@@ -23978,11 +28123,47 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       return;
     }
 
+    if (pending?.kind === 'callback') {
+      pending.run();
+      return;
+    }
+
     startFreeCadWorkspace();
     if (pending?.kind === 'agent') {
       handleAgentChange(pending.agent);
     }
   }, [handleAgentChange, openFreeDeedUpload, startFreeCadWorkspace]);
+
+  /**
+   * Welcome → Tutorials & Guides. The reader is a workspace surface, so the
+   * homepage should not stay behind it: enter the CAD workspace first, using
+   * the normal agent-entry gate for unsigned devices, then open the reader.
+   */
+  const handleOpenTutorialsFromWelcome = useCallback((source: TutorialOpenSource) => {
+    handleCloseWelcome();
+    if (!isInitialScreen) {
+      openTutorialsSurface(source);
+      return;
+    }
+    runWithHomeGate(() => {
+      if (hasLegalSignature) {
+        handleAgentChange(AgentType.LSVZ_AGENT);
+      } else {
+        // Free CAD entry restores the local trial draft and initializes the
+        // workspace without touching the signed Business path.
+        startFreeCadWorkspace();
+      }
+      openTutorialsSurface(source);
+    });
+  }, [
+    handleAgentChange,
+    handleCloseWelcome,
+    hasLegalSignature,
+    isInitialScreen,
+    openTutorialsSurface,
+    runWithHomeGate,
+    startFreeCadWorkspace,
+  ]);
 
   const handleClearCanvas = useCallback(() => {
     logActionToFieldbook('Cleared canvas view by hiding all elements.');
@@ -24086,6 +28267,17 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     });
   }, [logActionToFieldbook]);
 
+  const maybeOfferPointEfficiencyMode = useCallback((addedCount: number) => {
+    if (settings.pointEfficiencyMode === true) return;
+    if (pointEfficiencyPromptShownRef.current) return;
+    const total = pointLists.reduce((sum, list) => sum + list.points.length, 0) + addedCount;
+    if (total <= 1000) return;
+    pointEfficiencyPromptShownRef.current = true;
+    // Quick Thought is the offer's only home. The detailed card opens from its
+    // Pop out action, so the canvas is never covered unless the user asks.
+    setPointEfficiencyPrompt({ pointCount: total, threshold: 1000 });
+  }, [settings.pointEfficiencyMode, pointLists]);
+
   const handlePointsUploaded = useCallback((newPoints: SurveyPoint[], fileName: string) => {
     const { accepted, skipped } = dedupeIncomingPoints(newPoints, pointLists.flatMap(l => l.points));
     if (accepted.length === 0) {
@@ -24114,6 +28306,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
         newLists[workingListIndex] = { ...newLists[workingListIndex], points: [...newLists[workingListIndex].points, ...accepted] };
         return newLists;
     });
+    maybeOfferPointEfficiencyMode(accepted.length);
     const summaryLabel = `${fileName} (${accepted.length} pts)`;
     const confirmMsg: ChatMessage = {
       role: MessageRole.MODEL,
@@ -24135,7 +28328,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       message: `${accepted.length.toLocaleString()} point${accepted.length === 1 ? '' : 's'} from "${fileName}" are now on the canvas.`,
     });
     setTimeout(() => canvas2dRef.current?.zoomExtents(), 100);
-  }, [logActionToFieldbook, showView, activeAgent, getSetHistoryForAgent, setPointEditorChatHistory, canvas2dRef, addNotification, pointLists, beginTimelineImport]);
+  }, [logActionToFieldbook, showView, activeAgent, getSetHistoryForAgent, setPointEditorChatHistory, canvas2dRef, addNotification, pointLists, beginTimelineImport, maybeOfferPointEfficiencyMode]);
 
   // Handler to start Point Editor with an empty session (no file upload)
   const handlePointEditorSessionStart = useCallback(() => {
@@ -24216,6 +28409,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       return [...prevLists, newList];
     });
     
+    maybeOfferPointEfficiencyMode(accepted.length);
     showView('canvas');
     setIsChatPanelVisible(false);
     addNotification({
@@ -24224,7 +28418,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       title: 'Point list imported',
       message: `${accepted.length.toLocaleString()} point${accepted.length === 1 ? '' : 's'} from "${fileName}" were added as a new point list.`,
     });
-  }, [logActionToFieldbook, showView, addNotification, pointLists, beginTimelineImport]);
+  }, [logActionToFieldbook, showView, addNotification, pointLists, beginTimelineImport, maybeOfferPointEfficiencyMode]);
 
   // Handler for importing points from Civil 3D
   const handleImportPointsFromC3D = useCallback((importedPoints: SurveyPoint[], sourceListName: string) => {
@@ -24629,7 +28823,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       const hasMissing = workingCalls.some(c => c.isCurve
         ? !(c.curveRadius && c.arcLength)
         : !(c.bearing && c.distance));
-      if (hasMissing) {
+      if (hasMissing && 'reason' in solve) {
         setError(`Closure solver: ${solve.reason}`);
         return;
       }
@@ -24743,7 +28937,6 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
   const handleInvestigateClosure = useCallback(async (fileId: string) => {
     if (isFreeTierTimeLocked) {
       setIsLockDismissed(false);
-      setShowHostCostReminder(true);
       return;
     }
     const targetFile = boundaryFiles.find(f => f.id === fileId);
@@ -24924,8 +29117,23 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
   }, [logActionToFieldbook]);
 
   const handleUpdateHatch = useCallback((hatchId: string, patch: Partial<CanvasHatch>) => {
+    const hatch = hatches.find(candidate => candidate.id === hatchId);
+    if (hatch?.calcId) {
+      // Calc hatches are a projection of their Calc; route paint edits to the
+      // owner so every area restyles together instead of one hatch at a time.
+      const calc = calcStore.getSnapshot().calcs.find(candidate => candidate.id === hatch.calcId);
+      if (!calc) return;
+      const calcPatch = calcHatchStylePatch(patch, calc);
+      if (calcPatch) {
+        canvasHistory.setCoalesceKey('calc-edit');
+        window.setTimeout(() => canvasHistory.setCoalesceKey(null), 50);
+        calcStore.updateCalc(calc.id, calcPatch);
+      }
+      if (patch.hidden !== undefined) calcStore.setVisible(calc.id, !patch.hidden);
+      return;
+    }
     setHatches(prev => prev.map(h => h.id === hatchId ? { ...h, ...patch } : h));
-  }, []);
+  }, [hatches, canvasHistory]);
 
   const handleDeleteHatch = useCallback((hatchId: string) => {
     setHatches(prev => prev.filter(h => h.id !== hatchId));
@@ -25177,6 +29385,16 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     setIsBoundaryEditorButtonPulsing(true);
     logActionToFieldbook(`Converted ${calls.length} line(s) to boundary file "${name}".`);
   }, [pointMap, setBoundaryFiles, setIsBoundaryEditorVisible, setIsBoundaryEditorButtonPulsing, logActionToFieldbook]);
+
+  /** Turn a selected canvas polyline into one managed inclusion boundary. */
+  const handleConvertSelectionToInclusion = useCallback((selectedLines: SurveyLine[]) => {
+    if (selectedLines.length === 0) return;
+    const polylineId = createInclusionPolylineId();
+    setLines(prev => convertSelectedLinesToInclusion(prev, selectedLines, polylineId));
+    logActionToFieldbook(
+      `Converted ${selectedLines.length} line(s) to a real inclusion boundary.`,
+    );
+  }, [logActionToFieldbook]);
 
   /**
    * Convert the active shrinkwrap hull into a BoundaryFile (the same object the
@@ -25673,6 +29891,11 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     }
   }, []);
 
+  /** Persist the per-tract canvas bearing-label mode (deed / rotated / both). */
+  const handleBoundaryBearingLabelModeChange = useCallback((id: string, mode: BoundaryBearingLabelMode) => {
+    setBoundaryFiles(prev => prev.map(f => f.id === id ? { ...f, bearingLabelMode: mode } : f));
+  }, []);
+
   /**
    * v26.05.22.1 � Update the POB for a boundary file. Two independent levers:
    *   � `pointNumber`: rename the first call's `from` (and propagate the
@@ -25892,7 +30115,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     try { cadManagerContext.ensureDefaultBoundaryCodes(); } catch { /* non-fatal */ }
     const deedResolution = cadManagerContext.resolveCode('DEED');
     const lineLayer = deedResolution?.lineLayer || 'L-DEED-BOUNDARY';
-    const pointLayer = deedResolution?.pointLayer || 'V-NODE';
+    const pointLayer = deedResolution?.layer || 'V-NODE';
     const lineType = deedResolution?.lineType || 'CONTINUOUS';
 
     // March the traverse forward, generating one new SurveyPoint at every
@@ -26410,16 +30633,90 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     rasterUnderlayWorkflowStarted,
   ]);
 
+  const dismissPointEfficiencyOffer = useCallback(() => {
+    const key = `${AgentType.POINT_EDITOR}:point-efficiency-prompt`;
+    setPointEfficiencyPrompt(null);
+    setStandaloneA2UIMessage(current =>
+      current?.a2ui?.kind === 'point-efficiency-prompt' ? null : current,
+    );
+    setDockedA2UIKey(current => (current === key ? null : current));
+    setDockedA2UIFallback(current =>
+      current?.a2ui?.kind === 'point-efficiency-prompt' ? null : current,
+    );
+    setFloatingA2UIKey(current => (current === key ? null : current));
+    setFloatingA2UIFallback(current =>
+      current?.a2ui?.kind === 'point-efficiency-prompt' ? null : current,
+    );
+  }, []);
+
+  const enablePointEfficiency = useCallback(() => {
+    setSettings(prev => ({ ...prev, pointEfficiencyMode: true }));
+    dismissPointEfficiencyOffer();
+  }, [dismissPointEfficiencyOffer, setSettings]);
+
+  /** Raise the full Point Efficiency card from the Quick Thought offer. */
+  const openPointEfficiencySurface = useCallback(() => {
+    if (!pointEfficiencyPrompt) return;
+    openStandaloneA2UISurface({
+      role: MessageRole.MODEL,
+      text: `You loaded ${pointEfficiencyPrompt.pointCount.toLocaleString()} points. Point Efficiency Mode can keep the canvas responsive while zoomed out.`,
+      a2ui: {
+        kind: 'point-efficiency-prompt',
+        agent: AgentType.POINT_EDITOR,
+        widgetType: 'point-efficiency-prompt',
+        status: 'prompting',
+        pointEfficiencyPrompt,
+      },
+    }, 'floating');
+  }, [openStandaloneA2UISurface, pointEfficiencyPrompt]);
+
+  const pointEfficiencyThought = useMemo<WorkflowQuickThoughtNotice | undefined>(() => {
+    if (!pointEfficiencyPrompt) return undefined;
+    const count = pointEfficiencyPrompt.pointCount.toLocaleString();
+    return {
+      key: `point-efficiency:${pointEfficiencyPrompt.pointCount}`,
+      title: 'Point Efficiency',
+      surface: 'point-efficiency',
+      attention: 'active',
+      progressLabel: 'LARGE CLOUD',
+      summary: `Large point cloud loaded — ${count} points. Point Efficiency Mode collapses crowded points into screen-space dots so pan and zoom stay responsive. Full detail returns as you zoom in.`,
+      steps: [
+        { id: 'loaded', label: `${count} points loaded`, status: 'complete' },
+        { id: 'render-mode', label: 'Choose how to render the cloud', status: 'current' },
+      ],
+      actionLabel: 'Enable now',
+      onAction: enablePointEfficiency,
+      actionAppearance: 'black-hole',
+      actions: [
+        {
+          label: 'Pop out',
+          testId: 'point-efficiency-pop-out',
+          onClick: openPointEfficiencySurface,
+        },
+      ],
+      onDismiss: dismissPointEfficiencyOffer,
+    };
+  }, [
+    dismissPointEfficiencyOffer,
+    enablePointEfficiency,
+    openPointEfficiencySurface,
+    pointEfficiencyPrompt,
+  ]);
+
+  // Any path that turns the mode on (Quick Thought, the floating card, Settings)
+  // retires the offer immediately.
+  useEffect(() => {
+    if (settings.pointEfficiencyMode === true && pointEfficiencyPrompt) {
+      setPointEfficiencyPrompt(null);
+    }
+  }, [pointEfficiencyPrompt, settings.pointEfficiencyMode]);
+
   const gimbalVisionThought = useMemo<WorkflowQuickThoughtNotice | undefined>(() => {
-    if (activeAgent !== AgentType.CIVIL_DRAFTER || !showVisionHUD) return undefined;
-    const hasSomethingToShow = Boolean(settings.debugGimbalHud)
-      || synthesisQa?.status === 'corrected'
-      || (roadTakeReview?.featuresAudited ?? 0) > 0
-      || isGimbalInspecting
-      || (gimbalDraftSurvey?.frames.length ?? 0) > 0
-      || Boolean(roadAcceptance)
-      || (civilDrafterVisionSurvey?.frames.length ?? 0) > 0;
-    if (!hasSomethingToShow) return undefined;
+    if (activeAgent !== AgentType.CIVIL_DRAFTER) return undefined;
+    // The quick thought is the persistent home for the on-demand Refine pass
+    // and AI Redraft actions, so it must exist before any frame is captured.
+    // The debug toggle can force it back after the user dismissed it.
+    if (!showVisionHUD && !settings.debugGimbalHud) return undefined;
 
     const frameCount = (civilDrafterVisionSurvey?.frames.length ?? 0) + (gimbalDraftSurvey?.frames.length ?? 0);
     const attention: WorkflowQuickThoughtNotice['attention'] = isVisionScanning || isGimbalInspecting
@@ -26428,31 +30725,41 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
         ? 'complete'
         : 'active';
     const summary = isVisionScanning
-      ? 'Surveyors Eye is capturing the visual survey. Open the A2UI panel to watch the frames land.'
+      ? 'Visual QA is capturing the visual survey. Open the panel to watch the frames land.'
       : isGimbalInspecting
-        ? 'Surveyors Eye is inspecting the drafted road. Open the A2UI panel to review pass-2 frames and gates.'
-        : `${frameCount} Surveyors Eye frame${frameCount === 1 ? '' : 's'} and the road evidence are ready in the A2UI panel.`;
+        ? 'Visual QA is inspecting the drafted road. Open the panel to review pass-2 frames and gates.'
+        : frameCount > 0
+          ? `${frameCount} visual QA frame${frameCount === 1 ? '' : 's'} and the road evidence are ready in the panel.`
+          : 'Visual QA is idle. Use Refine to mark up the plan and explain what looks wrong.';
     const key = `gimbal:${isVisionScanning ? 'scan' : isGimbalInspecting ? 'inspect' : 'ready'}:${frameCount}:${roadAcceptance?.verdict.score ?? ''}`;
-    const hasGeneration =
-      isVisionScanning ||
-      isGimbalInspecting ||
-      frameCount > 0 ||
-      Boolean(roadAcceptance);
     return {
       key,
-      title: 'Surveyors Eye',
+      title: 'Visual QA',
       ownerAgent: AgentType.CIVIL_DRAFTER,
-      surface: hasGeneration ? 'surveyors-eye' : undefined,
+      surface: 'visual-qa',
       attention,
-      progressLabel: isVisionScanning ? 'SCANNING' : isGimbalInspecting ? 'PASS 2' : `${frameCount} FRAMES`,
+      progressLabel: isVisionScanning ? 'SCANNING' : isGimbalInspecting ? 'PASS 2' : frameCount > 0 ? `${frameCount} FRAMES` : 'ON DEMAND',
       summary,
       steps: [
         { id: 'survey', label: 'Visual survey frames', status: frameCount > 0 ? 'complete' : isVisionScanning ? 'current' : 'pending' },
         { id: 'inspection', label: 'Road model + pass-2 inspection', status: gimbalDraftSurvey ? 'complete' : isGimbalInspecting ? 'current' : 'pending' },
         { id: 'acceptance', label: 'Road acceptance gates', status: roadAcceptance ? 'complete' : 'pending' },
       ],
-      actionLabel: 'Open Surveyors Eye',
+      actionLabel: 'Open panel',
+      actionAppearance: 'black-hole',
       onAction: openGimbalVisionSurface,
+      // Refine and Redraft are consolidated into the single master input: the
+      // action arms the markup pen and hands focus to the Quick Thought note.
+      actions: [
+        {
+          label: 'Refine',
+          testId: 'workflow-visual-qa-refine',
+          onClick: () => {
+            markupPenStore.arm();
+            setMarkupFocusSignal(signal => signal + 1);
+          },
+        },
+      ],
       onDismiss: () => setShowVisionHUD(false),
     };
   }, [
@@ -26463,10 +30770,8 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     isVisionScanning,
     openGimbalVisionSurface,
     roadAcceptance,
-    roadTakeReview?.featuresAudited,
     settings.debugGimbalHud,
     showVisionHUD,
-    synthesisQa?.status,
   ]);
 
   /** Duplicate check shared by the A2UI point-entry surface and CACP numbering. */
@@ -26638,6 +30943,37 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
   
   const handleUpdatePoint = useCallback((updatedPoint: SurveyPoint) => {
       setPointLists(prev => updatePointInLists(updatedPoint, prev));
+      // Keep cached line endpoints in step with the edited point. The canvas
+      // already resolves point references first; this prevents every
+      // fromPt-first consumer (clipping, exports, contamination checks) from
+      // retaining the point's old coordinates.
+      setLines(prev => {
+        let changed = false;
+        const next = prev.map(line => {
+          const fromMatches = line.from === updatedPoint.pointNumber;
+          const toMatches = line.to === updatedPoint.pointNumber;
+          if (!fromMatches && !toMatches) return line;
+          changed = true;
+          return {
+            ...line,
+            ...(fromMatches ? {
+              fromPt: {
+                x: updatedPoint.easting,
+                y: updatedPoint.northing,
+                z: updatedPoint.elevation ?? 0,
+              },
+            } : {}),
+            ...(toMatches ? {
+              toPt: {
+                x: updatedPoint.easting,
+                y: updatedPoint.northing,
+                z: updatedPoint.elevation ?? 0,
+              },
+            } : {}),
+          };
+        });
+        return changed ? next : prev;
+      });
   }, []);
   
   const handleDeletePoint = useCallback((pointNumber: string) => {
@@ -26725,7 +31061,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     try {
       const epsg = settings.projection?.epsg;
       if (!epsg) return null;
-      const [easting, northing] = proj4('EPSG:4326', `EPSG:${epsg}`, [lon, lat]);
+      const [easting, northing] = proj4('EPSG:4326', projectionProj4Key(epsg), [lon, lat]);
       return { northing, easting };
     } catch {
       return null;
@@ -27162,8 +31498,25 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       setTimeout(() => setError(null), 3000);
       return;
     }
-    setIsDxfExportModalOpen(true);
-  }, [points, visibleLines, visibleCenterlines, contourLabels]);
+    openExportDialog({ format: 'dxf', source: 'toolbar' });
+  }, [points, visibleLines, visibleCenterlines, contourLabels, openExportDialog]);
+
+  const handleOpenBoundaryExport = useCallback((format: 'dxf' | 'landxml') => {
+    openExportDialog({
+      format,
+      source: 'boundary-agent',
+      preselect: { boundaryIds: boundaryFiles.map(file => file.id) },
+    });
+  }, [boundaryFiles, openExportDialog]);
+
+  const handleOpenCenterlineExport = useCallback(() => {
+    const active = centerlines[0];
+    openExportDialog({
+      format: 'landxml',
+      source: 'stationing',
+      ...(active ? { preselect: { centerlineIds: [active.id] } } : {}),
+    });
+  }, [centerlines, openExportDialog]);
 
   const handleExportDxf = useCallback(async (options: DxfExportOptions) => {
     if (points.length === 0 && visibleLines.length === 0 && visibleCenterlines.length === 0 && contourLabels.length === 0) {
@@ -27218,6 +31571,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
             hatches,
             cadManagerState.standard?.hatches ?? [],
             agentAnnotMode,
+            areaLabels,
         );
         const blob = new Blob([dxfContent], { type: 'application/dxf;charset=utf-8' });
         if (targetHandle) {
@@ -27232,13 +31586,520 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                 autoDismissMs: 10000,
             });
         }
+
+        // Guard: a curve whose radius/arc length cannot produce an arc is
+        // written as a straight chord. Say so instead of silently shipping a
+        // drawing whose curves changed shape.
+        const unresolvedCurves = options.includeLines ? collectDxfCurveIssues(visibleLines, points) : [];
+        if (unresolvedCurves.length > 0) {
+            const shown = unresolvedCurves.slice(0, 3).map(issue => `${issue.from}-${issue.to}`).join(', ');
+            const extra = unresolvedCurves.length > 3 ? ` (+${unresolvedCurves.length - 3} more)` : '';
+            addNotification({
+                kind: 'file-export',
+                severity: 'warning',
+                title: 'Some curves exported as straight chords',
+                message: `${unresolvedCurves.length} curve${unresolvedCurves.length === 1 ? '' : 's'} could not be resolved to an arc and were written as straight lines: ${shown}${extra}. Check the radius, arc length and direction on those calls.`,
+                autoDismissMs: 15000,
+            });
+        }
     } catch (err) {
         const errorMessage = err instanceof Error ? err.message : 'An unknown error occurred during DXF generation.';
         setError(`DXF Export Error: ${errorMessage}`);
     }
     setIsDxfExportModalOpen(false);
-  }, [points, visibleLines, visibleCenterlines, settings, customSymbols, contourLabels, parcelLabels, parcelLabelFormatter, parcelCadTextStyles, annotationCategories, dimensions, hatches, cadManagerState.standard?.hatches, agentAnnotMode, pointStudioState, pointLists, addNotification]);
+  }, [points, visibleLines, visibleCenterlines, settings, customSymbols, contourLabels, parcelLabels, parcelLabelFormatter, parcelCadTextStyles, annotationCategories, dimensions, hatches, cadManagerState.standard?.hatches, agentAnnotMode, areaLabels, pointStudioState, pointLists, addNotification]);
 
+
+  // ── Shared CAD / Open Standards export (Phase 1A) ─────────────────────────
+  const exportProjectionInfo = useMemo(() => {
+    const proj = settings.projection;
+    const hasProjection = Boolean(proj && (proj.epsg != null || (proj.state && proj.zoneName)));
+    const label = hasProjection
+      ? [proj?.state, proj?.zoneName].filter(Boolean).join(' ') || 'Project coordinate system'
+      : '';
+    return { hasProjection, label, epsg: hasProjection && proj?.epsg != null ? proj.epsg : undefined };
+  }, [settings.projection]);
+
+  const exportContentGroups = useMemo<ExportContentGroups>(() => ({
+    pointLists: pointLists.map(list => ({
+      id: list.id,
+      name: list.name,
+      countLabel: `${list.points.length} pts`,
+      visible: list.isVisible !== false,
+    })),
+    boundaries: boundaryFiles.map(file => ({
+      id: file.id,
+      name: file.name,
+      countLabel: `${file.calls?.length ?? 0} calls`,
+      visible: !file.hidden,
+    })),
+    centerlines: centerlines.map(cl => ({
+      id: cl.id,
+      name: cl.name || 'Centerline',
+      countLabel: `${cl.pis.length} PIs`,
+      visible: centerlinesVisible !== false,
+    })),
+    surfaces: tinSurfaces.map(tin => ({
+      id: tin.id,
+      name: tin.name,
+      countLabel: `${tin.triangles.length} tri`,
+      visible: !tin.hidden,
+    })),
+  }), [pointLists, boundaryFiles, centerlines, centerlinesVisible, tinSurfaces]);
+
+  const pennDotDialogConfig = useMemo<ExportDialogPennDotConfig | undefined>(() => {
+    const standard = cadManagerState.standard;
+    if (!standard || !isPennDotStandard(standard)) return undefined;
+    const entities: ExportDialogPennDotConfig['entities'] = [];
+    for (const list of pointLists) {
+      for (const point of list.points) {
+        entities.push({
+          id: point.pointNumber,
+          group: 'pointLists',
+          itemId: list.id,
+          code: point.featureCode || point.description || '',
+          layer: point.layer,
+        });
+      }
+    }
+    for (const file of boundaryFiles) {
+      const drawnIds = new Set(file.drawnLineIds ?? []);
+      const fileLines = lines.filter(line => (line.id != null && drawnIds.has(line.id)) || line.polylineId === file.id);
+      if (fileLines.length > 0) {
+        for (const line of fileLines) {
+          entities.push({
+            id: line.id ?? `${file.id}-${entities.length}`,
+            group: 'boundaries',
+            itemId: file.id,
+            code: line.featureCode || line.layer || '',
+            layer: line.layer,
+          });
+        }
+      } else {
+        for (const call of file.calls ?? []) {
+          entities.push({
+            id: call.id,
+            group: 'boundaries',
+            itemId: file.id,
+            code: '',
+            layer: 'BOUNDARY',
+          });
+        }
+      }
+    }
+    return { standard, entities };
+  }, [boundaryFiles, cadManagerState.standard, lines, pointLists]);
+
+  const exportWarnings = useMemo<ExportDialogWarning[]>(() => {
+    const warnings: ExportDialogWarning[] = [];
+    const missingElevation = points.filter(p => p.elevation === undefined || !Number.isFinite(p.elevation)).length;
+    if (missingElevation > 0) {
+      warnings.push({ code: 'point_without_elevation', message: 'Points without elevation are exported with elevation 0.', count: missingElevation });
+    }
+    const curveIssues = collectDxfCurveIssues(visibleLines, points).length;
+    if (curveIssues > 0) {
+      warnings.push({ code: 'dxf_curve_chord', message: 'Curves that cannot be resolved to an arc are written as straight chords in DXF.', count: curveIssues });
+    }
+    return warnings;
+  }, [points, visibleLines]);
+
+  const saveExportBlob = useCallback(async (blob: Blob, fileName: string, kind: 'dxf' | 'xml'): Promise<boolean> => {
+    let targetHandle: NativeSaveFileHandle | null = null;
+    try {
+      const picked = await pickSaveFileHandle(fileName, kind);
+      if (picked.status === 'canceled') {
+        closeExportDialog();
+        return false;
+      }
+      if (picked.status === 'picked') targetHandle = picked.handle;
+    } catch (err) {
+      throw new Error(err instanceof Error ? err.message : 'Could not open the save dialog.');
+    }
+    if (targetHandle) {
+      await writeBlobToFileHandle(targetHandle, blob);
+    } else {
+      triggerDownload(blob, fileName);
+      addNotification({
+        kind: 'file-export',
+        severity: 'info',
+        title: `${kind === 'xml' ? 'LandXML' : 'DXF'} saved to Downloads`,
+        message: `${fileName} went to your browser's Downloads folder because this browser could not open the save dialog.`,
+        autoDismissMs: 10000,
+      });
+    }
+    return true;
+  }, [closeExportDialog, addNotification]);
+
+  const handleOpenStandardsExport = useCallback(async (submission: ExportDialogSubmission): Promise<ExportResultSummary | void> => {
+    const { format, fileName, selection, ack, dxfOptions: submittedDxfOptions } = submission;
+    const standard = cadManagerState.standard ?? null;
+    const pennDotActive = isPennDotStandard(standard);
+    const selectedPointLists = pointLists.filter(list => selection.pointListIds.includes(list.id));
+    const selectedPoints = selectedPointLists.flatMap(list => list.points);
+    const selectedCenterlines = centerlines.filter(cl => selection.centerlineIds.includes(cl.id));
+    const selectedBoundaries = boundaryFiles.filter(file => selection.boundaryIds.includes(file.id));
+    const selectedSurfaces = tinSurfaces.filter(tin => selection.surfaceIds.includes(tin.id));
+
+    if (format === 'dxf') {
+      const includePoints = submittedDxfOptions.includePoints && selection.pointListIds.length > 0;
+      const includeLines = submittedDxfOptions.includeLines && selection.boundaryIds.length > 0;
+      const includeCenterlines = submittedDxfOptions.includeCenterlines && selection.centerlineIds.length > 0;
+      if (!includePoints && !includeLines && !includeCenterlines) {
+        throw new Error('The selected content has no DXF geometry. Select points, lines or centerlines.');
+      }
+      const dxfLines = includeLines ? visibleLines : [];
+      const projectionLabel = exportProjectionInfo.hasProjection
+        ? `${exportProjectionInfo.label}${exportProjectionInfo.epsg != null ? ` (EPSG:${exportProjectionInfo.epsg})` : ''}`
+        : undefined;
+      const options: DxfExportOptions = {
+        ...submittedDxfOptions,
+        ack,
+        includePoints,
+        includeLines,
+        includeCenterlines,
+        ...(pennDotActive && standard ? { pennDot: { standard, aliases: submission.pennDotAliases } } : {}),
+        ...(jobInfo?.jobName ? { projectName: jobInfo.jobName } : {}),
+        ...(projectionLabel ? { projectionLabel } : {}),
+      };
+      if (options.includePointStyleNames) {
+        const resolver = createPointStyleResolver(pointStudioState);
+        const listIdByPointNumber = new Map<string, string>();
+        for (const list of selectedPointLists) {
+          for (const p of list.points) listIdByPointNumber.set(p.pointNumber, list.id);
+        }
+        const styleNameById = new Map(pointStudioState.styles.map(style => [style.id, style.name]));
+        const pointStyleNames: Record<string, string> = {};
+        for (const p of selectedPoints) {
+          const resolved = resolver.resolve(p, listIdByPointNumber.get(p.pointNumber));
+          pointStyleNames[p.pointNumber] = styleNameById.get(resolved.styleId) ?? resolved.styleId;
+        }
+        options.pointStyleNames = pointStyleNames;
+      }
+      const dxfContent = generateDxf(
+        selectedPoints,
+        dxfLines,
+        contourLabels,
+        includeCenterlines ? selectedCenterlines : [],
+        options,
+        settings,
+        customSymbols,
+        parcelLabels,
+        parcelLabelFormatter,
+        parcelCadTextStyles,
+        annotationCategories,
+        dimensions,
+        hatches,
+        cadManagerState.standard?.hatches ?? [],
+        agentAnnotMode,
+        areaLabels,
+      );
+      const saved = await saveExportBlob(new Blob([dxfContent], { type: 'application/dxf;charset=utf-8' }), fileName, 'dxf');
+      if (!saved) return;
+      const unresolvedCurves = includeLines ? collectDxfCurveIssues(dxfLines, selectedPoints) : [];
+      const warnings: ExportDialogWarning[] = [];
+      if (includePoints) {
+        const noElev = selectedPoints.filter(p => p.elevation === undefined || !Number.isFinite(p.elevation)).length;
+        if (noElev > 0) warnings.push({ code: 'point_without_elevation', message: 'Points without elevation were exported as 0.', count: noElev });
+      }
+      if (unresolvedCurves.length > 0) {
+        warnings.push({ code: 'dxf_curve_chord', message: 'Curves that could not be resolved to an arc were written as straight lines.', count: unresolvedCurves.length });
+        const shown = unresolvedCurves.slice(0, 3).map(issue => `${issue.from}-${issue.to}`).join(', ');
+        const extra = unresolvedCurves.length > 3 ? ` (+${unresolvedCurves.length - 3} more)` : '';
+        addNotification({
+          kind: 'file-export',
+          severity: 'warning',
+          title: 'Some curves exported as straight chords',
+          message: `${unresolvedCurves.length} curve${unresolvedCurves.length === 1 ? '' : 's'} could not be resolved to an arc and were written as straight lines: ${shown}${extra}.`,
+          autoDismissMs: 15000,
+        });
+      }
+      const unmappedCodes: ExportResultSummary['unmappedCodes'] = [];
+      if (pennDotActive && standard && (includePoints || includeLines)) {
+        const pennDotEntities: Array<{ id: string; code?: string; layer?: string }> = [];
+        if (includePoints) {
+          pennDotEntities.push(...selectedPoints.map(p => ({ id: p.pointNumber, code: p.featureCode || p.description || '', layer: p.layer })));
+        }
+        if (includeLines) {
+          for (const file of selectedBoundaries) {
+            const drawnIds = new Set(file.drawnLineIds ?? []);
+            const fileLines = lines.filter(line => (line.id != null && drawnIds.has(line.id)) || line.polylineId === file.id);
+            for (const line of fileLines) {
+              pennDotEntities.push({ id: line.id ?? file.id, code: line.featureCode || line.layer || '', layer: line.layer });
+            }
+          }
+        }
+        const report = buildPennDotMappingReport(
+          pennDotEntities,
+          standard,
+          { aliases: submission.pennDotAliases },
+        );
+        const byCode = new Map<string, { code: string; count: number; layers: Set<string> }>();
+        for (const group of report.groups) {
+          const entry = byCode.get(group.code) ?? { code: group.code, count: 0, layers: new Set<string>() };
+          entry.count += group.count;
+          if (group.layer) entry.layers.add(group.layer);
+          byCode.set(group.code, entry);
+        }
+        for (const entry of byCode.values()) {
+          unmappedCodes.push({ code: entry.code, count: entry.count, layers: Array.from(entry.layers) });
+        }
+      }
+      logActionToFieldbook(`Exported ${fileName} (DXF) from the export dialog.`);
+      return {
+        format: 'dxf',
+        fileName,
+        counts: {
+          points: includePoints ? selectedPoints.length : 0,
+          lines: includeLines ? dxfLines.length : 0,
+          boundaries: selection.boundaryIds.length,
+          alignments: includeCenterlines ? selectedCenterlines.length : 0,
+          surfaces: 0,
+          triangles: 0,
+        },
+        warnings,
+        unmappedCodes,
+      };
+    }
+
+    if (!exportProjectionInfo.hasProjection) {
+      throw new Error('No projection is set. Open Projection Settings to choose a coordinate system before exporting LandXML.');
+    }
+    const warnings: ExportDialogWarning[] = [];
+    const cgResult = surveyPointsToCgPoints(selectedPoints);
+    warnings.push(...cgResult.warnings);
+    const alignments: LandXmlAlignment[] = [];
+    for (const cl of selectedCenterlines) {
+      const res = centerlineToLandXmlAlignment(cl);
+      warnings.push(...res.warnings);
+      if (res.alignment) alignments.push(res.alignment);
+    }
+    const parcels: LandXmlParcel[] = [];
+    for (const boundary of selectedBoundaries) {
+      const drawnIds = new Set(boundary.drawnLineIds ?? []);
+      let resolvedLines = lines.filter(line => drawnIds.has(line.id ?? '') || line.polylineId === boundary.id);
+      if (resolvedLines.length === 0) {
+        const fallbackLines: SurveyLine[] = [];
+        for (const call of boundary.calls) {
+          const fromPt = pointMap.get(call.from);
+          const toPt = pointMap.get(call.to);
+          if (!fromPt || !toPt) continue;
+          const line: SurveyLine = {
+            id: call.id,
+            from: call.from,
+            to: call.to,
+            fromPt: { x: fromPt.easting, y: fromPt.northing, z: fromPt.elevation ?? 0 },
+            toPt: { x: toPt.easting, y: toPt.northing, z: toPt.elevation ?? 0 },
+            type: 'parcel',
+            bearing: call.bearing,
+            distance: call.distance,
+          };
+          if (call.isCurve && typeof call.curveRadius === 'number') {
+            line.isCurve = true;
+            line.curveRadius = call.curveRadius;
+            if (call.arcLength !== undefined) line.arcLength = call.arcLength;
+            if (call.chordBearing !== undefined) line.chordBearing = call.chordBearing;
+            if (call.chordDistance !== undefined) line.chordDistance = call.chordDistance;
+            if (call.tangentBearing !== undefined) line.tangentBearing = call.tangentBearing;
+            if (call.curveDirection !== undefined) line.curveDirection = call.curveDirection;
+          }
+          fallbackLines.push(line);
+        }
+        resolvedLines = fallbackLines;
+      }
+      const parcel = surveyLinesToParcel(boundary.name, resolvedLines);
+      if (parcel) parcels.push(parcel);
+      else warnings.push({ code: 'boundary_without_geometry', message: 'Selected boundaries without drawable line geometry were skipped.', count: 1 });
+    }
+    const surfaces = selectedSurfaces.map(tin => tinSurfaceToLandXmlSurface(tin));
+    if (cgResult.points.length === 0 && parcels.length === 0 && alignments.length === 0 && surfaces.length === 0) {
+      throw new Error('The selected content has no LandXML geometry to export.');
+    }
+    const exportedAt = new Date().toISOString();
+    const doc: LandXmlDocument = {
+      metadata: {
+        units: landXmlUnitsForLinearUnit(settings.linearUnits),
+        coordinateSystem: {
+          name: exportProjectionInfo.label,
+          ...(exportProjectionInfo.epsg != null ? { epsgCode: exportProjectionInfo.epsg } : {}),
+        },
+        application: { name: 'LandSurv.ai', version: APP_VERSION, manufacturer: 'LSAI, Inc.' },
+        project: {
+          name: jobInfo?.jobName?.trim() || 'Untitled Project',
+          ...(jobInfo?.jobNo?.trim() ? { jobNumber: jobInfo.jobNo.trim() } : {}),
+        },
+        disclaimer: LANDXML_DISCLAIMER,
+        reviewAck: {
+          acknowledgedAt: ack.acknowledgedAt ?? exportedAt,
+          toolVersion: ack.toolVersion ?? APP_VERSION,
+          fileName,
+          format: 'landxml',
+        },
+        exportedAt,
+      },
+      cgPoints: cgResult.points,
+      parcels,
+      alignments,
+      surfaces,
+    };
+    const built = buildLandXml(doc, { now: new Date(exportedAt), toolVersion: APP_VERSION });
+    warnings.push(...built.warnings);
+    const saved = await saveExportBlob(new Blob([built.xml], { type: 'application/xml;charset=utf-8' }), fileName, 'xml');
+    if (!saved) return;
+    addGeneratedFile({ name: fileName, content: built.xml });
+    logActionToFieldbook(
+      `Exported ${fileName} (LandXML): ${built.counts.cgPoints} points, ${built.counts.parcels} parcels, ${built.counts.alignments} alignments, ${built.counts.surfaces} surfaces.`,
+    );
+    const merged = new Map<string, ExportDialogWarning>();
+    for (const w of warnings) {
+      const existing = merged.get(w.code);
+      if (existing) existing.count += w.count;
+      else merged.set(w.code, { ...w });
+    }
+    return {
+      format: 'landxml',
+      fileName,
+      counts: {
+        points: built.counts.cgPoints,
+        lines: 0,
+        boundaries: built.counts.parcels,
+        alignments: built.counts.alignments,
+        surfaces: built.counts.surfaces,
+        triangles: surfaces.reduce((sum, surface) => sum + surface.faces.length, 0),
+      },
+      warnings: Array.from(merged.values()),
+      unmappedCodes: [],
+    };
+  }, [addGeneratedFile, addNotification, agentAnnotMode, annotationCategories, areaLabels, boundaryFiles, cadManagerState.standard, centerlines, contourLabels, customSymbols, dimensions, exportProjectionInfo, hatches, jobInfo, lines, logActionToFieldbook, parcelCadTextStyles, parcelLabelFormatter, parcelLabels, pointLists, pointMap, pointStudioState, saveExportBlob, settings, tinSurfaces, visibleLines]);
+
+  const handleLandXmlImportConfirm = useCallback((parsed: LandXmlParseResult, fileName: string): LandXmlImportSummary => {
+    const doc = parsed.document;
+    const warnings: LandXmlIssueCount[] = [];
+    if (parsed.stats.skipped > 0) {
+      warnings.push({
+        code: 'parsed_skipped',
+        message: 'Unsupported LandXML elements were skipped.',
+        count: parsed.stats.skipped,
+      });
+    }
+    const existingPointNumbers = points.map(p => p.pointNumber);
+    const existingPointListNames = pointLists.map(list => list.name);
+    const existingBoundaryNames = boundaryFiles.map(file => file.name);
+    const existingCenterlineNames = centerlines.map(cl => cl.name ?? '');
+    const existingSurfaceNames = new Set(tinSurfaces.map(surface => surface.name.toLowerCase()));
+
+    const pointImport = importLandXmlCgPoints(doc.cgPoints, { existingPointNumbers });
+    warnings.push(...pointImport.warnings);
+
+    const parcelImport = importLandXmlParcels(doc.parcels, {
+      existingNames: existingBoundaryNames,
+      existingPointNumbers: [...existingPointNumbers, ...pointImport.points.map(p => p.pointNumber)],
+      sourceFileName: fileName,
+    });
+    warnings.push(...parcelImport.warnings);
+
+    let maxPointNumber = 0;
+    for (const raw of [
+      ...existingPointNumbers,
+      ...pointImport.points.map(p => p.pointNumber),
+      ...parcelImport.points.map(p => p.pointNumber),
+    ]) {
+      const trimmed = raw.trim();
+      if (/^\d+$/.test(trimmed)) maxPointNumber = Math.max(maxPointNumber, parseInt(trimmed, 10));
+    }
+
+    const importedCenterlines: Centerline[] = [];
+    const takenCenterlineNames = [...existingCenterlineNames];
+    for (const alignment of doc.alignments) {
+      const result = landXmlAlignmentToCenterline(alignment, {
+        existingNames: takenCenterlineNames,
+        startPointNumber: maxPointNumber + 1,
+      });
+      warnings.push(...result.warnings);
+      if (result.centerline) {
+        importedCenterlines.push(result.centerline);
+        takenCenterlineNames.push(result.centerline.name);
+        maxPointNumber += result.centerline.pis.length;
+      }
+    }
+
+    const importedSurfaces: TinSurface[] = [];
+    let skippedSurfaces = 0;
+    doc.surfaces.forEach((surface, index) => {
+      const validFaces = surface.faces.filter(([a, b, c]) =>
+        Number.isInteger(a) && Number.isInteger(b) && Number.isInteger(c)
+        && a >= 0 && b >= 0 && c >= 0
+        && a < surface.vertices.length && b < surface.vertices.length && c < surface.vertices.length);
+      if (surface.vertices.length === 0 || validFaces.length === 0) {
+        skippedSurfaces += 1;
+        return;
+      }
+      const baseName = (surface.name ?? '').trim() || `Imported Surface ${index + 1}`;
+      let name = baseName;
+      let n = 1;
+      while (existingSurfaceNames.has(name.toLowerCase())) {
+        n += 1;
+        name = n === 2 ? `${baseName} (imported)` : `${baseName} (imported ${n})`;
+      }
+      existingSurfaceNames.add(name.toLowerCase());
+      importedSurfaces.push(landXmlSurfaceToTinSurface({ ...surface, faces: validFaces }, { name }));
+    });
+    if (skippedSurfaces > 0) {
+      warnings.push({
+        code: 'invalid_surface',
+        message: 'Surfaces without valid vertices or faces were skipped.',
+        count: skippedSurfaces,
+      });
+    }
+
+    const allPoints = [...pointImport.points, ...parcelImport.points];
+    const pointListName = allPoints.length > 0
+      ? suggestLandXmlPointListName(fileName, existingPointListNames)
+      : undefined;
+    const totalImported = allPoints.length
+      + parcelImport.boundaryFiles.length
+      + parcelImport.lines.length
+      + importedCenterlines.length
+      + importedSurfaces.length;
+
+    if (totalImported > 0) {
+      canvasHistory.withLabel(`Import LandXML: ${fileName}`, () => {
+        if (allPoints.length > 0 && pointListName) {
+          const pointListId = `landxml-points-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+          setPointLists(prev => [...prev, {
+            id: pointListId,
+            name: pointListName,
+            points: allPoints,
+            isVisible: true,
+          }]);
+        }
+        if (parcelImport.lines.length > 0) {
+          setLines(prev => [...prev, ...parcelImport.lines]);
+        }
+        if (parcelImport.boundaryFiles.length > 0) {
+          setBoundaryFiles(prev => [...prev, ...parcelImport.boundaryFiles]);
+        }
+        if (importedCenterlines.length > 0) {
+          setCenterlines(prev => [...prev, ...importedCenterlines]);
+        }
+        if (importedSurfaces.length > 0) {
+          setTinSurfaces(prev => [...prev, ...importedSurfaces]);
+        }
+      });
+      logActionToFieldbook(
+        `Imported LandXML ${fileName}: ${allPoints.length} point${allPoints.length === 1 ? '' : 's'}, ${parcelImport.boundaryFiles.length} boundar${parcelImport.boundaryFiles.length === 1 ? 'y' : 'ies'}, ${importedCenterlines.length} alignment${importedCenterlines.length === 1 ? '' : 's'}, ${importedSurfaces.length} surface${importedSurfaces.length === 1 ? '' : 's'}.`,
+      );
+    }
+
+    return {
+      fileName,
+      points: allPoints.length,
+      pointListName,
+      boundaries: parcelImport.boundaryFiles.length,
+      centerlines: importedCenterlines.length,
+      surfaces: importedSurfaces.length,
+      warnings,
+    };
+  }, [boundaryFiles, canvasHistory, centerlines, logActionToFieldbook, pointLists, points, setBoundaryFiles, setCenterlines, setLines, setPointLists, setTinSurfaces, tinSurfaces]);
 
    const handleExportPoints = useCallback((format: 'csv' | 'txt_comma' | 'txt_space') => {
     if (points.length === 0) return;
@@ -27274,12 +32135,12 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
   // If you add any new piece of state that needs to be saved between sessions (e.g., a new type of data),
   // you MUST add it to the `sessionState` object here and update the `SessionState` interface in `types.ts`.
   const handleOpenSaveSessionModal = useCallback(() => {
-    if (!isSessionActive) return;
+    if (!hasSessionProjectData) return;
     setIsSessionSaveModalOpen(true);
-  }, [isSessionActive]);
+  }, [hasSessionProjectData]);
 
   const handleSaveSession = useCallback(async (saveOptions?: SessionSaveOptions): Promise<boolean> => {
-    if (!isSessionActive) return false;
+    if (!hasSessionProjectData) return false;
 
     const savedAt = new Date().toISOString();
     // The Save dialog freezes its preview timestamp when it opens so the name
@@ -27336,6 +32197,8 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
             includeAuthorInName: Boolean(saveOptions?.includeAuthorInName),
         },
         settings,
+        sceneContext: rawReplaySceneContext ?? null,
+        sceneEnvironment: rawReplaySceneEnvironment,
         rawFile,
         deedFile,
         planFiles,
@@ -27354,6 +32217,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
         deedBatchJob: deedBatchJob ?? undefined,
         dimensions,
         hatches: hatches.length > 0 ? hatches : undefined,
+        calcObjects: calcStore.getSnapshot().calcs.length > 0 ? calcStore.getSnapshot().calcs : undefined,
         rasterUnderlays: rasterUnderlays.length > 0 ? rasterUnderlays : undefined,
         tinSurfaces: tinSurfaces.length > 0 ? tinSurfaces : undefined,
         steepSlopeRuns: steepSlopeRuns.length > 0 ? steepSlopeRuns : undefined,
@@ -27366,6 +32230,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
         generationBlocks: generationBlocks.length > 0 ? generationBlocks : undefined,
         streetLabels: streetLabels.length > 0 ? streetLabels : undefined,
         parcelLabels: parcelLabels.length > 0 ? parcelLabels : undefined,
+        parcels: parcelRecords.length > 0 ? parcelRecords : undefined,
         areaLabels: areaLabels.length > 0 ? areaLabels : undefined,
         floodAreas: lastFloodAreas.length > 0 ? lastFloodAreas : undefined,
         soilAreas: lastSoilAreas.length > 0 ? lastSoilAreas : undefined,
@@ -27399,6 +32264,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
         roadAcceptanceRecords: roadAcceptanceRecords.length > 0 ? roadAcceptanceRecords : undefined,
         redlineChatHistory: redlineChatHistory.length > 0 ? redlineChatHistory : undefined,
         redlineRuns: redlineRuns.length > 0 ? redlineRuns : undefined,
+        markupPen: markupPenStore.serialize(),
         standardsComplianceChatHistory,
         standardsComplianceControlFile,
         standardsComplianceControlFiles: standardsComplianceControlFile ? [standardsComplianceControlFile] : undefined,
@@ -27450,8 +32316,10 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
             linesVisible,
             centerlinesVisible,
             activeBoundaryFileId,
-            showRotatedBearings,
             parcelLabelFormatter,
+            lsaiAwareness: {
+                muted: lsaiAwarenessStore.getSnapshot().muted,
+            },
             canvasTransform: canvas2dRef.current?.getTransform() ?? canvasTransform ?? undefined,
             workflows: {
                 active: activeTrackedWorkflow,
@@ -27518,11 +32386,11 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
         return false;
     }
   }, [
-    isSessionActive, settings, rawFile, deedFile, planFiles, dxfFile, clFile, imageFiles, gisFile, generatedFiles, jobInfo, rawChatHistory, deedChatHistory, civilDrafterChatHistory, dxfChatHistory, stationingChatHistory, 
+    hasSessionProjectData, settings, rawFile, deedFile, planFiles, dxfFile, clFile, imageFiles, gisFile, generatedFiles, jobInfo, rawChatHistory, deedChatHistory, civilDrafterChatHistory, dxfChatHistory, stationingChatHistory, 
     pointEditorChatHistory, fieldbookLog, gpsStakeoutChatHistory, lsvzChatHistory, planExpertChatHistory, imageAnalyzerChatHistory, gisChatHistory, contouringChatHistory, steepSlopeChatHistory, profileChatHistory, fieldbookNotes,
-    pointLists, lines, contourLabels, centerlines, wmsServices, activeWmsLayers, offlineMapAreas, cutSheetData, cutSheetInfo, activeAgent, activeModel,
+    pointLists, lines, contourLabels, centerlines, rawReplaySceneContext, rawReplaySceneEnvironment, wmsServices, activeWmsLayers, offlineMapAreas, cutSheetData, cutSheetInfo, activeAgent, activeModel,
     activeVisualPanel, pdfViewerFiles, highlights, customSymbols, closureReports, boundaryFiles, embeddedTrainingIndex,
-    inclusionBoundaries, activeInclusionBoundaryId, aoiBoundaries, activeAoiBoundaryId, floodFirmetteData, contourGenerations, generationBlocks, streetLabels,
+    inclusionBoundaries, activeInclusionBoundaryId, aoiBoundaries, activeAoiBoundaryId, floodFirmetteData, contourGenerations, generationBlocks, streetLabels, parcelLabels, parcelRecords,
     isVisualPanelFullscreen, attributeScale, pointLayers, activeTextEditorFile, isChatPanelVisible, linesVisible, centerlinesVisible,
     profileData, profileInfo, APP_VERSION, lineLabelScale, draftingStyleLibrary,
     soilMapUnits, soilsChatHistory, standardsComplianceChatHistory, standardsComplianceControlFile,
@@ -27550,12 +32418,12 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
   }, [handleReset]);
 
   const handleRequestNewProject = useCallback(() => {
-    if (!isSessionActive) {
+    if (!hasSessionProjectData) {
       startNewProject();
       return;
     }
     setIsNewProjectPromptOpen(true);
-  }, [isSessionActive, startNewProject]);
+  }, [hasSessionProjectData, startNewProject]);
 
   const handleSaveAndStartNewProject = useCallback(async () => {
     setIsSavingBeforeNewProject(true);
@@ -27596,12 +32464,15 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                 const manifestContent = await manifestFile.async("string");
                 const sessionState = JSON.parse(manifestContent) as SessionState;
 
+                // Use flexible version check that accepts date-based (YY.MM.DD.xx) and semantic (X.Y.Z) versions
+                if (!isVersionCompatible(sessionState.version) || !sessionState.uiState) {
+                     throw new Error(`Invalid or incompatible session file version: ${sessionState.version || 'missing'}`);
+                }
+
                 // Embedded training is optional and never gates project loading.
-                // Keep the index for the badge, the archive for lazy playback,
-                // and the extracted assets so a re-save does not drop them.
+                // Extract before resetting so async ZIP reads finish cleanly, then
+                // commit after handleReset() so reset cannot wipe them.
                 const loadedTrainingIndex = sessionState.training ?? null;
-                setEmbeddedTrainingIndex(loadedTrainingIndex);
-                embeddedTrainingSourceRef.current = loadedTrainingIndex ? arrayBuffer.slice(0) : null;
                 const loadedTrainingAssets = new Map<string, Blob>();
                 if (loadedTrainingIndex) {
                   for (const [path, entry] of Object.entries(zip.files)) {
@@ -27610,14 +32481,12 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                     }
                   }
                 }
+                
+                handleReset({ showWelcome: false, isInitialScreen: false });
+
+                setEmbeddedTrainingIndex(loadedTrainingIndex);
+                embeddedTrainingSourceRef.current = loadedTrainingIndex ? arrayBuffer.slice(0) : null;
                 embeddedTrainingAssetsRef.current = loadedTrainingAssets;
-                
-                // Use flexible version check that accepts date-based (YY.MM.DD.xx) and semantic (X.Y.Z) versions
-                if (!isVersionCompatible(sessionState.version) || !sessionState.uiState) {
-                     throw new Error(`Invalid or incompatible session file version: ${sessionState.version || 'missing'}`);
-                }
-                
-                handleReset();
 
                 const loadedAgents = new Set<AgentType>();
                 if (sessionState.rawFile) loadedAgents.add(AgentType.RAW_CRAWLER);
@@ -27681,12 +32550,19 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                 );
                 if (typeof sessionState.annotationScale === 'number') setAnnotationScale(sessionState.annotationScale);
                 setClosureReports(sessionState.closureReports || []);
-                setBoundaryFiles(sessionState.boundaryFiles || []);
+                const legacyBearingLabelMode = sessionState.uiState?.bearingLabelMode
+                  ?? (sessionState.uiState?.showRotatedBearings ? 'rotated' : undefined);
+                setBoundaryFiles((sessionState.boundaryFiles || []).map(bf => (
+                  bf.bearingLabelMode || !legacyBearingLabelMode
+                    ? bf
+                    : { ...bf, bearingLabelMode: legacyBearingLabelMode }
+                )));
                 if (sessionState.deedBatchJob !== undefined) {
                   setDeedBatchJob(sessionState.deedBatchJob);
                 }
                 setDimensions(sessionState.dimensions || []);
                 setHatches(sessionState.hatches || []);
+                calcStore.hydrate(sessionState.calcObjects);
                 setRasterUnderlays(sessionState.rasterUnderlays || []);
                 setSelectedRasterUnderlayId(null);
                 if (sessionState.tinSurfaces) {
@@ -27702,6 +32578,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                 setActiveInclusionBoundaryId(sessionState.activeInclusionBoundaryId ?? null);
                 setAoiBoundaries(sessionState.aoiBoundaries || []);
                 setActiveAoiBoundaryId(sessionState.activeAoiBoundaryId ?? null);
+                lsaiAwarenessStore.setMuted(Boolean(sessionState.uiState?.lsaiAwareness?.muted));
                 if (sessionState.floodFirmette) {
                   setFloodFirmetteData(sessionState.floodFirmette);
                 }
@@ -27715,6 +32592,21 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                 }
                 if (sessionState.parcelLabels && sessionState.parcelLabels.length > 0) {
                     setParcelLabels(sessionState.parcelLabels);
+                }
+                if (Array.isArray(sessionState.parcels)) {
+                    setParcelRecords(sessionState.parcels);
+                    if (sessionState.parcels.length > 0) {
+                        setLastFetchedParcels(sessionState.parcels.map(parcel => ({
+                            parcelId: parcel.parcelId,
+                            owner: parcel.owner,
+                            deedBook: parcel.deedBook ?? null,
+                            deedPage: parcel.deedPage ?? null,
+                            block: parcel.block ?? null,
+                            unit: parcel.unit ?? null,
+                            deedRef: parcel.deedRef ?? null,
+                            attributes: { ...(parcel.enrichmentAttributes ?? {}), ...parcel.attributes },
+                        })));
+                    }
                 }
                 if (sessionState.areaLabels && sessionState.areaLabels.length > 0) {
                     setAreaLabels(sessionState.areaLabels);
@@ -27743,6 +32635,10 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                 
                 const loadedSettings = mergeSettingsWithDefaults(sessionState.settings, DEFAULT_SETTINGS);
                 setSettings(loadedSettings);
+                setRawReplaySceneContext(
+                    isSceneContextDocument(sessionState.sceneContext) ? sessionState.sceneContext : null,
+                );
+                setRawReplaySceneEnvironment(normalizeSceneEnvironment(sessionState.sceneEnvironment));
 
                 setRawChatHistory(needsMigration ? sessionState.rawChatHistory.map(migrateMessage) : sessionState.rawChatHistory);
                 setDeedChatHistory(needsMigration ? sessionState.deedChatHistory.map(migrateMessage) : sessionState.deedChatHistory);
@@ -27785,6 +32681,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                 }
                 setRedlineRuns(sessionState.redlineRuns || []);
                 setActiveRedlineRunId(sessionState.redlineRuns?.[sessionState.redlineRuns.length - 1]?.id ?? null);
+                markupPenStore.hydrate(sessionState.markupPen);
                 setRedlineChatHistory(needsMigration ? (sessionState.redlineChatHistory || []).map(migrateMessage) : sessionState.redlineChatHistory || []);
                 setImageAnalyzerChatHistory(needsMigration ? (sessionState.imageAnalyzerChatHistory || []).map(migrateMessage) : sessionState.imageAnalyzerChatHistory || []);
                 setStandardsComplianceChatHistory(needsMigration ? (sessionState.standardsComplianceChatHistory || []).map(migrateMessage) : sessionState.standardsComplianceChatHistory || []);
@@ -27807,6 +32704,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                   centerlines: sessionState.centerlines ?? [],
                   contourLabels: sessionState.contourLabels ?? [],
                   boundaryFiles: sessionState.boundaryFiles ?? [],
+                  steepSlopeRuns: sessionState.steepSlopeRuns ?? [],
                 });
                 setCutSheetData(sessionState.cutSheetData);
                 setCutSheetInfo(sessionState.cutSheetInfo);
@@ -27848,7 +32746,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                     setActiveVisualPanel('canvas');
                 }
 
-                setActiveModel(uiState.activeModel);
+                setActiveModel(normalizeSelectedModel(uiState.activeModel));
                 setActiveTextEditorFile(uiState.activeTextEditorFile || null);
                 setIsPdfViewerFullscreen(uiState.isPdfViewerFullscreen || false);
                 setIsVisualPanelFullscreen(uiState.isVisualPanelFullscreen);
@@ -27873,7 +32771,6 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                 setLinesVisible(uiState.linesVisible ?? true);
                 setCenterlinesVisible(uiState.centerlinesVisible ?? true);
                 if (uiState.activeBoundaryFileId !== undefined) setActiveBoundaryFileId(uiState.activeBoundaryFileId);
-                if (uiState.showRotatedBearings !== undefined) setShowRotatedBearings(uiState.showRotatedBearings);
                 if (uiState.parcelLabelFormatter) setParcelLabelFormatter({ ...DEFAULT_PARCEL_LABEL_FORMATTER, ...uiState.parcelLabelFormatter });
                 setCanvasTransform(uiState.canvasTransform || null);
                 const savedWorkflows = uiState.workflows;
@@ -28076,6 +32973,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
             planExpertChatHistory: planExpertChatHistory || [], imageAnalyzerChatHistory, gisChatHistory, contouringChatHistory, profileChatHistory, fieldbookNotes, pointLists, lines, contourLabels, centerlines, cutSheetData, cutSheetInfo,
             // FIX: Add profile data and info to LSVZ agent context.
             profileData, profileInfo, closureReports,
+            parcels: parcelRecords,
             gisFeatures, // Added gisFeatures
             pdfViewerFiles, pdfHighlights: highlights, offlineMapAreas,
             wmsServices, activeWmsLayers,
@@ -28114,7 +33012,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     fieldbookLog, gpsStakeoutChatHistory, lsvzChatHistory, planExpertChatHistory, imageAnalyzerChatHistory, gisChatHistory, contouringChatHistory, profileChatHistory, fieldbookNotes, pointLists, lines, centerlines,
     cutSheetData, cutSheetInfo, activeModel, activeVisualPanel, isPdfViewerFullscreen, pdfViewerFiles, highlights, offlineMapAreas, customSymbols,
     isVisualPanelFullscreen, attributeScale, lineLabelScale, pointLayers, activeTextEditorFile, isChatPanelVisible, linesVisible, centerlinesVisible,
-    profileData, profileInfo, closureReports, startChatWithOverride,
+    profileData, profileInfo, closureReports, parcelRecords, startChatWithOverride,
   ]);
 
   useEffect(() => {
@@ -28138,14 +33036,14 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     if (activeAgent === AgentType.GNSS_AGENT && isSessionActive && !initializedAgents.has(AgentType.GNSS_AGENT)) {
         // GNSS (RINEX) Agent is a premium feature
         // Show dialog only once when session starts, but allow viewing tools while dialog is being handled
-        if (!settings.userApiKey && !hasConfirmedApiKey) {
+        if (!hasActiveUserOrLsaiKey && !settings.userApiKey && !hasConfirmedApiKey) {
             setApiKeyModalTrigger('rinex');
             setShowApiKeyModal(true);
             // Don't clear the agent - let user see it while handling the dialog
             return;
         }
     }
-  }, [activeAgent, isSessionActive, initializedAgents, settings.userApiKey, hasConfirmedApiKey]);
+  }, [activeAgent, isSessionActive, initializedAgents, hasActiveUserOrLsaiKey, settings.userApiKey, hasConfirmedApiKey]);
 
   useEffect(() => {
     if (activeAgent === AgentType.AR_AGENT && !initializedAgents.has(AgentType.AR_AGENT) && isSessionActive) {
@@ -28170,35 +33068,27 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
   const closeAddressLookup = useCallback(() => {
     setIsAddressLookupOpen(false);
     setAddressLookupError(null);
+    setAddressLookupSuggestions([]);
+    setAddressLookupSuggestionIndex(-1);
   }, []);
 
-  const handleAddressLookup = useCallback(async (event: React.FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    if (isAddressLookupLoading) return;
-
-    const query = addressLookupQuery.trim();
+  const performAddressLookup = useCallback(async (rawQuery: string): Promise<{ ok: boolean; error?: string }> => {
+    const query = rawQuery.trim();
     if (!query) {
-      setAddressLookupError('Enter a street address or place.');
-      return;
+      return { ok: false, error: 'Enter a street address or place.' };
     }
-
     const epsg = settings.projection.epsg;
     if (!epsg) {
-      setAddressLookupError('Set a project projection in Settings before zooming to an address.');
-      return;
+      return { ok: false, error: 'Set a project projection before zooming to an address.' };
     }
-
-    setIsAddressLookupLoading(true);
-    setAddressLookupError(null);
     try {
       const { geocodePlace } = await import('./utils/arcgisServerClient.ts');
       const place = await geocodePlace(query);
       if (!place) {
-        setAddressLookupError('No match found. Try a full street address with city, state and ZIP.');
-        return;
+        return { ok: false, error: 'No match found. Try a full address, including the city and ZIP/postcode.' };
       }
 
-      const projectCrs = `EPSG:${epsg}`;
+      const projectCrs = projectionProj4Key(epsg);
       // About a 300 m tall window around the matched address. The longitude
       // span is widened by latitude so the view stays square on the ground.
       const halfLat = 0.0015;
@@ -28215,18 +33105,73 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       const minN = Math.min(...corners.map(([, n]) => n));
       const maxN = Math.max(...corners.map(([, n]) => n));
       if (![minE, maxE, minN, maxN].every(Number.isFinite)) {
-        throw new Error('The address could not be converted to the project coordinate system.');
+        return { ok: false, error: 'The address could not be converted to the project coordinate system.' };
       }
 
+      setAddressLookupBubble({
+        label: place.label || query,
+        bbox: [minE, minN, maxE, maxN],
+      });
       canvas2dRef.current?.zoomToBbox(minE, maxE, minN, maxN, 0.1);
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : 'Address lookup failed.' };
+    }
+  }, [settings.projection.epsg]);
+
+  const runAddressLookup = useCallback(async (rawQuery: string) => {
+    if (isAddressLookupLoading) return;
+    setIsAddressLookupLoading(true);
+    setAddressLookupError(null);
+    setAddressLookupSuggestions([]);
+    setAddressLookupSuggestionIndex(-1);
+    try {
+      const result = await performAddressLookup(rawQuery);
+      if (!result.ok) {
+        setAddressLookupError(result.error || 'Address lookup failed.');
+        return;
+      }
       setIsAddressLookupOpen(false);
       setAddressLookupQuery('');
-    } catch (error) {
-      setAddressLookupError(error instanceof Error ? error.message : 'Address lookup failed.');
     } finally {
       setIsAddressLookupLoading(false);
     }
-  }, [addressLookupQuery, isAddressLookupLoading, settings.projection.epsg]);
+  }, [isAddressLookupLoading, performAddressLookup]);
+
+  const handleAddressLookup = useCallback(async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    await runAddressLookup(addressLookupQuery);
+  }, [addressLookupQuery, runAddressLookup]);
+
+  // Typeahead: debounce keystrokes and ignore responses from stale queries.
+  useEffect(() => {
+    if (!isAddressLookupOpen) {
+      setAddressLookupSuggestions([]);
+      setAddressLookupSuggestionIndex(-1);
+      return;
+    }
+    const query = addressLookupQuery.trim();
+    if (query.length < 3) {
+      setAddressLookupSuggestions([]);
+      setAddressLookupSuggestionIndex(-1);
+      return;
+    }
+    const requestId = ++addressLookupRequestRef.current;
+    const timer = window.setTimeout(() => {
+      void import('./utils/arcgisServerClient.ts')
+        .then(({ suggestPlaces }) => suggestPlaces(query, { limit: 6 }))
+        .then(suggestions => {
+          if (addressLookupRequestRef.current !== requestId) return;
+          setAddressLookupSuggestions(suggestions);
+          setAddressLookupSuggestionIndex(-1);
+        })
+        .catch(() => {
+          if (addressLookupRequestRef.current !== requestId) return;
+          setAddressLookupSuggestions([]);
+        });
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [addressLookupQuery, isAddressLookupOpen]);
 
   const handleARMenuAction = useCallback((action: string, point: SurveyPoint) => {
     switch (action) {
@@ -28300,13 +33245,24 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
             throw new Error("No WMS layers are currently visible to download.");
         }
 
-        // Anchor downloads to the points in the file (plus the requested
-        // range) so an offline area covers the survey rather than a circle.
-        // Fall back to a chosen point, then to the current map view.
-        let bbox: MapBbox | null = pointRangeBbox(points, range);
+        // Anchor downloads to ALL points in the file (including hidden point lists
+        // and parsed raw observations) plus the requested range so an offline area
+        // covers the full survey rather than only drawn markers. Fall back to a
+        // chosen point, address bar bubble, or current map view.
+        const allFilePts = collectAllFilePoints({
+            points,
+            pointLists,
+            rawSurvey: rawReplay.survey,
+        });
+        let bbox: MapBbox | null = pointRangeBbox(allFilePts, range);
         if (!bbox && centerPointNumber) {
-            const centerPoint = points.find(p => p.pointNumber === centerPointNumber);
+            const allSurveyPts = pointLists.flatMap(l => l.points);
+            const centerPoint = allSurveyPts.find(p => p.pointNumber === centerPointNumber)
+                ?? points.find(p => p.pointNumber === centerPointNumber);
             if (centerPoint) bbox = centerRadiusBbox(centerPoint, range);
+        }
+        if (!bbox && addressLookupBubble) {
+            bbox = addressLookupBubble.bbox;
         }
         if (!bbox) {
             const view = canvas2dRef.current?.getViewportBboxWorld?.();
@@ -28326,7 +33282,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
         const plan = planDownloadTiles(bbox, { tilePx: 1024, maxTiles: 16, pxPerUnit: 2, maxPixelsPerSide: 4096 });
         if (!plan) throw new Error("The selected map area is too small to download.");
 
-        const projectCrs = `EPSG:${settings.projection.epsg}`;
+        const projectCrs = projectionProj4Key(settings.projection.epsg);
         type TileJob = { layerIndex: number; tileIndex: number; url: string; key: string };
         const jobs: TileJob[] = [];
 
@@ -28635,29 +33591,277 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       googleMaps: {
         ...prev.googleMaps,
         enabled,
-        ...(enabled && !prev.googleMaps?.enabled ? { mapType: 'naip' as const, scale: 2 } : {}),
+        // Preserve the selected source on a visibility toggle. Resetting it to
+        // NAIP here changed the request key and forced a fresh download even
+        // when the same view was already cached.
+        ...(enabled && !prev.googleMaps?.enabled && !prev.googleMaps?.mapType ? { mapType: 'naip' as const, scale: 2 } : {}),
       },
     }));
   }, [setSettings]);
 
-  const handleMapButtonClick = useCallback(() => {
-    if (isMapFlyoutOpen) {
-      setIsMapFlyoutOpen(false);
+  const setMapDownloadOverlayVisible = useCallback((showDownloadOverlay: boolean) => {
+    setSettings(prev => ({
+      ...prev,
+      googleMaps: {
+        ...prev.googleMaps,
+        showDownloadOverlay,
+      },
+    }));
+  }, [setSettings]);
+
+  const setMapTileDownloadsEnabled = useCallback((tileDownloadsEnabled: boolean) => {
+    try {
+      localStorage.setItem('landsurv.mapTileDownloads.v1', String(tileDownloadsEnabled));
+    } catch {
+      // Ignore private mode / quota errors
+    }
+    setSettings(prev => ({
+      ...prev,
+      googleMaps: {
+        ...prev.googleMaps,
+        tileDownloadsEnabled,
+      },
+    }));
+  }, [setSettings]);
+
+  const handleLoadMapAreaFromFlyout = useCallback(() => {
+    canvas2dRef.current?.loadAvailableMapArea?.();
+  }, []);
+
+  const handleStartDefineMapArea = useCallback(() => {
+    canvas2dRef.current?.startDefineMapAreaPick?.();
+  }, []);
+
+  const handleCancelDefineMapArea = useCallback(() => {
+    canvas2dRef.current?.cancelDefineMapAreaPick?.();
+  }, []);
+
+  /**
+   * LandSurv-funded map imagery is a Business CAD perk; the Free CAD trial
+   * includes it only while its 20 inferences remain.
+   */
+  const mapImageryLockedForTrial = useMemo(
+    () => isMapImageryTrialLocked({
+      cadEntryMode,
+      trialRemaining: trialSnapshot?.remaining ?? null,
+      hasBusinessEntitlement: Boolean(isSuperUser || hasLandSurvKey || hasServiceAccess || computeCredits > 0),
+    }),
+    [cadEntryMode, trialSnapshot, isSuperUser, hasLandSurvKey, hasServiceAccess, computeCredits],
+  );
+
+  /**
+   * Cache every map tile covering the project area so the imagery is held on
+   * this device for offline work. Requests match the canvas tile shape (Web
+   * Mercator bbox at 1024 px), and getStaticMap persists each tile into the
+   * same IndexedDB cache the canvas reads from, so panning later reuses them.
+   */
+  const handleDownloadMapTilesForArea = useCallback(async () => {
+    if (isDownloadingMapTiles) return;
+    if (mapImageryLockedForTrial) {
+      setError(MAP_IMAGERY_LOCKED_MESSAGE);
+      window.setTimeout(() => setError(null), 9000);
       return;
     }
-    if (!settings.googleMaps?.enabled) setMapImageryEnabled(true);
-    const rect = mapButtonRef.current?.getBoundingClientRect();
-    if (rect) {
-      setMapFlyoutPos({
-        top: Math.round(rect.bottom + 8),
-        right: Math.max(8, Math.round(window.innerWidth - rect.right)),
-      });
+    const epsg = settings.projection?.epsg;
+    if (!epsg) {
+      setError('Map tile downloads need a project projection (EPSG). Pick one in Map settings first.');
+      window.setTimeout(() => setError(null), 5000);
+      return;
     }
-    setIsMapFlyoutOpen(true);
-  }, [isMapFlyoutOpen, setMapImageryEnabled, settings.googleMaps?.enabled]);
+
+    const gm = settings.googleMaps;
+    const requestedType = gm?.mapType ?? 'naip';
+    // Google Static Maps tiles are geographic-only; public imagery can be
+    // requested natively in the project CRS, which is what the canvas does.
+    const imageryType: 'naip' | 'pasda' | 'state-imagery' | 'usgs-topo' | 'usgs-3dep-hillshade' =
+      requestedType === 'pasda' || requestedType === 'state-imagery'
+        || requestedType === 'usgs-topo' || requestedType === 'usgs-3dep-hillshade'
+        ? requestedType
+        : 'naip';
+
+    const areaPadding = epsg === 4326 ? 0.0015 : Math.max(0, gm?.tileRadiusFt ?? 250);
+    const filePoints = collectAllFilePoints({ points, pointLists, rawSurvey: rawReplay.survey });
+    let bbox: MapBbox | null = pointRangeBbox(filePoints, areaPadding);
+    if (!bbox) {
+      const view = canvas2dRef.current?.getViewportBboxWorld?.();
+      if (view
+        && [view.minE, view.minN, view.maxE, view.maxN].every(Number.isFinite)
+        && view.maxE > view.minE && view.maxN > view.minN) {
+        bbox = [view.minE, view.minN, view.maxE, view.maxN];
+      }
+    }
+    if (!bbox) {
+      setError('Pan the map to the area you want to download, then try again.');
+      window.setTimeout(() => setError(null), 5000);
+      return;
+    }
+
+    const plan = planMapTiles(
+      bbox,
+      Math.max(512, Math.round((bbox[2] - bbox[0]) * 2)),
+      { tilePx: 1024, maxTiles: 24 },
+    );
+    if (plan.length === 0) {
+      setError('The download area is too small to plan map tiles.');
+      window.setTimeout(() => setError(null), 5000);
+      return;
+    }
+
+    const projectCrs = projectionProj4Key(epsg);
+    setIsDownloadingMapTiles(true);
+    setMapTileDownloadProgress({ completed: 0, total: plan.length, label: `Downloading ${plan.length} map tiles` });
+    let completed = 0;
+    try {
+      await mapWithConcurrency(plan, 4, async tile => {
+        try {
+          const [x0, y0, x1, y1] = tile.bbox;
+          const corners = [
+            [x0, y0],
+            [x1, y0],
+            [x1, y1],
+            [x0, y1],
+          ].map(([easting, northing]) => proj4(projectCrs, 'EPSG:3857', [easting, northing]) as [number, number]);
+          if (corners.some(([x, y]) => !Number.isFinite(x) || !Number.isFinite(y))) {
+            throw new Error('tile reprojection produced non-finite coordinates');
+          }
+          const xs = corners.map(([x]) => x);
+          const ys = corners.map(([, y]) => y);
+          const reqBbox: [number, number, number, number] = [
+            Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys),
+          ];
+          const reqW = reqBbox[2] - reqBbox[0];
+          const reqH = reqBbox[3] - reqBbox[1];
+          if (!(reqW > 0) || !(reqH > 0)) throw new Error('tile has a degenerate extent');
+          const aspect = reqW / reqH;
+          const long = 1024;
+          const width = aspect >= 1 ? long : Math.max(1, Math.round(long * aspect));
+          const height = aspect >= 1 ? Math.max(1, Math.round(long / aspect)) : long;
+          const [lng, lat] = proj4(projectCrs, 'EPSG:4326', [(x0 + x1) / 2, (y0 + y1) / 2]) as [number, number];
+          await getStaticMap({
+            lat,
+            lng,
+            maptype: imageryType,
+            pasdaSource: imageryType === 'pasda' ? (gm?.pasdaSource ?? DEFAULT_PASDA_SOURCE) : undefined,
+            stateImagerySourceId: imageryType === 'state-imagery'
+              || imageryType === 'usgs-topo'
+              || imageryType === 'usgs-3dep-hillshade'
+              ? (gm?.stateImagerySourceId ?? 'usgs-naip')
+              : undefined,
+            projectedBbox: reqBbox,
+            sr: 3857,
+            width,
+            height,
+          }, {}, { timeoutMs: 60_000 });
+        } catch (tileError) {
+          console.warn('[MapTiles] Area tile download failed', tileError);
+        } finally {
+          completed += 1;
+          setMapTileDownloadProgress({ completed, total: plan.length, label: `Downloading ${plan.length} map tiles` });
+        }
+      });
+      logActionToFieldbook(`Downloaded map tiles for offline use (${completed}/${plan.length} tiles).`);
+    } finally {
+      setIsDownloadingMapTiles(false);
+      setMapTileDownloadProgress(null);
+    }
+  }, [
+    isDownloadingMapTiles,
+    mapImageryLockedForTrial,
+    settings.projection?.epsg,
+    settings.googleMaps,
+    points,
+    pointLists,
+    rawReplay.survey,
+    logActionToFieldbook,
+    setError,
+  ]);
+
+  /** Outline a cached tile on the canvas and frame it, or clear the highlight. */
+  const handleSelectMapTile = useCallback((tile: CachedMapTile | null) => {
+    if (!tile) {
+      setSelectedMapTile(null);
+      return;
+    }
+    const epsg = settings.projection?.epsg;
+    if (!epsg || !tile.bbox || tile.epsg == null) return;
+    try {
+      const projectCrs = projectionProj4Key(epsg);
+      const sourceCrs = `EPSG:${tile.epsg}`;
+      const corners = [
+        [tile.bbox[0], tile.bbox[1]],
+        [tile.bbox[2], tile.bbox[1]],
+        [tile.bbox[2], tile.bbox[3]],
+        [tile.bbox[0], tile.bbox[3]],
+      ].map(([x, y]) => proj4(sourceCrs, projectCrs, [x, y]) as [number, number]);
+      if (corners.some(([x, y]) => !Number.isFinite(x) || !Number.isFinite(y))) return;
+      const xs = corners.map(([x]) => x);
+      const ys = corners.map(([, y]) => y);
+      const projectBbox: MapBbox = [
+        Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys),
+      ];
+      setSelectedMapTile({ key: tile.key, label: `${tile.provider} tile`, projectBbox });
+      canvas2dRef.current?.zoomToBbox(projectBbox[0], projectBbox[2], projectBbox[1], projectBbox[3], 0.35);
+    } catch (err) {
+      console.warn('[MapTiles] Could not highlight the selected tile', err);
+    }
+  }, [settings.projection?.epsg]);
+
+  const highlightedMapTile = useMemo(
+    () => (selectedMapTile
+      ? { bbox: selectedMapTile.projectBbox, label: selectedMapTile.label }
+      : null),
+    [selectedMapTile],
+  );
+
+  // The projection defines what a tile's project bbox means, so a CRS switch
+  // must drop the old highlight instead of drawing it in the new coordinates.
+  useEffect(() => {
+    setSelectedMapTile(null);
+  }, [settings.projection?.epsg]);
+
+  const handleClearDefinedMapArea = useCallback(() => {
+    canvas2dRef.current?.cancelDefineMapAreaPick?.();
+    setSettings(prev => ({
+      ...prev,
+      googleMaps: {
+        ...prev.googleMaps,
+        definedAreaBox: null,
+      },
+    }));
+  }, [setSettings]);
+
+  const setMapTileScopeMode = useCallback((tileScopeMode: MapTileScopeKind) => {
+    setSettings(prev => ({
+      ...prev,
+      googleMaps: {
+        ...prev.googleMaps,
+        tileScopeMode,
+      },
+    }));
+  }, [setSettings]);
+
+  /** Map settings dock in the side shelf as an A2UI panel. */
+  const openMapPanel = useCallback(() => {
+    openToolShelfPanel('map');
+  }, [openToolShelfPanel]);
+
+  const handleMapButtonClick = useCallback(() => {
+    // The header Map button is the imagery switch in both workspaces. Raw
+    // Replay has its own 3D basemap loader, so toggle that while it is open.
+    if (rawReplayCanvasActive) {
+      rawReplay.setShowBasemap(!rawReplay.showBasemap);
+      return;
+    }
+    setMapImageryEnabled(!settings.googleMaps?.enabled);
+  }, [
+    rawReplayCanvasActive,
+    rawReplay.setShowBasemap,
+    rawReplay.showBasemap,
+    setMapImageryEnabled,
+    settings.googleMaps?.enabled,
+  ]);
 
   const openMapSettingsFromFlyout = useCallback(() => {
-    setIsMapFlyoutOpen(false);
     showSettings();
     window.setTimeout(() => {
       window.dispatchEvent(new CustomEvent('landsurv-open-settings-google-maps'));
@@ -29038,6 +34242,66 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     redlineRequestedMode,
   ]);
 
+  /** One Data Visibility body for every placement: shelf tab, floating window, or A2UI host. */
+  const renderDataVisibilityPanel = (options: { dockMode?: DockMode; helpTopicId?: string } = {}) => (
+    <LayerManagerPanel
+      pointLists={pointLists}
+      onTogglePointListVisibility={handleTogglePointListVisibility}
+      linesVisible={linesVisible}
+      onSetLinesVisible={setLinesVisible}
+      centerlinesVisible={centerlinesVisible}
+      onSetCenterlinesVisible={setCenterlinesVisible}
+      pointLayers={pointLayers}
+      onLayerToggle={handleLayerToggle}
+      onLayerColorChange={handleLayerColorChange}
+      wmsServices={wmsServices}
+      activeWmsLayers={activeWmsLayers}
+      onToggleWmsLayer={handleToggleWmsLayer}
+      offlineMapAreas={offlineMapAreas}
+      onToggleOfflineMapAreaVisibility={handleToggleOfflineMapAreaVisibility}
+      cadLayers={activeCadLayers}
+      cadLayerVisibility={cadLayerVisibility}
+      cadLayerColors={cadLayerColorMap}
+      onToggleCadLayer={handleToggleCadLayer}
+      onCadLayerColorChange={handleCadLayerColorChange}
+      cadLayerLinetypes={layerLinetypeMap}
+      cadLinetypeOptions={cadLinetypeOptions}
+      onCadLayerLinetypeChange={(name, lineType) => handleCadLayerPropertyChange(name, { lineType })}
+      activeDrawingLayer={activeDrawingLayer}
+      drawingLayerOptions={activeCadLayers.map(layer => layer.name)}
+      onActiveDrawingLayerChange={setActiveDrawingLayer}
+      inclusionBoundaries={inclusionBoundaries.map(boundary => ({ id: boundary.id, name: boundary.name, polylineId: boundary.polylineId }))}
+      inclusionBoundaryVisibility={Object.fromEntries(
+        inclusionBoundaries.map(boundary => {
+          const member = lines.find(line => line.polylineId === boundary.polylineId);
+          return [boundary.polylineId, member ? !member.hidden : true];
+        }),
+      )}
+      inclusionBoundarySegmentCounts={lines.reduce<Record<string, number>>((counts, line) => {
+        if (line.type === 'inclusion' && line.polylineId) {
+          counts[line.polylineId] = (counts[line.polylineId] || 0) + 1;
+        }
+        return counts;
+      }, {})}
+      onToggleInclusionBoundary={(id) => {
+        const boundary = inclusionBoundaries.find(candidate => candidate.id === id);
+        if (!boundary) return;
+        const member = lines.find(line => line.polylineId === boundary.polylineId);
+        const nextHidden = !member?.hidden;
+        setLines(previous => previous.map(line =>
+          line.polylineId === boundary.polylineId
+            ? { ...line, hidden: nextHidden ? true : undefined }
+            : line,
+        ));
+      }}
+      tinSurfaces={tinSurfaces}
+      onToggleTinSurfaceVisibility={handleToggleTinSurfaceVisibility}
+      dockMode={options.dockMode}
+      onDockModeChange={options.dockMode ? handleDataVisibilityDockModeChange : undefined}
+      helpTopicId={options.helpTopicId}
+    />
+  );
+
   const renderWorkspaceTool = useCallback(
     (toolId: A2UIWorkspaceToolId, presentation?: 'inline' | 'floating' | 'docked', a2uiPayload?: A2UIPayload): React.ReactNode => {
       switch (toolId) {
@@ -29135,6 +34399,8 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                   agentDrawMode={agentDrawMode}
                   onAgentDrawModeChange={setAgentDrawMode}
                   centerlines={centerlines}
+                  onExportCenterlineLandXml={handleOpenCenterlineExport}
+                  onImportCenterlineLandXml={() => setIsLandXmlImportOpen(true)}
                 />
               </div>
             </div>
@@ -29173,38 +34439,20 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
             />
           );
         case 'layer-manager':
-          return (
-            <LayerManagerPanel
-              pointLists={pointLists}
-              onTogglePointListVisibility={handleTogglePointListVisibility}
-              linesVisible={linesVisible}
-              onSetLinesVisible={setLinesVisible}
-              centerlinesVisible={centerlinesVisible}
-              onSetCenterlinesVisible={setCenterlinesVisible}
-              pointLayers={pointLayers}
-              onLayerToggle={handleLayerToggle}
-              onLayerColorChange={handleLayerColorChange}
-              wmsServices={wmsServices}
-              activeWmsLayers={activeWmsLayers}
-              onToggleWmsLayer={handleToggleWmsLayer}
-              offlineMapAreas={offlineMapAreas}
-              onToggleOfflineMapAreaVisibility={handleToggleOfflineMapAreaVisibility}
-              cadLayers={activeCadLayers}
-              cadLayerVisibility={cadLayerVisibility}
-              cadLayerColors={cadLayerColorMap}
-              onToggleCadLayer={handleToggleCadLayer}
-              onCadLayerColorChange={handleCadLayerColorChange}
-              cadLayerLinetypes={layerLinetypeMap}
-              cadLinetypeOptions={cadLinetypeOptions}
-              onCadLayerLinetypeChange={(name, lineType) => handleCadLayerPropertyChange(name, { lineType })}
-            />
+          // The shelf tab owns the placement control. The A2UI host wrapper
+          // already provides Floating / Chat / Toolshelf actions for the
+          // floating and fullscreen presentations, so it does not duplicate them.
+          return renderDataVisibilityPanel(
+            presentation === 'docked' && !a2uiPayload
+              ? { dockMode: dataVisibilityDockMode, helpTopicId: 'data-visibility-overview' }
+              : {},
           );
         case 'compliance-summary':
           return (
             <StandardsComplianceSummaryPanel
               report={standardsComplianceLastReport}
               subjectFileName={standardsComplianceSubjectFile?.name}
-              controlFileName={standardsComplianceControlFile?.name}
+              controlFileNames={standardsComplianceControlFile ? [standardsComplianceControlFile.name] : []}
               checks={standardsComplianceChecks}
               sourceMode={standardsComplianceSourceMode}
               isRunning={isStandardsComplianceRunning}
@@ -29328,7 +34576,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
               No legal description generated yet. Open the Boundary Editor and click &ldquo;Write Legal&rdquo;.
             </div>
           );
-        case 'surveyors-eye':
+        case 'visual-qa':
           return <GimbalVisionA2UISurface presentation={presentation} />;
         case 'area-of-interest':
           return <A2UIAoiSurface presentation={presentation} />;
@@ -29343,6 +34591,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
         case 'sheet-view':
           return (
             <SheetView
+              key={`sheet-view-a2ui-${sessionResetNonce}`}
               points={points}
               lines={lines}
               hatches={hatches}
@@ -29466,6 +34715,8 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
           );
         case 'road-links':
           return <RoadLinksSurface />;
+        case 'surface-overview':
+          return <RawReplaySurfaceOverviewSurface />;
         case 'roading-panel':
           return (
             <div className="p-3">
@@ -29520,12 +34771,36 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
           return (
             <A2UICommandHelp onRunCommand={runCanvasCommand} />
           );
+        case 'parcel-data':
+          return (
+            <ParcelDataPanel
+              parcels={parcelRecords}
+              projectEpsg={settings.projection?.epsg ?? null}
+              initialParcelId={a2uiPayload?.parcelData?.parcelId ?? null}
+              initialQuery={a2uiPayload?.parcelData?.query}
+              initialEditing={a2uiPayload?.parcelData?.mode === 'edit'}
+              focusParcelId={focusedParcel?.id ?? null}
+              canvasPickActive={isParcelPickMode}
+              onToggleCanvasPick={setIsParcelPickMode}
+              editable
+              onParcelChange={handleUpdateParcelRecord}
+              onParcelFocus={handleParcelFocus}
+              onOpenParcelGis={handleOpenParcelGisFromUpload}
+              onExportStandard={handleOpenBoundaryExport}
+            />
+          );
         default:
           return null;
       }
     },
     [
       renderRedlineWorkspace,
+      parcelRecords,
+      handleUpdateParcelRecord,
+      handleOpenParcelGisFromUpload,
+      handleParcelFocus,
+      focusedParcel,
+      isParcelPickMode,
       runCanvasCommand,
       openStationingControlsSurface,
       showView,
@@ -29669,6 +34944,17 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       setIsToolShelfVisible,
       toggleToolDock,
       stormwaterDrawnAreas,
+      dataVisibilityDockMode,
+      handleDataVisibilityDockModeChange,
+      activeDrawingLayer,
+      inclusionBoundaries,
+      handleDownloadMapTilesForArea,
+      mapTileDownloadProgress,
+      handleSelectMapTile,
+      selectedMapTile,
+      highlightedMapTile,
+      handleOpenBoundaryExport,
+      handleOpenCenterlineExport,
     ]
   );
 
@@ -29693,7 +34979,6 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     onParseTracts: (tractIds, pob, parseOpts) => {
       if (isFreeTierTimeLocked) {
         setIsLockDismissed(false);
-        setShowHostCostReminder(true);
         return;
       }
       pendingDeedDrawRef.current = parseOpts?.draw === true;
@@ -29734,7 +35019,6 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     onParseAll: (parseOpts) => {
       if (isFreeTierTimeLocked) {
         setIsLockDismissed(false);
-        setShowHostCostReminder(true);
         return;
       }
       pendingDeedDrawRef.current = parseOpts?.draw === true;
@@ -29756,6 +35040,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
 
   const a2uiHostContextValue = useMemo<A2UIHostContextValue>(() => ({
     onOpenFullscreen: handleA2UIFullscreen,
+    onDismissA2UISurface: handleDismissA2UISurface,
     onOpenExperimentalAgentDialog: handleShowExperimentalAgentDialog,
     onEnableExperimentalAgent: handleEnableExperimentalAgent,
     onDismissExperimentalAgentPrompt: handleDismissExperimentalAgentPrompt,
@@ -29813,18 +35098,23 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     boundaryDeedFiles: boundaryFiles,
     aoiBoundaries,
     activeAoiBoundaryId,
+    aoiFootprints,
+    aoiAreas,
     onStartAoiDraw: handleStartAoiDraw,
     onSetActiveAoi: setActiveAoiBoundaryId,
     onDeleteAoi: handleDeleteAoi,
     onCreateAoiFromInclusion: handleCreateAoiFromInclusion,
     onCreateAoiFromBoundaryFile: handleCreateAoiFromBoundaryFile,
     onCreateAoiFromAddress: handleCreateAoiFromAddress,
+    onLookupAddress: performAddressLookup,
+    activeAddressLabel: addressLookupBubble?.label ?? null,
     boundaryComputingTractIds: Array.from(computingTractIds),
     boundaryActiveFileId: activeBoundaryFileId,
+    deedProcessingTuning,
+    onDeedProcessingTuningChange: handleDeedProcessingTuningChange,
     onBoundaryProcessTracts: (tractIds, summarySnapshot) => {
       if (isFreeTierTimeLocked) {
         setIsLockDismissed(false);
-        setShowHostCostReminder(true);
         return;
       }
       const tracts = ((summarySnapshot ?? deedSummary)?.tracts ?? []).filter(tract => tractIds.includes(tract.tractId));
@@ -29848,7 +35138,6 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     onBoundaryParseFullDeed: () => {
       if (isFreeTierTimeLocked) {
         setIsLockDismissed(false);
-        setShowHostCostReminder(true);
         return;
       }
       pendingTractIdRef.current = null;
@@ -29878,6 +35167,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     onPlansSubmitted: handlePlansSubmitted,
     onDxfUploaded: handleDxfUploaded,
     onGisUploaded: handleGisUploaded,
+    onUniversalGisFileDropped: handleUniversalGisFileDropped,
     inclusionBoundaries,
     activeInclusionBoundaryId,
     hasInclusionLines: lines.some((l: SurveyLine) => l.type === 'inclusion'),
@@ -29902,6 +35192,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     onImagesSubmitted: handleImagesSubmitted,
     onCenterlineSessionStart: handleCenterlineSessionStart,
     onClFileUploaded: handleClFileUploaded,
+    onImportCenterlineLandXml: () => setIsLandXmlImportOpen(true),
     centerlineCount: centerlines.length,
     onRedlinePackageSubmitted: (files, mode) => {
       setRedlineRequestedMode(mode);
@@ -30024,6 +35315,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       );
     },
     contourGenerationCount: contourGenerations.length,
+    tinBoundaryCount: closedTinBoundaryChoices.length,
     isImportingTin,
     tinImportStatus,
     onImportTinSurface: handleImportTin,
@@ -30080,7 +35372,9 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     onStartCanvasSelection: handleStartDivideSelection,
     onUseCanvasSelection: handleDivideSelectedLines,
   }), [
+    closedTinBoundaryChoices.length,
     handleA2UIFullscreen,
+    handleDismissA2UISurface,
     handleShowExperimentalAgentDialog,
     handleEnableExperimentalAgent,
     handleDismissExperimentalAgentPrompt,
@@ -30123,6 +35417,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     handlePlansSubmitted,
     handleDxfUploaded,
     handleGisUploaded,
+    handleUniversalGisFileDropped,
     inclusionBoundaries,
     activeInclusionBoundaryId,
     lines,
@@ -30240,9 +35535,13 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     const landingContentWithComponent = landingContent as any;
     if (landingContentWithComponent.component && landingContentWithComponent.isFullPage) {
       const ComponentPage = landingContentWithComponent.component;
+      // The DevOps console manages its own height (fixed header + rail + scrolling
+      // panel), so it needs an exactly-sized shell. Other full-page routes keep
+      // normal document scrolling.
+      const fillViewport = landingContentWithComponent.fillViewport === true;
       return (
         <A2UIPublicSurfaceLayer>
-          <div className="flex flex-col min-h-screen">
+          <div className={fillViewport ? 'flex h-[100dvh] flex-col overflow-hidden' : 'flex flex-col min-h-screen'}>
             <EnvironmentBanner />
             <ComponentPage />
           </div>
@@ -30367,6 +35666,22 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
   };
 
   const chatHeaderControls = buildHeaderControls(true);
+
+  const pushCalcToSheet = (calcs: CalcObject[]) => {
+    const text = buildCalcSheetNotes(calcs);
+    if (!text) return;
+    setPendingSheetNotes({
+      id: `calc-${Date.now().toString(36)}`,
+      text,
+      mode: 'sheet-notes',
+      merge: true,
+      title: calcs.length === 1 ? `CALC — ${calcs[0].name.toUpperCase()}` : 'AREA CALCULATIONS',
+    });
+  };
+  const openCalcFloatingSurface = () => openCalcSurface({
+    onPushToSheet: pushCalcToSheet,
+    onOpenSheetView: () => showView('sheetview'),
+  });
   // Unified tool shelf catalog: every workspace panel opens as a tab in the
   // same shelf instead of replacing the canvas or hiding in a dropdown.
   const toolShelfPanelCatalog: ShelfPanelCatalogItem[] = [
@@ -30374,11 +35689,20 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       id: 'raw-replay',
       title: 'Raw Replay',
       group: 'Field',
-      keywords: 'raw rw5 gsi tds 3d replay survey observations',
-      icon: <span className="flex h-3.5 w-3.5 items-center justify-center rounded-[3px] border border-cyan-300/30 text-[7px] font-bold tracking-tighter text-cyan-200">RR</span>,
+      keywords: 'raw rw5 gsi tds 3d replay survey observations layers basemap terrain vegetation trees contours grid scene style qa',
+      icon: <BrainCircuitIcon className="h-3.5 w-3.5" />,
       render: () => (
         <RawReplayToolPanel
           controller={rawReplay}
+          requestedTab={rawReplayRequestedTab}
+          onAddPoint={handleAddPoint}
+          onAddLine={handleAddLine}
+          canvasFollow={rawCanvasFollow}
+          onCanvasFollowChange={setRawCanvasFollow}
+          canvasShowSurface={rawCanvasShowSurface}
+          onCanvasShowSurfaceChange={setRawCanvasShowSurface}
+          canvasShowSurfaceLines={rawCanvasShowSurfaceLines}
+          onCanvasShowSurfaceLinesChange={setRawCanvasShowSurfaceLines}
           onRawFileChange={({ name, content }) => handleFileUploaded(content, name)}
           onClose={() => {
             setShowRawReplay(false);
@@ -30394,6 +35718,20 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       keywords: 'cad commands shortcuts keyboard draw modify',
       icon: <CodeBracketIcon className="h-3.5 w-3.5" />,
       render: () => renderWorkspaceTool('command-help', 'docked'),
+    },
+    {
+      id: 'calc',
+      title: 'Calc',
+      group: 'Data',
+      keywords: 'calc calculation area takeoff take-off impervious pervious acreage quantities table paper sheet',
+      icon: <TableCellsIcon className="h-3.5 w-3.5" />,
+      render: () => (
+        <A2UICalcManager
+          onPushToSheet={pushCalcToSheet}
+          onOpenSheetView={() => showView('sheetview')}
+          onPopOut={openCalcFloatingSurface}
+        />
+      ),
     },
     {
       id: 'annotate-manager',
@@ -30460,6 +35798,84 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       render: () => renderWorkspaceTool('wms-manager', 'docked'),
     },
     {
+      id: 'map',
+      title: 'Map Imagery',
+      group: 'Maps',
+      keywords: 'map imagery basemap aerial satellite tiles projection naip pasda google hybrid download area offline',
+      icon: <MapIcon className="h-3.5 w-3.5" />,
+      render: () => (
+        <A2UIMapSurface
+          presentation="docked"
+          mode3d={rawReplayCanvasActive ? {
+            enabled: rawReplay.showBasemap,
+            onToggleEnabled: rawReplay.setShowBasemap,
+            status: rawReplayMapStatus,
+            mapType: rawReplay.basemapType,
+            opacity: rawReplay.basemapOpacity,
+            onMapTypeChange: rawReplay.setBasemapType,
+            onOpacityChange: rawReplay.setBasemapOpacity,
+            extraContent: (
+              <RawReplayGroundUpscaleControl
+                controller={rawReplay}
+                apiKey={settings.userApiKey}
+              />
+            ),
+          } : undefined}
+          status={mapImageryStatus}
+          enabled={Boolean(settings.googleMaps?.enabled)}
+          tileDownloadsEnabled={settings.googleMaps?.tileDownloadsEnabled !== false}
+          showDownloadOverlay={settings.googleMaps?.showDownloadOverlay !== false}
+          onToggleEnabled={setMapImageryEnabled}
+          onToggleTileDownloads={setMapTileDownloadsEnabled}
+          onToggleDownloadOverlay={setMapDownloadOverlayVisible}
+          onSelectScope={setMapTileScopeMode}
+          onLoadArea={handleLoadMapAreaFromFlyout}
+          onStartDefineArea={handleStartDefineMapArea}
+          onCancelDefineArea={handleCancelDefineMapArea}
+          onClearDefinedArea={handleClearDefinedMapArea}
+          onDownloadTiles={handleDownloadMapTilesForArea}
+          tileDownloadProgress={mapTileDownloadProgress}
+          tileDownloadDisabledReason={settings.projection?.epsg
+            ? (mapImageryLockedForTrial
+              ? 'Map downloads are part of Business CAD — add your own Google Static Maps key in Settings → Map Imagery.'
+              : null)
+            : 'Set a project projection to download tiles.'}
+          selectedMapTileKey={selectedMapTile?.key ?? null}
+          onSelectMapTile={handleSelectMapTile}
+          exportEpsg={settings.projection?.epsg ?? null}
+          exportCrsLabel={settings.projection?.epsg
+            ? `${[settings.projection.state, settings.projection.zoneName].filter(Boolean).join(' ') || 'Project CRS'} · ${projectionDisplayCode(settings.projection.epsg)}`
+            : null}
+          onSelectProjection={openMapProjectionPicker}
+          onOpenSettings={openMapSettingsFromFlyout}
+          googleMaps={settings.googleMaps}
+          detectedStateAbbr={detectedProjectStateAbbr}
+          onUpdateGoogleMaps={patch => {
+            setSettings(prev => ({
+              ...prev,
+              googleMaps: {
+                ...(prev.googleMaps ?? {}),
+                enabled: prev.googleMaps?.enabled ?? false,
+                scale: prev.googleMaps?.scale ?? 2,
+                ...patch,
+              },
+            }));
+            if (rawReplayCanvasActive && patch.mapType) {
+              rawReplay.setBasemapType(patch.mapType);
+            }
+          }}
+        />
+      ),
+    },
+    {
+      id: 'area-of-interest',
+      title: 'Area of Interest',
+      group: 'Maps',
+      keywords: 'aoi address area of interest inclusion boundary clip parcels soils contours visual qa',
+      icon: <CrosshairsIcon className="h-3.5 w-3.5" />,
+      render: () => renderWorkspaceTool('area-of-interest', 'docked'),
+    },
+    {
       id: 'drafting-style-library',
       title: 'Drafting Style Library',
       group: 'Drafting',
@@ -30499,6 +35915,36 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       icon: <ClosureReportIcon className="h-3.5 w-3.5" />,
       render: () => renderWorkspaceTool('closure-report', 'docked'),
     },
+    {
+      id: 'parcel-data',
+      title: 'Parcel Data',
+      group: 'Data',
+      keywords: 'parcel owner legal value tax sale boundary export csv geojson',
+      icon: <TableCellsIcon className="h-3.5 w-3.5" />,
+      render: () => (
+        <ParcelDataPanel
+          parcels={parcelRecords}
+          projectEpsg={settings.projection?.epsg ?? null}
+          editable
+          focusParcelId={focusedParcel?.id ?? null}
+          canvasPickActive={isParcelPickMode}
+          onToggleCanvasPick={setIsParcelPickMode}
+          onParcelChange={handleUpdateParcelRecord}
+          onParcelFocus={handleParcelFocus}
+          onExportStandard={handleOpenBoundaryExport}
+          onOpenParcelGis={activeAgent === AgentType.DEED_READER
+            ? () => {
+                setIsParcelPanelVisible(true);
+                setIsParcelPanelDocked(true);
+                setIsParcelPanelMinimized(false);
+                setActiveBoundaryDockedTab('gis');
+                requestToolShelfTab('boundary-gis');
+                setIsToolShelfVisible(true);
+              }
+            : undefined}
+        />
+      ),
+    },
   ];
   const toolShelfPanelTool = (panelId: string): ShelfDefaultTool[] => {
     const panel = toolShelfPanelCatalog.find(item => item.id === panelId);
@@ -30514,6 +35960,16 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
   // The old sidebar's Tools & Panels tab lives directly below the command
   // reference in the shelf. Full-canvas views keep their existing actions.
   const toolShelfDefaultTools: ShelfDefaultTool[] = [
+    ...toolShelfPanelTool('calc'),
+    {
+      id: 'parcel-environment',
+      label: 'Parcel Environment',
+      icon: <CrosshairsIcon className="h-3.5 w-3.5" />,
+      onSelect: () => {
+        openToolShelfPanel('parcel-data');
+        setIsParcelPickMode(true);
+      },
+    },
     ...((rawFile || activeAgent === AgentType.RAW_REPLAY) ? toolShelfPanelTool('raw-replay') : []),
     {
       id: 'cad-standards',
@@ -30521,6 +35977,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       icon: <ToolbarStandardsIcon className="h-3.5 w-3.5" />,
       onSelect: () => showView('cadstandards'),
     },
+    ...toolShelfPanelTool('parcel-data'),
     ...toolShelfPanelTool('drafting-style-library'),
     ...toolShelfPanelTool('linetype-manager'),
     ...toolShelfPanelTool('hatch-manager'),
@@ -30543,6 +36000,8 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       onSelect: handleOpenTextEditorFromToolbar,
     },
     ...toolShelfPanelTool('wms-manager'),
+    ...toolShelfPanelTool('map'),
+    ...toolShelfPanelTool('area-of-interest'),
     ...toolShelfPanelTool('fieldbook-panel'),
     ...toolShelfPanelTool('cutsheet-panel'),
     ...toolShelfPanelTool('closure-report'),
@@ -30563,8 +36022,6 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
         }]
       : []),
   ];
-  const toolShelfHeaderControls = buildHeaderControls(false);
-
   const activeBoundaryFile = boundaryFiles.find(f => f.id === activeBoundaryFileId) ?? (boundaryFiles.length > 0 ? boundaryFiles[boundaryFiles.length - 1] : undefined);
   const activeBoundaryCallsCount = activeBoundaryFile?.calls?.length ?? 0;
 
@@ -30604,8 +36061,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       freeDeedsLimit={deedCreditSnapshot?.limit ?? FREE_DEED_LIMIT}
       freeDeedsUnlimited={Boolean(deedCreditSnapshot?.unlimited || isDeedMeterExempt)}
       onUpgrade={openDeedUpgradeDialog}
-      showRotatedBearings={showRotatedBearings}
-      onShowRotatedBearingsChange={setShowRotatedBearings}
+      onBearingLabelModeChange={handleBoundaryBearingLabelModeChange}
       onAssociatePoints={handleAssociatePointsToBoundary}
       onDisassociatePoint={handleDisassociatePointFromBoundary}
       onBestFitToPoints={handleBestFitBoundaryToPoints}
@@ -30617,15 +36073,24 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       summary={deedSummary ?? undefined}
       onOpenDescription={handleOpenBoundaryDescriptionInEditor}
       onOpenAlignmentTools={() => {
-        setBoundaryAlignmentDockMode('floating');
+        // Opening the tool only used to add it to the tool-shelf tab strip,
+        // which left it unselected (and the floating copy sat underneath the
+        // shelf), so the button looked dead. Surface it where the user is
+        // working: dock it beside a docked boundary panel, float it beside a
+        // floating one.
+        const showInShelf = boundaryDockMode !== 'floating' && activeVisualPanel === 'canvas';
+        setBoundaryAlignmentDockMode(showInShelf ? 'toolshelf' : 'floating');
         setIsBoundaryAlignmentOpen(true);
+        if (showInShelf) {
+          setIsToolShelfVisible(true);
+          requestToolShelfTab('boundary-align');
+        }
       }}
       pendingFileName={boundaryFiles.length === 0 && !deedSummary ? (deedFile?.name ?? 'Deed') : undefined}
       computingTractIds={computingTractIds}
       onComputeTract={(tractId, pob) => {
         if (isFreeTierTimeLocked) {
           setIsLockDismissed(false);
-          setShowHostCostReminder(true);
           return;
         }
         const t = deedSummary?.tracts.find(x => x.tractId === tractId);
@@ -30650,7 +36115,6 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       onComputeAll={() => {
         if (isFreeTierTimeLocked) {
           setIsLockDismissed(false);
-          setShowHostCostReminder(true);
           return;
         }
         pendingTractIdRef.current = null;
@@ -30664,7 +36128,6 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       onParseNow={() => {
         if (isFreeTierTimeLocked) {
           setIsLockDismissed(false);
-          setShowHostCostReminder(true);
           return;
         }
         void handleSendMessage('Extract all boundary descriptions from this deed.', AgentType.DEED_READER);
@@ -30684,15 +36147,15 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     />
   );
 
-  const renderBoundaryAlignment = (docked: boolean) => {
+  const renderBoundaryAlignment = (docked: boolean, floatingX?: number) => {
     if (!activeBoundaryFile) return null;
     return (
       <BoundaryAlignmentDialog
         file={activeBoundaryFile}
         boundaryFileCount={boundaryFiles.length}
         selectedPointNumber={selectedPoint?.pointNumber}
-        showRotatedBearings={showRotatedBearings}
         isDocked={docked}
+        defaultX={floatingX}
         onDockChange={(nextDocked) => {
           setBoundaryAlignmentDockMode(nextDocked ? 'toolshelf' : 'floating');
           if (nextDocked) {
@@ -30711,7 +36174,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
           setActiveBoundaryFileId(bfId);
           setBoundaryCornerAlignRequest({ token: Date.now(), movableBfId: bfId });
         }}
-        onShowRotatedBearingsChange={setShowRotatedBearings}
+        onBearingLabelModeChange={handleBoundaryBearingLabelModeChange}
       />
     );
   };
@@ -30795,6 +36258,8 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       }}
       onParcelResult={(result) => {
         setLastFetchedParcels(result.parcels);
+        setParcelRecords(result.parcelRecords);
+        recordParcelFacts(result.parcelRecords, 'County parcel data');
         setLastParcelEnrichment(result.enrichment ?? null);
         if (result.labelPoints.length > 0) {
           const ts = Date.now();
@@ -30854,22 +36319,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
         ].filter(Boolean).join(', ');
         await handleFetchEsriContours(entry.layers[0].url, 'description', desc);
       }}
-      onSteepSlopes={async () => {
-        const tin = steepSlopeTinSurfaces[0]
-          ?? buildTinFromPoints(points, { name: 'Auto Draft TIN' });
-        if (!tin) throw new Error('Need at least 3 points with elevations to build a TIN.');
-        const run = runSteepSlopeAnalysis(tin, { sourceTinId: tin.id });
-        const ssLines = steepSlopeRunToSurveyLines(tin, run);
-        setSteepSlopeRuns(prev => [...prev, run]);
-        setLines(prev => [
-          ...prev.filter(l => l.type !== 'steep-slope'),
-          ...ssLines,
-        ]);
-        logActionToFieldbook(
-          `Auto Draft: steep-slope analysis — ${run.keptTriangleCount}/${run.analyzedTriangleCount} triangles in kept slope bands.`
-        );
-        return { kept: run.keptTriangleCount, analyzed: run.analyzedTriangleCount };
-      }}
+      onSteepSlopes={handleAutoDraftSteepSlopes}
       onDismiss={() => setShowAutoDraftPanel(false)}
     />
   );
@@ -31331,7 +36781,8 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
         onImportTin={handleImportTin}
         onExportTin={() => handleExportTinSurface(undefined, 'landxml')}
         onCreateTinFromContours={() => handleCreateTinFromContours()}
-        canCreateTinFromContours={contourGenerations.length > 0}
+        canCreateTinFromContours={contourGenerations.length > 0 && closedTinBoundaryChoices.length > 0}
+        createTinHint={closedTinBoundaryChoices.length === 0 ? 'Draw or select a closed inclusion boundary or AOI first — every surface is bounded.' : undefined}
         isImportingTin={isImportingTin}
         tinImportProgress={tinImportProgress}
         tinImportStatus={tinImportStatus}
@@ -31435,13 +36886,18 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     >
       <SteepSlopePanel
         tinSurfaces={steepSlopeTinSurfaces}
+        contourGenerations={contourGenerations}
         onToggleTinSurfaceVisibility={handleToggleSteepSlopeTinSurfaceVisibility}
+        onCreateTinFromContours={(generationId) => handleCreateTinFromContours(generationId, { quiet: true })}
         onRunAnalysis={handleRunSteepSlopeFromPanel}
         inclusionBoundaries={inclusionBoundaries}
         steepSlopeSegmentCount={steepSlopeSegmentCount}
         onToggleGeometryVisibility={handleToggleSteepSlopeGeometryVisibility}
         onClearGeometry={handleClearSteepSlopeGeometry}
         onOpenReport={handleOpenSteepSlopeReport}
+        preCullOverlayAvailable={steepSlopePreCullOverlayAvailable}
+        preCullOverlayVisible={steepSlopePreCullOverlayVisible}
+        onTogglePreCullOverlay={handleToggleSteepSlopePreCullOverlay}
       />
     </FloatingPanel>
   );
@@ -32086,13 +37542,11 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                    <InitialAgentSelection 
                         onSelectAgent={handleAgentChange}
                         onSelectAgentToolOption={(agent) => {
-                          if (!hasLegalSignature && !hasSignedLegalAgreement()) {
-                            setShowLegalGate(true);
-                            return;
-                          }
-                          startSession();
-                          handleAgentChange(agent);
-                          setAgentChatOpenSignal(n => n + 1);
+                          runWithHomeGate(() => {
+                            startSession();
+                            handleAgentChange(agent);
+                            setAgentChatOpenSignal(n => n + 1);
+                          });
                         }}
                         onLoadSession={handleLoadSession}
                         onShowDoc={showDoc}
@@ -32106,7 +37560,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                         }}
                         onShowReleaseStages={showReleaseStages}
                         isC3DConnected={isC3DConnected}
-                        hasApiKey={Boolean(hasApiKey || hasLandSurvKey || hasServiceAccess || hasLsaiEnablingKey)}
+                        hasApiKey={Boolean(hasActiveUserOrLsaiKey || hasApiKey || hasLandSurvKey || hasServiceAccess || hasLsaiEnablingKey)}
                         geolocationError={geolocationError}
                         currentPosition={currentPosition}
                         version={APP_VERSION}
@@ -32120,100 +37574,77 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                           setApiKeyModalInitialTab('apikey');
                           setShowApiKeyModal(true);
                         }}
-                        onShowUpgrade={() => {
-                          setShowUpgradeModal(true);
-                        }}
-                        onOpenUaeSample={() => handleLaunchAgenticCad('sample-uae')}
+                        onShowUpgrade={openUpgradeModal}
                         cadStandardsLoaded={cadStandardsLoaded}
                         onLoadPoints={() => {
-                          // Don't queue any auto-open or session-start work until
-                          // the legal gate is cleared, otherwise the deferred
-                          // setTimeout can advance state behind the modal.
-                          if (!hasLegalSignature && !hasSignedLegalAgreement()) {
-                            setShowLegalGate(true);
-                            return;
-                          }
-                          setAutoOpenPointUpload(true);
-                          handleAgentChange(AgentType.POINT_EDITOR);
+                          runWithHomeGate(() => {
+                            setAutoOpenPointUpload(true);
+                            handleAgentChange(AgentType.POINT_EDITOR);
+                          });
                         }}
                         onOpenBoundaryEditor={() => {
-                          if (!hasLegalSignature && !hasSignedLegalAgreement()) {
-                            setShowLegalGate(true);
-                            return;
-                          }
-                          // Point the user at the first row once the blank editor opens.
-                          setIsAddCallRowPulsing(true);
-                          window.setTimeout(() => setIsAddCallRowPulsing(false), 12000);
-                          setIsBoundaryDialogDocked(true);
-                          setActiveBoundaryDockedTab('dialog');
-                          setIsToolShelfVisible(true);
-                          handleAgentChange(AgentType.DEED_READER);
-                          // Defer one tick so handleAgentChange's state updates settle
-                          // before we open the Boundary Editor scratch session.
-                          setTimeout(() => { handleDeedStartFromScratch(); }, 0);
+                          runWithHomeGate(() => {
+                            setIsAddCallRowPulsing(true);
+                            window.setTimeout(() => setIsAddCallRowPulsing(false), 12000);
+                            setIsBoundaryDialogDocked(true);
+                            setActiveBoundaryDockedTab('dialog');
+                            setIsToolShelfVisible(true);
+                            handleAgentChange(AgentType.DEED_READER);
+                            setTimeout(() => { handleDeedStartFromScratch(); }, 0);
+                          });
                         }}
                         onOpenBoundaryGis={() => {
-                          if (!hasLegalSignature && !hasSignedLegalAgreement()) {
-                            setShowLegalGate(true);
-                            return;
-                          }
-                          handleOpenBoundaryGis();
+                          runWithHomeGate(() => {
+                            handleOpenBoundaryGis();
+                          });
                         }}
                         onOpenCadStandards={() => {
-                          if (!hasLegalSignature && !hasSignedLegalAgreement()) {
-                            setShowLegalGate(true);
-                            return;
-                          }
-                          setIsInitialScreen(false);
-                          setActiveAgent(AgentType.CAD_MANAGER);
-                          handleOpenCadWorkspace();
+                          runWithHomeGate(() => {
+                            setIsInitialScreen(false);
+                            setActiveAgent(AgentType.CAD_MANAGER);
+                            handleOpenCadWorkspace();
+                          });
                         }}
                         onOpenGpsStakeout={() => {
-                          if (!hasLegalSignature && !hasSignedLegalAgreement()) {
-                            setShowLegalGate(true);
-                            return;
-                          }
-                          startSession();
-                          initializeGpsStakeoutAgent();
-                          setIsInitialScreen(false);
-                          setActiveAgent(AgentType.GPS_STAKEOUT);
-                          setGpsInitialTab('stakeout');
-                          setGpsPanelRequestId(value => value + 1);
-                          setIsGpsRoverPanelVisible(true);
-                          toggleToolDock('gpsStakeout', true);
-                          showView('canvas');
+                          runWithHomeGate(() => {
+                            startSession();
+                            initializeGpsStakeoutAgent();
+                            setIsInitialScreen(false);
+                            setActiveAgent(AgentType.GPS_STAKEOUT);
+                            setGpsInitialTab('stakeout');
+                            setGpsPanelRequestId(value => value + 1);
+                            setIsGpsRoverPanelVisible(true);
+                            toggleToolDock('gpsStakeout', true);
+                            showView('canvas');
+                          });
                         }}
                         onOpenGpsCollect={() => {
-                          if (!hasLegalSignature && !hasSignedLegalAgreement()) {
-                            setShowLegalGate(true);
-                            return;
-                          }
-                          startSession();
-                          initializeGpsStakeoutAgent();
-                          setIsInitialScreen(false);
-                          setActiveAgent(AgentType.GPS_STAKEOUT);
-                          setGpsInitialTab('collect');
-                          setGpsPanelRequestId(value => value + 1);
-                          setIsGpsRoverPanelVisible(true);
-                          toggleToolDock('gpsStakeout', true);
-                          showView('canvas');
+                          runWithHomeGate(() => {
+                            startSession();
+                            initializeGpsStakeoutAgent();
+                            setIsInitialScreen(false);
+                            setActiveAgent(AgentType.GPS_STAKEOUT);
+                            setGpsInitialTab('collect');
+                            setGpsPanelRequestId(value => value + 1);
+                            setIsGpsRoverPanelVisible(true);
+                            toggleToolDock('gpsStakeout', true);
+                            showView('canvas');
+                          });
                         }}
                         onOpenContouringFromGis={() => {
-                          if (!hasLegalSignature && !hasSignedLegalAgreement()) {
-                            setShowLegalGate(true);
-                            return;
-                          }
-                          startSession();
-                          setIsContourEsriPanelVisible(true);
-                          setIsContourEsriMinimized(false);
-                          toggleToolDock('contourEsri', true);
-                          handleAgentChange(AgentType.CONTOURING_AGENT);
+                          runWithHomeGate(() => {
+                            startSession();
+                            setIsContourEsriPanelVisible(true);
+                            setIsContourEsriMinimized(false);
+                            toggleToolDock('contourEsri', true);
+                            handleAgentChange(AgentType.CONTOURING_AGENT);
+                          });
                         }}
                         currentProjectionEpsg={settings.projection.epsg}
                         onShowClaudeSettings={() => setIsClaudeSettingsVisible(true)}
                         onProjectionSelect={(state, zoneName, epsg, proj4def, epoch) => {
                           try {
-                            if (proj4def) proj4.defs(`EPSG:${epsg}`, proj4def);
+                            if (proj4def) proj4.defs(projectionProj4Key(epsg), proj4DefinitionForProjection(epsg, proj4def));
                           } catch { /* ignore */ }
                           setSettings(prev => ({
                             ...prev,
@@ -32228,11 +37659,11 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                     {activeAgent === AgentType.DEED_READER && <DeedInput onDeedSubmitted={handleDeedSubmitted} onStartFromScratch={handleDeedStartFromScratch} onGoBack={handleGoBackFromUpload} backButtonTitle={isAddingData ? "Cancel" : "Go to Home Screen"} freeDeedsRemaining={deedCreditSnapshot?.remaining ?? null} freeDeedsLimit={deedCreditSnapshot?.limit ?? FREE_DEED_LIMIT} freeDeedsUnlimited={Boolean(deedCreditSnapshot?.unlimited || isDeedMeterExempt)} freeDeedsUnverified={Boolean(deedCreditSnapshot?.unverified)} onShowUpgrade={openDeedUpgradeDialog} onOpenGis={handleOpenBoundaryGis} />}
                     {activeAgent === AgentType.CIVIL_PLAN_EXPERT && <PlanInput onPlansSubmitted={handlePlansSubmitted} onGoBack={handleGoBackFromUpload} backButtonTitle={isAddingData ? "Cancel" : "Go to Home Screen"} />}
                     {activeAgent === AgentType.DXF_ANALYZER && <DxfInput onDxfUploaded={handleDxfUploaded} onGoBack={handleGoBackFromUpload} backButtonTitle={isAddingData ? "Cancel" : "Go to Home Screen"} />}
-                    {activeAgent === AgentType.GIS_AGENT && <GisInput onGisUploaded={handleGisUploaded} onGoBack={handleGoBackFromUpload} backButtonTitle={isAddingData ? "Cancel" : "Go to Home Screen"} inclusionBoundaries={inclusionBoundaries} activeInclusionBoundaryId={activeInclusionBoundaryId} hasInclusionLines={lines.some((l: SurveyLine) => l.type === 'inclusion')} getInclusionBboxWgs84={getInclusionBboxWgs84} />}
+                    {activeAgent === AgentType.GIS_AGENT && <GisInput onGisUploaded={handleGisUploaded} onUniversalGisFileDropped={handleUniversalGisFileDropped} onGoBack={handleGoBackFromUpload} backButtonTitle={isAddingData ? "Cancel" : "Go to Home Screen"} inclusionBoundaries={inclusionBoundaries} activeInclusionBoundaryId={activeInclusionBoundaryId} hasInclusionLines={lines.some((l: SurveyLine) => l.type === 'inclusion')} getInclusionBboxWgs84={getInclusionBboxWgs84} />}
                     {activeAgent === AgentType.TITLE_SEARCH && <DeedInput onDeedSubmitted={handleTitleSearchDeedSubmitted} onGoBack={handleGoBackFromUpload} backButtonTitle={isAddingData ? "Add More Deeds" : "Go to Home Screen"} />}
                     {activeAgent === AgentType.STANDARDS_COMPLIANCE && <StandardsComplianceInput onSessionStart={handleStandardsComplianceSessionStart} onGoBack={handleGoBackFromUpload} backButtonTitle={isAddingData ? "Cancel" : "Go to Home Screen"} />}
                     {activeAgent === AgentType.IMAGE_ANALYZER && <ImageInput onImagesSubmitted={handleImagesSubmitted} onGoBack={handleGoBackFromUpload} backButtonTitle={isAddingData ? "Cancel" : "Go to Home Screen"} />}
-                    {activeAgent === AgentType.CENTERLINE_STATIONING && <CenterlineInput onSessionStart={handleCenterlineSessionStart} onClFileUploaded={handleClFileUploaded} onGoBack={handleGoBackFromUpload} backButtonTitle={isAddingData ? "Cancel" : "Go to Home Screen"} />}
+                    {activeAgent === AgentType.CENTERLINE_STATIONING && <CenterlineInput onSessionStart={handleCenterlineSessionStart} onClFileUploaded={handleClFileUploaded} onGoBack={handleGoBackFromUpload} backButtonTitle={isAddingData ? "Cancel" : "Go to Home Screen"} onImportLandXml={() => setIsLandXmlImportOpen(true)} />}
                     {activeAgent === AgentType.POINT_EDITOR && <PointEditorInput onSessionStart={handlePointEditorSessionStart} onPointsUploaded={handlePointsUploaded} onGoBack={handleGoBackFromUpload} autoOpenUpload={autoOpenPointUpload} onAutoOpenHandled={() => setAutoOpenPointUpload(false)} />}
                   </>
                 )}
@@ -32242,6 +37673,34 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                     ref={canvasWorkspaceRef}
                     className="flex flex-1 min-h-0 relative"
                     style={{ '--tool-shelf-width': `${toolShelfWidth}px` } as React.CSSProperties}
+                    onDragOver={e => {
+                      if (e.dataTransfer?.types?.includes('Files')) {
+                        e.preventDefault();
+                      }
+                    }}
+                    onDrop={e => {
+                      if (e.defaultPrevented) return;
+                      const droppedFiles = Array.from(e.dataTransfer?.files ?? []);
+                      const gisDropped = droppedFiles.filter(f =>
+                        /\.(?:zip|shp|geojson|kml|kmz|gpx|tiff?)$/i.test(f.name),
+                      );
+                      if (gisDropped.length === 0) return;
+                      e.preventDefault();
+                      void (async () => {
+                        for (const f of gisDropped) {
+                          try {
+                            await handleUniversalGisFileDropped(f);
+                          } catch (err) {
+                            addNotification({
+                              kind: 'gis-input',
+                              severity: 'error',
+                              title: 'GIS File Drop Failed',
+                              message: err instanceof Error ? err.message : String(err),
+                            });
+                          }
+                        }
+                      })();
+                    }}
                 >
                     <div
                         ref={visualPanelAndEditorContainerRef}
@@ -32249,7 +37708,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                         // context. The desktop tool shelf is a sibling that rises
                         // above the portaled quick thought; mobile keeps the shelf
                         // below the full-screen menu (z-60).
-                        className="relative z-[35] flex flex-col min-w-0 flex-1"
+                        className={`relative ${isCommandDockExpanded ? 'z-[45]' : 'z-[35]'} flex flex-col min-w-0 flex-1`}
                         style={{
                             marginRight: showToolShelf
                                 ? 'var(--tool-shelf-width)'
@@ -32261,18 +37720,27 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                             above the tool shelf. The drawing area below stays inset. */}
                         <div
                             data-canvas-header
+                            data-developer-session={developerSessionActive ? 'true' : undefined}
                             style={showToolShelf ? {
                                 width: 'calc(100% + var(--tool-shelf-width))',
                                 marginRight: 'calc(-1 * var(--tool-shelf-width))',
                             } : undefined}
-                            className="relative z-40 overflow-visible flex-shrink-0 flex items-center gap-1.5 px-2 h-14 bg-[#0a0f16] border-b border-white/[0.06] light-theme:bg-white/60 light-theme:border-gray-300/40"
+                            className="relative z-40 flex-shrink-0 h-14 bg-[#0a0f16] border-b border-white/[0.06] light-theme:bg-white/60 light-theme:border-gray-300/40"
                         >
+                            {/* Phones cannot fit the full canvas toolbar. Keep every
+                                action reachable with a horizontal finger swipe instead
+                                of letting the right-hand controls fall off-screen. */}
+                            <div
+                                data-canvas-toolbar-scroll
+                                className="h-full w-full overflow-x-auto overscroll-x-contain touch-pan-x [scrollbar-width:none] [&::-webkit-scrollbar]:hidden md:overflow-visible"
+                            >
+                                <div className="flex h-full w-full items-center gap-1.5 px-2 max-md:w-max max-md:min-w-full">
                             <button onClick={() => setIsMobileMenuOpen(true)} className="p-2 md:hidden"><Bars3Icon className="h-[18px] w-[18px]"/></button>
                             {/* Workspace Back/Home live in the agent rail while it is open.
                                 When the rail closes they slide out into this header bar so
                                 navigation never disappears with the menu. */}
                             <div
-                                className={`flex items-center gap-1.5 overflow-hidden transition-[max-width,opacity,transform] duration-500 ease-out ${
+                                className={`flex shrink-0 items-center gap-1.5 overflow-hidden transition-[max-width,opacity,transform] duration-500 ease-out ${
                                     headerWorkspaceNavVisible
                                         ? 'max-w-[84px] translate-x-0 opacity-100'
                                         : 'pointer-events-none max-w-0 -translate-x-2 opacity-0'
@@ -32281,7 +37749,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                             >
                                 <button
                                     onClick={handleGoBackToInitialScreen}
-                                    className="p-2 rounded-md hover:bg-gray-700 text-gray-300 transition-colors"
+                                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md hover:bg-gray-700 text-gray-300 transition-colors"
                                     title="Go to Home Screen"
                                     tabIndex={headerWorkspaceNavVisible ? 0 : -1}
                                 >
@@ -32290,7 +37758,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                                 {canGoBack && (
                                     <button
                                         onClick={handleNavigateBack}
-                                        className="p-2 rounded-md hover:bg-gray-700 text-cyan-400 transition-colors"
+                                        className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md hover:bg-gray-700 text-cyan-400 transition-colors"
                                         title="Go Back"
                                         tabIndex={headerWorkspaceNavVisible ? 0 : -1}
                                     >
@@ -32318,6 +37786,31 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                             
                             
                             
+                            {/* Account shortcuts — Upgrade and Key sit beside File. */}
+                            <button
+                                type="button"
+                                onClick={openUpgradeModal}
+                                className="header-upgrade rounded-md p-2 text-xs font-medium text-gray-300 transition-colors hover:bg-gray-700 hover:text-gray-100"
+                                title="Upgrade your LandSurv.ai plan"
+                            >
+                                Upgrade
+                                <span className="header-upgrade-flare" aria-hidden="true">
+                                    <span className="header-upgrade-flare__sweep header-upgrade-flare__sweep--idle" />
+                                    <span className="header-upgrade-flare__sweep header-upgrade-flare__sweep--hover" />
+                                </span>
+                            </button>
+                            <button
+                                type="button"
+                                onClick={handleUnlockClick}
+                                className={`rounded-md p-2 text-xs font-medium transition-colors hover:bg-gray-700 ${
+                                    hasActiveUserOrLsaiKey
+                                        ? 'text-emerald-300 hover:text-emerald-200 light-theme:text-emerald-700 light-theme:hover:text-emerald-800'
+                                        : 'text-red-300 hover:text-red-200 light-theme:text-red-700 light-theme:hover:text-red-800'
+                                }`}
+                                title="Manage API keys and access"
+                            >
+                                Key
+                            </button>
                             {/* Open, save, and new project live together under File. */}
                             <div className="relative" ref={headerFileRef}>
                                 <button
@@ -32336,12 +37829,15 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                                     <span className="hidden sm:inline">File</span>
                                     <ChevronDownIcon className={`hidden h-3 w-3 transition-transform sm:block ${isHeaderFileOpen ? 'rotate-180' : ''}`} />
                                 </button>
-                                {isHeaderFileOpen && (
-                                    <div
-                                        role="menu"
-                                        data-testid="canvas-file-dropdown"
-                                        className="absolute left-0 top-full z-50 mt-1 w-60 overflow-hidden rounded-lg border border-gray-700 bg-gray-800 p-1.5 text-[12px] text-gray-300 shadow-xl light-theme:border-gray-300 light-theme:bg-white light-theme:text-gray-700"
-                                    >
+                                <HeaderDropdownPortal
+                                    isOpen={isHeaderFileOpen}
+                                    anchorRef={headerFileRef}
+                                    panelRef={headerFileMenuRef}
+                                    width={240}
+                                    testId="canvas-file-dropdown"
+                                    ariaLabel="File menu"
+                                    className="max-h-[70vh] w-60 max-w-[calc(100vw-1rem)] overflow-y-auto rounded-lg border border-gray-700 bg-gray-800 p-1.5 text-[12px] text-gray-300 shadow-xl light-theme:border-gray-300 light-theme:bg-white light-theme:text-gray-700"
+                                >
                                         <button
                                             type="button"
                                             role="menuitem"
@@ -32359,7 +37855,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                                             type="button"
                                             role="menuitem"
                                             data-testid="file-menu-save"
-                                            disabled={!isSessionActive}
+                                            disabled={!hasSessionProjectData}
                                             onClick={() => { setIsHeaderFileOpen(false); handleOpenSaveSessionModal(); }}
                                             className="flex w-full items-center gap-3 rounded-md p-2 text-left transition-colors hover:bg-white/[0.06] disabled:cursor-not-allowed disabled:opacity-40 light-theme:hover:bg-gray-200"
                                         >
@@ -32369,14 +37865,39 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                                                 <span className="text-[10px] font-normal text-gray-400">Package the current project as .lsvz</span>
                                             </span>
                                         </button>
+                                        <button
+                                            type="button"
+                                            role="menuitem"
+                                            data-testid="file-menu-download-dxf"
+                                            onClick={() => { setIsHeaderFileOpen(false); handleOpenDxfExportModal(); }}
+                                            className="flex w-full items-center gap-3 rounded-md p-2 text-left transition-colors hover:bg-white/[0.06] light-theme:hover:bg-gray-200"
+                                        >
+                                            <DownloadIcon className="h-[18px] w-[18px] shrink-0 text-sky-400" />
+                                            <span className="flex flex-col leading-tight">
+                                                <span>Download DXF</span>
+                                                <span className="text-[10px] font-normal text-gray-400">Export the current drawing as a DXF file</span>
+                                            </span>
+                                        </button>
+                                        <button
+                                            type="button"
+                                            role="menuitem"
+                                            data-testid="file-menu-import-landxml"
+                                            onClick={() => { setIsHeaderFileOpen(false); setIsLandXmlImportOpen(true); }}
+                                            className="flex w-full items-center gap-3 rounded-md p-2 text-left transition-colors hover:bg-white/[0.06] light-theme:hover:bg-gray-200"
+                                        >
+                                            <ArrowUpTrayIcon className="h-[18px] w-[18px] shrink-0 text-sky-400" />
+                                            <span className="flex flex-col leading-tight">
+                                                <span>Import LandXML</span>
+                                                <span className="text-[10px] font-normal text-gray-400">Add points, parcels, alignments or surfaces from .xml</span>
+                                            </span>
+                                        </button>
                                         <hr className="my-1 border-white/[0.07]" />
                                         <button
                                             type="button"
                                             role="menuitem"
                                             data-testid="file-menu-new"
-                                            disabled={!isSessionActive}
                                             onClick={() => { setIsHeaderFileOpen(false); handleRequestNewProject(); }}
-                                            className="flex w-full items-center gap-3 rounded-md p-2 text-left transition-colors hover:bg-white/[0.06] disabled:cursor-not-allowed disabled:opacity-40 light-theme:hover:bg-gray-200"
+                                            className="flex w-full items-center gap-3 rounded-md p-2 text-left transition-colors hover:bg-white/[0.06] light-theme:hover:bg-gray-200"
                                         >
                                             <PlusIcon className="h-[18px] w-[18px] shrink-0 text-cyan-400" />
                                             <span className="flex flex-col leading-tight">
@@ -32384,8 +37905,32 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                                                 <span className="text-[10px] font-normal text-gray-400">Start a blank workspace</span>
                                             </span>
                                         </button>
-                                    </div>
-                                )}
+                                        {developerSessionActive && (
+                                            <>
+                                                <hr className="my-1 border-white/[0.07]" />
+                                                <button
+                                                    type="button"
+                                                    role="menuitem"
+                                                    data-testid="file-menu-decision-inspector"
+                                                    onClick={() => {
+                                                        setIsHeaderFileOpen(false);
+                                                        setSettings(prev => ({ ...prev, debugA2UIDecisionInspector: true }));
+                                                        if (decisionInspectorDockMode === 'toolshelf') {
+                                                            requestToolShelfTab('a2ui-decision-inspector');
+                                                            setIsToolShelfVisible(true);
+                                                        }
+                                                    }}
+                                                    className="flex w-full items-center gap-3 rounded-md p-2 text-left transition-colors hover:bg-white/[0.06] light-theme:hover:bg-gray-200"
+                                                >
+                                                    <SparklesIcon className="h-[18px] w-[18px] shrink-0 text-[hotpink]" />
+                                                    <span className="flex flex-col leading-tight">
+                                                        <span>Decision 1 Inspector</span>
+                                                        <span className="text-[10px] font-normal text-gray-400">Owner-only shadow routing panel</span>
+                                                    </span>
+                                                </button>
+                                            </>
+                                        )}
+                                </HeaderDropdownPortal>
                             </div>
 
                             {activeVisualPanel === 'canvas' && (
@@ -32446,8 +37991,13 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                                         >
                                             Insert
                                         </button>
-                                        {isInsertMenuOpen && (
-                                            <div className="absolute left-0 top-full z-50 mt-1 w-64 overflow-hidden rounded-lg border border-gray-700 bg-gray-800 shadow-xl" role="menu">
+                                        <HeaderDropdownPortal
+                                            isOpen={isInsertMenuOpen}
+                                            anchorRef={insertMenuRef}
+                                            panelRef={insertMenuPanelRef}
+                                            width={256}
+                                            className="max-h-[70vh] w-64 max-w-[calc(100vw-1rem)] overflow-y-auto rounded-lg border border-gray-700 bg-gray-800 shadow-xl"
+                                        >
                                                 <div className="border-b border-gray-700 px-2.5 py-1.5 text-[10px] font-semibold uppercase tracking-wide text-gray-500">
                                                     Insert
                                                 </div>
@@ -32467,8 +38017,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                                                         <span className="text-[10px] leading-snug text-gray-400">Place a plan beneath the linework and align it to two point pairs.</span>
                                                     </span>
                                                 </button>
-                                            </div>
-                                        )}
+                                        </HeaderDropdownPortal>
                                     </div>
                                     <button
                                         onClick={() => handleOpenSpreadsheetEditor()}
@@ -32496,72 +38045,118 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                                     >
                                         Txt
                                     </button>
-                                    <button onClick={() => handleOpenDxfExportModal()} className="p-2 rounded-md hover:bg-gray-700 transition-colors flex items-center gap-1" title="Export DXF"><DownloadIcon className="h-[18px] w-[18px] text-gray-300"/><span className="text-xs font-medium text-gray-300">DXF</span></button>
-                                    <button
-                                        ref={mapButtonRef}
-                                        type="button"
-                                        data-map-button
-                                        data-testid="toolbar-map-imagery"
-                                        onClick={handleMapButtonClick}
-                                        aria-haspopup="dialog"
-                                        aria-expanded={isMapFlyoutOpen}
-                                        className={`flex items-center gap-1.5 px-2.5 py-2 rounded text-[11px] font-bold font-mono transition-colors ${
-                                            !settings.googleMaps?.enabled
-                                                ? 'hover:bg-gray-700 text-gray-300'
-                                                : settings.projection?.epsg
-                                                    ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
-                                                    : 'bg-amber-600 hover:bg-amber-700 text-white'
-                                        }`}
-                                        title={
-                                            !settings.googleMaps?.enabled
-                                                ? 'Map imagery: OFF — click to turn it on and see load status'
-                                                : !settings.projection?.epsg
-                                                    ? 'Map imagery needs a project projection — click to select one'
-                                                    : mapImageryStatus?.kind === 'loading'
-                                                        ? 'Map imagery is loading — click for progress'
-                                                        : 'Map imagery: ON — click for status and settings'
-                                        }
+                                    {(() => {
+                                        const map2dEnabled = Boolean(settings.googleMaps?.enabled);
+                                        const mapEnabled = rawReplayCanvasActive ? rawReplay.showBasemap : map2dEnabled;
+                                        const mapStatus = rawReplayCanvasActive && rawReplayMapStatus?.kind === 'loading'
+                                            ? rawReplayMapStatus
+                                            : mapImageryStatus?.kind === 'loading'
+                                                ? mapImageryStatus
+                                                : (rawReplayCanvasActive ? rawReplayMapStatus : mapImageryStatus);
+                                        const hasHeldArea = Boolean(
+                                            map2dEnabled &&
+                                            settings.projection?.epsg &&
+                                            settings.googleMaps?.tileDownloadsEnabled !== false &&
+                                            (mapImageryStatus?.availableAreaTiles ?? 0) > 0,
+                                        );
+                                        const mapLoading = mapStatus?.kind === 'loading';
+                                        const mapProgress = mapLoading && (mapStatus?.total ?? 0) > 0
+                                            ? `${mapStatus?.completed ?? 0}/${mapStatus?.total}`
+                                            : null;
+                                        // Split control: the left half is the imagery
+                                        // switch, the right half opens the docked Map
+                                        // A2UI panel.
+                                        const toggleTone = !mapEnabled
+                                            ? 'bg-gray-800 text-gray-300 hover:bg-gray-700'
+                                            : settings.projection?.epsg
+                                                ? 'bg-emerald-600 text-white hover:bg-emerald-500'
+                                                : 'bg-amber-600 text-white hover:bg-amber-500';
+                                        const settingsTone = !mapEnabled
+                                            ? 'bg-gray-900/80 text-gray-400 hover:bg-gray-700 hover:text-gray-200'
+                                            : settings.projection?.epsg
+                                                ? 'bg-emerald-700 text-emerald-50 hover:bg-emerald-600'
+                                                : 'bg-amber-700 text-amber-50 hover:bg-amber-600';
+                                        return (
+                                            <div
+                                                data-testid="toolbar-map-split"
+                                                className="flex shrink-0 items-stretch overflow-hidden rounded-md"
+                                            >
+                                                <button
+                                                    type="button"
+                                                    data-map-button
+                                                    data-testid="toolbar-map-imagery"
+                                                    onClick={handleMapButtonClick}
+                                                    aria-pressed={mapEnabled}
+                                                    className={`flex min-w-[44px] items-center justify-center gap-1.5 px-2 py-2 text-xs font-medium transition-colors ${toggleTone}`}
+                                                    title={
+                                                        !mapEnabled
+                                                            ? 'Map imagery: OFF — click to turn on'
+                                                            : !settings.projection?.epsg
+                                                                ? 'Projection required — click to turn off, use map settings to pick a CRS'
+                                                                : 'Map imagery: ON — click to turn off'
+                                                    }
+                                                >
+                                                    {mapLoading && (
+                                                        <span className="h-2.5 w-2.5 animate-spin rounded-full border border-white/40 border-t-white" aria-hidden="true" />
+                                                    )}
+                                                    <span>Map</span>
+                                                    {mapProgress && (
+                                                        <span className="font-mono text-[8px] tabular-nums text-white/75">{mapProgress}</span>
+                                                    )}
+                                                    {hasHeldArea && (
+                                                        <span
+                                                            aria-hidden="true"
+                                                            className="h-1.5 w-1.5 rounded-full bg-cyan-200 shadow-[0_0_6px_rgba(165,243,252,0.95)]"
+                                                        />
+                                                    )}
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    data-testid="toolbar-map-settings"
+                                                    onClick={openMapPanel}
+                                                    aria-label="Open map settings panel"
+                                                    title="Map settings — imagery source, tiles, projection, and download area (opens in the side panel)"
+                                                    className={`flex w-6 shrink-0 items-center justify-center border-l border-black/25 transition-colors ${settingsTone}`}
+                                                >
+                                                    <CogIcon className="h-3.5 w-3.5" />
+                                                </button>
+                                            </div>
+                                        );
+                                    })()}
+                                    <div
+                                        data-testid="toolbar-aoi-split"
+                                        className="flex shrink-0 items-stretch overflow-hidden rounded-md"
                                     >
-                                        {mapImageryStatus?.kind === 'loading' && (
-                                            <span className="h-2.5 w-2.5 animate-spin rounded-full border border-white/40 border-t-white" aria-hidden="true" />
-                                        )}
-                                        MAP
-                                    </button>
-                                    {isMapFlyoutOpen && mapFlyoutPos && (
-                                        <MapStatusFlyout
-                                            status={mapImageryStatus}
-                                            enabled={Boolean(settings.googleMaps?.enabled)}
-                                            position={mapFlyoutPos}
-                                            onClose={() => setIsMapFlyoutOpen(false)}
-                                            onToggleEnabled={setMapImageryEnabled}
-                                            onSelectProjection={openMapProjectionPicker}
-                                            onOpenSettings={openMapSettingsFromFlyout}
-                                        />
-                                    )}
-                                    <button
-                                        onClick={() => {
-                                            setAddressLookupError(null);
-                                            setIsAddressLookupOpen(true);
-                                        }}
-                                        className="p-2 rounded-md transition-colors text-xs font-medium text-gray-300 hover:bg-gray-700"
-                                        title="Address — zoom the canvas to a US street address or place"
-                                        aria-label="Zoom to address"
-                                        data-testid="toolbar-address-lookup"
-                                    >
-                                        Address
-                                    </button>
-                                    <button
-                                        onClick={() => {
-                                            setIsLayerPanelOpen(false);
-                                            openAoiSurface();
-                                        }}
-                                        className={`p-2 rounded-md transition-colors text-xs font-medium ${activeAoiBoundaryId ? 'bg-cyan-600 text-white hover:bg-cyan-700' : 'text-gray-300 hover:bg-gray-700'}`}
-                                        title={activeAoiBoundaryId ? 'AOI — an Area of Interest is held; open the AOI chips' : 'AOI — define and hold an Area of Interest for clipping and Surveyors Eye'}
-                                        aria-label="Open Area of Interest menu"
-                                        data-testid="toolbar-aoi"
-                                    >
-                                        AOI
-                                    </button>
+                                        <button
+                                            type="button"
+                                            onClick={() => {
+                                                setIsLayerPanelOpen(false);
+                                                handleAoiToggle();
+                                            }}
+                                            aria-pressed={Boolean(activeAoiBoundaryId)}
+                                            className={`px-2 py-2 text-xs font-medium transition-colors ${activeAoiBoundaryId || addressLookupBubble ? 'bg-cyan-600 text-white hover:bg-cyan-500' : 'text-gray-300 hover:bg-gray-700'}`}
+                                            title={activeAoiBoundaryId
+                                                ? 'Area of Interest: ON — click to release the held AOI'
+                                                : 'Area of Interest: OFF — click to re-arm the last AOI, or open AOI setup'}
+                                            aria-label={activeAoiBoundaryId ? 'Release the held Area of Interest' : 'Enable Area of Interest'}
+                                            data-testid="toolbar-aoi"
+                                        >
+                                            AOI
+                                        </button>
+                                        <button
+                                            type="button"
+                                            onClick={() => {
+                                                setIsLayerPanelOpen(false);
+                                                openAoiSurface();
+                                            }}
+                                            aria-label="Open Area of Interest panel"
+                                            title="AOI setup — draw, address lookup, inclusions, and held AOIs (opens in the side panel)"
+                                            data-testid="toolbar-aoi-settings"
+                                            className={`flex w-6 shrink-0 items-center justify-center border-l border-black/25 transition-colors ${activeAoiBoundaryId || addressLookupBubble ? 'bg-cyan-700 text-cyan-50 hover:bg-cyan-600' : 'text-cyan-300/80 hover:bg-gray-700 hover:text-cyan-200'}`}
+                                        >
+                                            <CogIcon className="h-3.5 w-3.5" />
+                                        </button>
+                                    </div>
 
                                     <div
                                         ref={canvasToolbarDockRef}
@@ -32575,7 +38170,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
 
                             {/* C3D Sync — mirror of the DLL connector: Sync button + active-drawing dropdown */}
                             {isC3DConnected && (
-                                <div className="relative flex items-center">
+                                <div ref={c3dDrawingsMenuAnchorRef} className="relative flex items-center">
                                     <span
                                         className={`px-2.5 py-1.5 rounded-full text-[10px] font-semibold flex items-center gap-1 ${
                                             c3dLiveSyncEnabled
@@ -32598,8 +38193,14 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                                         <span className="text-[10px] truncate">{c3dActiveDrawing ?? 'Civil 3D'}</span>
                                         <svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="shrink-0"><polyline points="6 9 12 15 18 9"/></svg>
                                     </button>
-                                    {c3dDrawingsMenuOpen && (
-                                        <div className="absolute right-0 top-full mt-1 w-64 bg-gray-800 border border-gray-700 rounded-lg shadow-xl z-50 overflow-hidden">
+                                    <HeaderDropdownPortal
+                                        isOpen={c3dDrawingsMenuOpen}
+                                        anchorRef={c3dDrawingsMenuAnchorRef}
+                                        panelRef={c3dDrawingsMenuPanelRef}
+                                        align="right"
+                                        width={256}
+                                        className="max-h-[70vh] w-64 max-w-[calc(100vw-1rem)] overflow-y-auto rounded-lg border border-gray-700 bg-gray-800 shadow-xl"
+                                    >
                                             <div className="px-2.5 py-1.5 text-[10px] font-semibold text-gray-500 uppercase tracking-wide border-b border-gray-700">
                                                 Civil 3D drawings ({c3dDrawings.length})
                                             </div>
@@ -32623,39 +38224,11 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                                                     {d.layerCount >= 0 && <span className="text-gray-500 text-[9px] shrink-0">{d.layerCount} layers</span>}
                                                 </button>
                                             ))}
-                                        </div>
-                                    )}
+                                    </HeaderDropdownPortal>
                                 </div>
                             )}
                             
                             <div className="flex-grow"></div>
-                            {/* Permanent shelf control. The command bar's small Tools tab
-                                can be covered by the docked view toolbar / timeline, so
-                                keep a labeled control in the header where it is always
-                                reachable. */}
-                            <button
-                                type="button"
-                                data-testid="canvas-toolshelf-button"
-                                onClick={() => {
-                                    if (showToolShelf) {
-                                        setIsToolShelfVisible(false);
-                                        return;
-                                    }
-                                    showView('canvas');
-                                    setIsToolShelfVisible(true);
-                                }}
-                                className={`flex items-center gap-1.5 rounded-md p-2 text-xs font-medium transition-colors ${
-                                    showToolShelf
-                                        ? 'bg-cyan-600 text-white hover:bg-cyan-700'
-                                        : 'text-gray-300 hover:bg-gray-700'
-                                }`}
-                                title={showToolShelf ? 'Hide the Agent Tools shelf' : 'Open the Agent Tools shelf'}
-                                aria-label={showToolShelf ? 'Hide the Agent Tools shelf' : 'Open the Agent Tools shelf'}
-                                aria-expanded={showToolShelf}
-                            >
-                                <TableCellsIcon className="h-[18px] w-[18px]" />
-                                <span className="hidden sm:inline">Tools</span>
-                            </button>
                             {/* Civil 3D connector status: green connected, red disconnected. */}
                             <button
                                 type="button"
@@ -32747,7 +38320,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                                         <button role="menuitem" onClick={() => { setIsHeaderHelpOpen(false); showInvestorForm(); }} className="flex w-full items-center gap-3 rounded-md p-2 text-left transition-colors hover:bg-white/[0.06] light-theme:hover:bg-gray-200">
                                             <CurrencyDollarIcon className="h-[18px] w-[18px] text-emerald-400" /> Investor Inquiry
                                         </button>
-                                        <a role="menuitem" href="https://github.com/msersen/Landsurv.ai_Public-/issues" target="_blank" rel="noopener noreferrer" onClick={() => setIsHeaderHelpOpen(false)} className="flex w-full items-center gap-3 rounded-md p-2 text-left transition-colors hover:bg-white/[0.06] light-theme:hover:bg-gray-200">
+                                        <a role="menuitem" href="https://github.com/LandSurvAi/landsurv-core/issues" target="_blank" rel="noopener noreferrer" onClick={() => setIsHeaderHelpOpen(false)} className="flex w-full items-center gap-3 rounded-md p-2 text-left transition-colors hover:bg-white/[0.06] light-theme:hover:bg-gray-200">
                                             <BugAntIcon className="h-[18px] w-[18px] text-yellow-400" /> Report a Bug
                                         </a>
                                         <a role="menuitem" href="https://github.com/LandSurvAi/landsurv-core" target="_blank" rel="noopener noreferrer" onClick={() => setIsHeaderHelpOpen(false)} className="flex w-full items-center gap-3 rounded-md p-2 text-left transition-colors hover:bg-white/[0.06] light-theme:hover:bg-gray-200">
@@ -32757,7 +38330,20 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                                     document.body,
                                 )}
                             </div>
-                            <button onClick={() => setIsGridVisible(v => !v)} className={`p-2 rounded-md transition-colors ${isGridVisible ? 'bg-cyan-600 hover:bg-cyan-700' : 'hover:bg-gray-700'}`} title={isGridVisible ? 'Hide background grid' : 'Show background grid'}><GridIcon className={`h-[18px] w-[18px] ${isGridVisible ? 'text-white' : 'text-gray-400'}`}/></button>
+                            <button
+                                type="button"
+                                onClick={() => setIsGridVisible(v => !v)}
+                                className={`rounded-md p-2 text-xs font-medium transition-colors ${
+                                    isGridVisible
+                                        ? 'bg-cyan-500/10 text-cyan-300 hover:bg-cyan-500/15 light-theme:text-cyan-700'
+                                        : 'text-gray-300 hover:bg-gray-700 hover:text-gray-100'
+                                }`}
+                                title={isGridVisible ? 'Hide background grid' : 'Show background grid'}
+                                aria-label={isGridVisible ? 'Hide background grid' : 'Show background grid'}
+                                aria-pressed={isGridVisible}
+                            >
+                                Grid
+                            </button>
                             <button
                                 onClick={showSettings}
                                 className="p-2 rounded-md transition-colors hover:bg-gray-700 text-gray-300"
@@ -32767,6 +38353,8 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                                 <CogIcon className="h-[18px] w-[18px]" />
                             </button>
                             <NotificationCenter notifications={headerNotifications} onDismiss={dismissNotification} onClearAll={clearNotifications} />
+                                </div>
+                            </div>
                         </div>
                         {/* Visual Panel Area */}
                         <div className="flex-grow min-h-0 relative">
@@ -32787,7 +38375,26 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                              />
                            )}
                            <div className="absolute inset-0">
+                             {activeVisualPanel === 'canvas' && rawFile && activeAgent === AgentType.RAW_REPLAY && !showRawReplay && !showProject3D && !showWelcome && (
+                               <button
+                                 type="button"
+                                 data-testid="raw-replay-3d-switch"
+                                 onClick={handleRawIntakeOpenReplay}
+                                 title="Open this raw field record in the 2D and 3D replay"
+                                 aria-label="Open Raw Replay"
+                                 className="black-hole-btn black-hole-btn--cyan absolute left-1/2 top-3 z-[70] inline-flex -translate-x-1/2 items-center gap-2 rounded-full px-3 py-1.5 text-[10px] font-bold uppercase tracking-[0.08em] text-white shadow-xl"
+                               >
+                                 <span className="font-mono text-[8px] font-semibold tracking-[0.12em] text-white/55">Raw File</span>
+                                 <span aria-hidden="true" className="h-3 w-px bg-white/20" />
+                                 <span className="text-cyan-100">Open Raw Replay</span>
+                                 <span aria-hidden="true" className="text-cyan-300">→</span>
+                               </button>
+                             )}
                              {activeVisualPanel === 'canvas' && showRawReplay && (
+                               // Cover the underlying canvas to the command bar. Quick
+                               // Thought is allowed to overlay the replay transport and
+                               // can be dismissed from its card; reserving its height
+                               // here exposed a dead canvas strip beneath the transport.
                                <RawReplayCanvas
                                  controller={rawReplay}
                                  projectPoints={visibleProjectPoints}
@@ -32801,11 +38408,27 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                                  rasterUnderlays={rasterUnderlays}
                                  textAnnotations={textAnnotations}
                                  settings={settings}
-                                 onRequestProjection={openMapProjectionPicker}
+                                 onMapStatusChange={setRawReplayMapStatus}
+                                 sceneContext={rawReplaySceneContext}
+                                 onSceneContextChange={setRawReplaySceneContext}
+                                 sceneEnvironment={rawReplaySceneEnvironment}
+                                 onSceneEnvironmentChange={setRawReplaySceneEnvironment}
                                  onAddPoint={handleAddPoint}
                                  onAddLine={handleAddLine}
-                                 nextAvailablePointNumber={nextAvailablePointNumber}
-                                 bottomInset={commandBarHeight + (quickThoughtHeight > 0 ? quickThoughtHeight + 40 : 0)}
+                                 nextAvailablePointNumber={Number(nextAvailablePointNumber) || 1000}
+                                 onOpenLayersPanel={() => {
+                                   setRawReplayRequestedTab(prev => ({ tab: 'settings', nonce: (prev?.nonce ?? 0) + 1 }));
+                                   openToolShelfPanel('raw-replay');
+                                 }}
+                                 layersPanelDocked={false}
+                                 canvasFollow={rawCanvasFollow}
+                                 onCanvasFollowChange={setRawCanvasFollow}
+                                 canvasShowSurface={rawCanvasShowSurface}
+                                 onCanvasShowSurfaceChange={setRawCanvasShowSurface}
+                                 canvasShowSurfaceLines={rawCanvasShowSurfaceLines}
+                                 onCanvasShowSurfaceLinesChange={setRawCanvasShowSurfaceLines}
+                                 onCanvasViewportChange={setRawCanvasCenterFraction}
+                                 bottomInset={commandBarHeight}
                                />
                              )}
                              {activeVisualPanel === 'canvas' && showProject3D && !showRawReplay && (
@@ -32825,15 +38448,17 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                                  onRequestProjection={openMapProjectionPicker}
                                  onAddPoint={handleAddPoint}
                                  onAddLine={handleAddLine}
-                                 nextAvailablePointNumber={nextAvailablePointNumber}
+                                 nextAvailablePointNumber={Number(nextAvailablePointNumber) || 1000}
                                  onClose={() => setShowProject3D(false)}
                                />
                              )}
                              {activeVisualPanel === 'canvas' ? (
                                     <>
                                     <DrawingCanvas 
+                                        key={`canvas-${sessionResetNonce}`}
                                         forcedAgent={settings.forceAgent ?? null}
                                         ref={canvas2dRef}
+                                        onMarkupSend={() => { void handleMarkupSend(); }}
                                         isDesktop={isDesktop}
                                         onCommandBarHeightChange={setCommandBarHeight}
                                         onQuickThoughtHeightChange={setQuickThoughtHeight}
@@ -32852,6 +38477,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                                         standaloneA2UIMessage={standaloneA2UIMessage}
                                         agentChatOpenSignal={agentChatOpenSignal}
                                         quickThoughtDismissSignal={quickThoughtDismissSignal}
+                                        markupFocusSignal={markupFocusSignal}
                                         boundaryQuickActions={
                                             activeAgent === AgentType.DEED_READER
                                                 ? {
@@ -32861,7 +38487,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                                                 }
                                                 : undefined
                                         }
-                                        workflowThought={rawIntakeThought ?? gimbalVisionThought ?? pointWorkflowThought ?? rasterUnderlayWorkflowThought}
+                                        workflowThought={pointEfficiencyThought ?? gimbalVisionThought ?? pointWorkflowThought ?? rasterUnderlayWorkflowThought}
                                         quickThoughtHint={sketchQuickThoughtHint}
                                         keyInfo={{
                                             label: activeKeyStatusLabel,
@@ -32879,14 +38505,15 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                                                     : handleUnlockClick,
                                         }}
                                         initialTransform={canvasTransform}
+                                        onUserViewportChange={handleCanvasUserViewportChange}
                                         redlineGhosts={activeAgent === AgentType.REDLINE_AGENT ? redlineGhosts : []}
                                         selectedRedlineItemId={selectedRedlineItemId}
                                         onSelectRedlineItem={setSelectedRedlineItemId}
-                                        points={streamPreviewPoints.length > 0 ? [...points, ...streamPreviewPoints.filter(sp => !points.some(p => p.pointNumber === sp.pointNumber))] : points} 
-                                        lines={streamPreviewLines.length > 0 ? [...visibleLines, ...streamPreviewLines] : visibleLines} 
-                                        contourLabels={contourLabels}
-                                        contourGenerations={contourGenerations}
-                                        contourBlendPreview={contourBlendPreviewResult.preview}
+                                        points={canvasPreviewPoints}
+                                        lines={canvasPreviewLines}
+                                        contourLabels={canvasSurfaceLinesHidden ? [] : contourLabels}
+                                        contourGenerations={canvasSurfaceLinesHidden ? [] : contourGenerations}
+                                        contourBlendPreview={canvasSurfaceLinesHidden ? null : contourBlendPreviewResult.preview}
                                         onMoveContourLabel={handleMoveContourLabel}
                                         contourLabelTool={contourLabelTool}
                                         onContourLabelStrike={handleContourLabelStrike}
@@ -32895,7 +38522,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                                         centerlines={visibleCenterlines}
                                         customSymbols={customSymbols}
                                         enabledBuiltinSymbolIds={enabledBuiltinSymbolIds}
-                                        tinSurfaces={activeAgent === AgentType.STEEP_SLOPE_AGENT ? steepSlopeTinSurfaces : tinSurfaces}
+                                        tinSurfaces={canvasSurfaceHidden ? [] : (activeAgent === AgentType.STEEP_SLOPE_AGENT ? steepSlopeTinSurfaces : tinSurfaces)}
                                         pointLayers={pointLayers} 
                                         pointStudio={pointStudioState}
                                         onLayerToggle={handleLayerToggle}
@@ -32967,6 +38594,8 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                                         onRedrawAndShowAll={handleRedrawAndShowAll}
                                         onOpenDxfExportModal={handleOpenDxfExportModal}
                                         isLayerPanelOpen={isLayerPanelOpen}
+                                        isDataVisibilityOpen={isDataVisibilityOpen}
+                                        onOpenDataVisibility={toggleDataVisibilityPanel}
                                         setIsLayerPanelOpen={setIsLayerPanelOpen}
                                         activeAccent={activeAccent}
                                         currentPosition={currentPosition}
@@ -32996,6 +38625,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                                         onToggleTinShading={() => setIsTinShadingEnabled(v => !v)}
                                         onAddBoundaryCall={handleAddBoundaryCall}
                                         onConvertSelectionToBoundary={handleConvertSelectionToBoundary}
+                                        onConvertSelectionToInclusion={handleConvertSelectionToInclusion}
                                         onComputeCurrentClosure={handleComputeCurrentClosure}
                                         dimensions={dimensions}
                                         onAddDimension={handleAddDimension}
@@ -33024,6 +38654,11 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                                         setAnnotationScale={setAnnotationScale}
                                         parcelLabels={parcelLabels}
                                         parcelSummaries={lastFetchedParcels}
+                                        highlightedParcel={focusedParcel}
+                                        highlightedMapTile={highlightedMapTile}
+                                        onParcelSelectionChange={handleCanvasParcelSelection}
+                                        parcelPickMode={isParcelPickMode}
+                                        onParcelPickAt={handleCanvasParcelPick}
                                         gisFeatures={gisFeatures}
                                         mapAreaLabels={areaLabels}
                                         parcelLabelFormatter={parcelLabelFormatter}
@@ -33036,8 +38671,14 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                                         onUpdateTextAnnotation={handleUpdateTextAnnotation}
                                         onDeleteTextAnnotation={handleDeleteTextAnnotation}
                                         boundaryFiles={boundaryFiles}
+                                        rawSurvey={rawReplay.survey}
+                                        allProjectLines={lines}
+                                        inclusionBoundaries={inclusionBoundaries}
+                                        aoiBoundaries={aoiBoundaries}
+                                        activeAoiBoundaryId={activeAoiBoundaryId}
+                                        activeInclusionBoundaryId={activeInclusionBoundaryId}
+                                        addressBubble={addressLookupBubble}
                                         activeBoundaryFileId={activeBoundaryFileId}
-                                        showRotatedBearings={showRotatedBearings}
                                         onToggleBoundaryCallLabelRotation={handleToggleBoundaryCallLabelRotation}
                                         onSwapBoundaryCallBearingDirection={handleSwapBoundaryCallBearingDirection}
                                         onUpdateLine={handleUpdateLine}
@@ -33295,6 +38936,8 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                                             }}
                                             onParcelResult={(result) => {
                                                 setLastFetchedParcels(result.parcels);
+                                                setParcelRecords(result.parcelRecords);
+                                                recordParcelFacts(result.parcelRecords, 'County parcel data');
                                                 setLastParcelEnrichment(result.enrichment ?? null);
                                                 if (result.labelPoints.length > 0) {
                                                     const ts = Date.now();
@@ -33354,177 +38997,46 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                                                 ].filter(Boolean).join(', ');
                                                 await handleFetchEsriContours(entry.layers[0].url, 'description', desc);
                                             }}
-                                            onSteepSlopes={async () => {
-                                                // Reuse the shared survey-points TIN when available so the run's
-                                                // sourceTinId resolves in the Steep Slope agent's report panel.
-                                                const tin = steepSlopeTinSurfaces[0]
-                                                    ?? buildTinFromPoints(points, { name: 'Auto Draft TIN' });
-                                                if (!tin) throw new Error('Need at least 3 points with elevations to build a TIN.');
-                                                const run = runSteepSlopeAnalysis(tin, { sourceTinId: tin.id });
-                                                const ssLines = steepSlopeRunToSurveyLines(tin, run);
-                                                setSteepSlopeRuns(prev => [...prev, run]);
-                                                setLines(prev => [
-                                                    ...prev.filter(l => l.type !== 'steep-slope'),
-                                                    ...ssLines,
-                                                ]);
-                                                logActionToFieldbook(
-                                                    `Auto Draft: steep-slope analysis � ${run.keptTriangleCount}/${run.analyzedTriangleCount} triangles in kept slope bands.`
-                                                );
-                                                return { kept: run.keptTriangleCount, analyzed: run.analyzedTriangleCount };
-                                            }}
+                                            onSteepSlopes={handleAutoDraftSteepSlopes}
                                             onDismiss={() => setShowAutoDraftPanel(false)}
                                         />
                                     )}
                                     
-                                    {/* Floating Data Visibility dialog (canvas toolbar Layers button) */}
-                                    {isLayerPanelOpen && (() => {
-                                        const headerBottom = (typeof document !== 'undefined'
-                                            ? document.querySelector<HTMLElement>('[data-canvas-header]')?.getBoundingClientRect().bottom
-                                            : null) ?? 56;
-                                        const defaultPos = { x: Math.max(8, window.innerWidth - 406), y: headerBottom + 12 };
-                                        const dvPos = dataVisibilityPos || defaultPos;
-                                        const handleDvDrag = (e: React.MouseEvent) => {
-                                            e.preventDefault();
-                                            dataVisibilityDragState.current = { dragging: true, startX: e.clientX, startY: e.clientY, startPosX: dvPos.x, startPosY: dvPos.y };
-                                            const onMove = (ev: MouseEvent) => {
-                                                if (!dataVisibilityDragState.current.dragging) return;
-                                                setDataVisibilityPos({ x: Math.max(8, dataVisibilityDragState.current.startPosX + (ev.clientX - dataVisibilityDragState.current.startX)), y: Math.max(headerBottom + 12, dataVisibilityDragState.current.startPosY + (ev.clientY - dataVisibilityDragState.current.startY)) });
-                                            };
-                                            const onUp = () => { dataVisibilityDragState.current.dragging = false; window.removeEventListener('mousemove', onMove); window.removeEventListener('mouseup', onUp); };
-                                            window.addEventListener('mousemove', onMove);
-                                            window.addEventListener('mouseup', onUp);
-                                        };
-                                        // Portal to the document body so the canvas container's
-                                        // z-[35] stacking context cannot trap the dialog behind
-                                        // the tool shelf (z-[9986]).
-                                        return createPortal((
-                                            <div
-                                                data-testid="data-visibility-dialog"
-                                                className="fixed flex flex-col overflow-hidden rounded-2xl border border-cyan-300/20 bg-[#070e18]/[0.985] text-slate-200 shadow-[0_28px_80px_-20px_rgba(0,0,0,0.95)] backdrop-blur-xl"
-                                                style={{ left: dvPos.x, top: dvPos.y, width: 'min(390px, calc(100vw - 16px))', maxHeight: 'calc(100dvh - 88px)', zIndex: 9987 }}
-                                            >
-                                                <div
-                                                    className="flex shrink-0 cursor-grab select-none items-center justify-between gap-2 border-b border-white/[0.07] bg-gradient-to-br from-cyan-400/[0.10] via-transparent to-transparent px-3 py-2.5 active:cursor-grabbing"
-                                                    onMouseDown={handleDvDrag}
-                                                    title="Drag to move"
-                                                >
-                                                    <div className="flex min-w-0 items-center gap-2.5">
-                                                        <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-cyan-300/25 bg-cyan-400/10 text-cyan-200">
-                                                            <LayersIcon className="h-3.5 w-3.5" />
-                                                        </span>
-                                                        <div className="min-w-0">
-                                                            <div className="flex items-center gap-1.5">
-                                                                <span className="truncate text-[12px] font-semibold text-slate-100">Data Visibility</span>
-                                                                <span className="rounded-full border border-cyan-300/25 bg-cyan-400/10 px-1.5 py-0.5 font-mono text-[8px] font-bold uppercase tracking-[0.12em] text-cyan-200">A2UI</span>
-                                                            </div>
-                                                            <p className="truncate text-[9px] text-slate-500">Canvas layers, point labels &amp; overlays</p>
-                                                        </div>
-                                                    </div>
-                                                    <button
-                                                        type="button"
-                                                        onClick={() => setIsLayerPanelOpen(false)}
-                                                        onMouseDown={event => event.stopPropagation()}
-                                                        className="rounded-md border border-transparent p-1 text-slate-500 transition-colors hover:border-white/[0.12] hover:bg-white/[0.05] hover:text-slate-100"
-                                                        title="Close"
-                                                        aria-label="Close Data Visibility"
-                                                    >
-                                                        <svg viewBox="0 0 24 24" className="h-3.5 w-3.5" fill="none" stroke="currentColor" strokeWidth="2"><path d="M6 18L18 6M6 6l12 12"/></svg>
-                                                    </button>
-                                                </div>
-                                                {/* Current drawing layer selector */}
-                                                <div className="shrink-0 border-b border-white/[0.06] px-3 py-2">
-                                                    <div className="rounded-lg border border-white/[0.07] bg-black/20 px-2 py-1.5">
-                                                        <div className="flex items-center gap-2">
-                                                            <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md border border-amber-300/20 bg-amber-400/10 text-amber-300">
-                                                                <svg viewBox="0 0 24 24" className="h-3 w-3" fill="none" stroke="currentColor" strokeWidth="2"><path d="M15.232 5.232l3.536 3.536m-2.036-5.036a2.5 2.5 0 113.536 3.536L6.5 21.036H3v-3.572L16.732 3.732z"/></svg>
-                                                            </span>
-                                                            <span className="shrink-0 text-[8.5px] font-bold uppercase tracking-[0.12em] text-slate-500">Drawing layer</span>
-                                                            {activeCadLayers.length > 0 ? (
-                                                                <select
-                                                                    value={activeDrawingLayer}
-                                                                    onChange={e => setActiveDrawingLayer(e.target.value)}
-                                                                    className="h-6 min-w-0 flex-1 appearance-none rounded-md border border-amber-300/20 bg-amber-400/[0.06] px-1.5 font-mono text-[9.5px] text-amber-100 outline-none transition-colors focus:border-amber-300/50"
-                                                                    title="Layer assigned to manually drawn lines"
-                                                                >
-                                                                    <option value="" className="bg-[#0a0f16]">(AI selects layer)</option>
-                                                                    {activeCadLayers.map(l => <option key={l.name} value={l.name} className="bg-[#0a0f16]">{l.name}</option>)}
-                                                                </select>
-                                                            ) : (
-                                                                <span className="min-w-0 flex-1 truncate text-[9.5px] italic text-slate-500">No CAD standard loaded. AI selects layers.</span>
-                                                            )}
-                                                        </div>
-                                                        <p className="mt-1 pl-7 text-[8.5px] text-slate-600">Manual linework only. AI agents smart-select.</p>
-                                                    </div>
-                                                </div>
-                                                <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-                                                    <LayerManagerPanel
-                                                        hideHeader
-                                                        pointLists={pointLists}
-                                                        onTogglePointListVisibility={handleTogglePointListVisibility}
-                                                        linesVisible={linesVisible}
-                                                        onSetLinesVisible={setLinesVisible}
-                                                        centerlinesVisible={centerlinesVisible}
-                                                        onSetCenterlinesVisible={setCenterlinesVisible}
-                                                        pointLayers={pointLayers}
-                                                        onLayerToggle={handleLayerToggle}
-                                                        onLayerColorChange={handleLayerColorChange}
-                                                        wmsServices={wmsServices}
-                                                        activeWmsLayers={activeWmsLayers}
-                                                        onToggleWmsLayer={handleToggleWmsLayer}
-                                                        offlineMapAreas={offlineMapAreas}
-                                                        onToggleOfflineMapAreaVisibility={handleToggleOfflineMapAreaVisibility}
-                                                        cadLayers={activeCadLayers}
-                                                        cadLayerVisibility={cadLayerVisibility}
-                                                        cadLayerColors={cadLayerColorMap}
-                                                        onToggleCadLayer={handleToggleCadLayer}
-                                                        onCadLayerColorChange={handleCadLayerColorChange}
-                                                        cadLayerLinetypes={layerLinetypeMap}
-                                                        cadLinetypeOptions={cadLinetypeOptions}
-                                                        onCadLayerLinetypeChange={(name, lineType) => handleCadLayerPropertyChange(name, { lineType })}
-                                                        inclusionBoundaries={inclusionBoundaries.map(b => ({ id: b.id, name: b.name, polylineId: b.polylineId }))}
-                                                        inclusionBoundaryVisibility={(() => {
-                                                            const v: Record<string, boolean> = {};
-                                                            for (const b of inclusionBoundaries) {
-                                                                const any = lines.find(l => l.polylineId === b.polylineId);
-                                                                v[b.polylineId] = any ? !any.hidden : true;
-                                                            }
-                                                            return v;
-                                                        })()}
-                                                        inclusionBoundarySegmentCounts={(() => {
-                                                            const m: Record<string, number> = {};
-                                                            for (const l of lines) {
-                                                                if (l.type === 'inclusion' && l.polylineId) {
-                                                                    m[l.polylineId] = (m[l.polylineId] || 0) + 1;
-                                                                }
-                                                            }
-                                                            return m;
-                                                        })()}
-                                                        onToggleInclusionBoundary={(id) => {
-                                                            const b = inclusionBoundaries.find(x => x.id === id);
-                                                            if (!b) return;
-                                                            // Determine current visibility from ANY line in the group,
-                                                            // then write the inverted state to EVERY line in the group.
-                                                            const any = lines.find(l => l.polylineId === b.polylineId);
-                                                            const isHidden = !!(any && any.hidden);
-                                                            const nextHidden = !isHidden;
-                                                            setLines(prev => prev.map(l =>
-                                                                l.polylineId === b.polylineId
-                                                                    ? { ...l, hidden: nextHidden ? true : undefined }
-                                                                    : l
-                                                            ));
-                                                        }}
-                                                    />
-                                                </div>
-                                            </div>
-                                        ), document.body);
-                                    })()}
+                                    {/* Data Visibility floats only when explicitly moved out of the tool shelf. */}
+                                    {isLayerPanelOpen && dataVisibilityDockMode === 'floating' && (
+                                        <FloatingPanel
+                                            title="Data Visibility"
+                                            dockMode="floating"
+                                            onDockModeChange={handleDataVisibilityDockModeChange}
+                                            onClose={closeDataVisibilityPanel}
+                                            initialX={typeof window !== 'undefined' ? Math.max(8, window.innerWidth - 446) : 8}
+                                            initialY={68}
+                                            width="min(430px, 94vw)"
+                                            maxHeight="88vh"
+                                            accentBorder="border-cyan-400/40"
+                                        >
+                                            {renderDataVisibilityPanel({ helpTopicId: 'data-visibility-overview' })}
+                                        </FloatingPanel>
+                                    )}
                                     {/* Boundary Editor overlay � shown when there are boundary files */}
                                     {/* Boundary Editor: Render floating ONLY when explicitly popped out */}
                                     {isBoundaryEditorVisible && (boundaryFiles.length > 0 || Boolean(deedFile)) && boundaryDockMode === 'floating' && (
                                         renderBoundaryEditor('floating')
                                     )}
                                     {isBoundaryAlignmentOpen && activeBoundaryFile && boundaryAlignmentDockMode === 'floating' && (
-                                        renderBoundaryAlignment(false)
+                                        // Place the floating dialog clear of whichever right-side rail is
+                                        // open (tool shelf, agent chat) instead of underneath it.
+                                        renderBoundaryAlignment(
+                                            false,
+                                            typeof window !== 'undefined'
+                                                ? Math.max(
+                                                    12,
+                                                    window.innerWidth
+                                                      - Math.max(showToolShelf ? toolShelfWidth : 0, isChatPanelVisible ? chatPanelWidth : 0)
+                                                      - 414,
+                                                )
+                                                : undefined,
+                                        )
                                     )}
 
                                     {/* County Parcels / GIS: Render floating ONLY when explicitly popped out */}
@@ -33703,6 +39215,8 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                                         cadLayerLinetypes={layerLinetypeMap}
                                         cadLinetypeOptions={cadLinetypeOptions}
                                         onCadLayerLinetypeChange={(name, lineType) => handleCadLayerPropertyChange(name, { lineType })}
+                                        tinSurfaces={tinSurfaces}
+                                        onToggleTinSurfaceVisibility={handleToggleTinSurfaceVisibility}
                                     />
                                 ) : activeVisualPanel === 'ar' ? (
                                     <ARView
@@ -33720,7 +39234,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                                     <StandardsComplianceSummaryPanel
                                       report={standardsComplianceLastReport}
                                       subjectFileName={standardsComplianceSubjectFile?.name}
-                                      controlFileName={standardsComplianceControlFile?.name}
+                                      controlFileNames={standardsComplianceControlFile ? [standardsComplianceControlFile.name] : []}
                                       checks={standardsComplianceChecks}
                                       sourceMode={standardsComplianceSourceMode}
                                       isRunning={isStandardsComplianceRunning}
@@ -33732,6 +39246,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                                     />
                                 ) : activeVisualPanel === 'sheetview' ? (
                                     <SheetView
+                                      key={`sheet-view-${sessionResetNonce}`}
                                       points={points}
                                       lines={lines}
                                       hatches={hatches}
@@ -33771,14 +39286,18 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                                     />
                                 ) : (
                                     <WelcomeScreen 
-                                      version={APP_VERSION} 
-                                      onClose={handleCloseWelcome}
-                                      onLaunchAgenticCad={handleLaunchAgenticCad}
+                                                    version={APP_VERSION} 
+              onClose={handleCloseWelcome}
+              onOpenTutorials={handleOpenTutorialsFromWelcome}
+              onLaunchAgenticCad={handleLaunchAgenticCad}
                                       onGoHome={handleGoHome}
                                       onOpenDeedUpload={handleOpenDeedUpload}
                                       onSelectAgent={handleAgentChange}
+                                      onOpenRawReplay={handleOpenRawReplay}
                                       cadEntryMode={cadEntryMode}
                                       hasLegalSignature={hasLegalSignature}
+                                      hasActivePaidPlan={hasActivePaidPlan}
+              activePlanId={hasActivePaidPlan ? planEntitlement?.planId ?? null : null}
                                       trialAccepted={hasAcceptedTrialTerms()}
                                       trialSnapshot={trialSnapshot}
                                       onStartFreeCad={handleStartFreeCad}
@@ -33805,18 +39324,18 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                         topOffset={56}
                       >
                         <AgentToolDock
+                          key={`tool-dock-${sessionResetNonce}`}
                           activeAgent={activeAgent}
                           items={dockableToolItems}
-                          headerControls={toolShelfHeaderControls}
-                          toolsRowAccessories={gisStreamsToolsRowAccessories ?? boundaryToolsRowAccessories}
                           defaultTools={toolShelfDefaultTools}
                           panelCatalog={toolShelfPanelCatalog}
                           openPanelIds={openToolShelfPanelIds}
                           onOpenPanelIdsChange={setOpenToolShelfPanelIds}
                           requestedTabId={toolShelfTabRequest?.tabId}
                           requestedTabToken={toolShelfTabRequest?.token}
+                          alertedTabId={toolShelfPanelAlert?.panelId}
+                          alertToken={toolShelfPanelAlert?.token}
                           onActiveTabChange={handleToolShelfActiveTabChange}
-                          onClose={toggleToolShelf}
                         />
                       </AgentToolShelf>
                     )}
@@ -34151,7 +39670,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
           {isSettingsVisible && <Suspense fallback={<LoadingFallback />}><SettingsPage settings={settings} onSettingsChange={setSettings} onGpsFixDetected={setProjectionGpsFix} onOpenPointStudio={() => { setIsSettingsVisible(false); openPointStudioSurface(); }} onClose={() => { setIsSettingsVisible(false); setPulseApiKey(false); }} onReset={handleReset} activeAgent={activeAgent} activeModel={activeModel} availableModels={visibleAvailableModels} onModelChange={handleModelChange} jobInfo={jobInfo} onJobInfoChange={setJobInfo} pulseProjection={pulseProjection} pulseApiKey={pulseApiKey} onApiKeySubmit={handleSettingsApiKeySubmit} onProviderKeySubmit={handleProviderKeySubmit} isSuperUser={isSuperUser} hasApiKey={hasApiKey} projectBboxWgs84={getInclusionBboxWgs84(activeInclusionBoundaryId)} gpsPosition={currentPosition ? { latitude: currentPosition.coords.latitude, longitude: currentPosition.coords.longitude } : null} autoHighThinkingModel={autoHighThinkingModel} autoHighThinkingOptions={visibleAutoHighThinkingOptions} onAutoHighThinkingModelChange={(model) => {
             if (!confirmFableSelection(model)) return;
             setAutoHighThinkingModel(model);
-          }} onTriggerHostCostReminder={() => setShowHostCostReminder(true)} /></Suspense>}
+          }} onOpenPlans={() => { setIsSettingsVisible(false); setShowUpgradeModal(true); }} /></Suspense>}
 
           {decisionInspectorEnabled && decisionInspectorDockMode === 'floating' && renderDecisionInspector('floating')}
 
@@ -34198,20 +39717,68 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                   htmlFor="canvas-address-lookup"
                   className="mb-1.5 block text-xs font-medium text-gray-400 light-theme:text-gray-600"
                 >
-                  US street address, intersection, or place
+                  Street address, intersection, or place — worldwide
                 </label>
                 <input
                   id="canvas-address-lookup"
                   autoFocus
+                  role="combobox"
+                  aria-autocomplete="list"
+                  aria-expanded={addressLookupSuggestions.length > 0}
+                  aria-controls="canvas-address-suggestions"
                   value={addressLookupQuery}
                   onChange={event => {
                     setAddressLookupQuery(event.target.value);
+                    setAddressLookupSuggestionIndex(-1);
                     if (addressLookupError) setAddressLookupError(null);
+                  }}
+                  onKeyDown={event => {
+                    if (event.key === 'ArrowDown' && addressLookupSuggestions.length > 0) {
+                      event.preventDefault();
+                      setAddressLookupSuggestionIndex(index => (index + 1) % addressLookupSuggestions.length);
+                    } else if (event.key === 'ArrowUp' && addressLookupSuggestions.length > 0) {
+                      event.preventDefault();
+                      setAddressLookupSuggestionIndex(index => (index - 1 + addressLookupSuggestions.length) % addressLookupSuggestions.length);
+                    } else if (event.key === 'Enter' && addressLookupSuggestionIndex >= 0) {
+                      const suggestion = addressLookupSuggestions[addressLookupSuggestionIndex];
+                      if (suggestion) {
+                        event.preventDefault();
+                        setAddressLookupQuery(suggestion.label);
+                        void runAddressLookup(suggestion.label);
+                      }
+                    }
                   }}
                   placeholder="123 Main St, Norristown, PA"
                   disabled={isAddressLookupLoading}
                   className="w-full rounded-lg border border-gray-600 bg-gray-900/70 px-3 py-2 text-sm text-gray-100 placeholder:text-gray-500 focus:border-cyan-500 focus:outline-none focus:ring-1 focus:ring-cyan-500 light-theme:border-gray-300 light-theme:bg-white light-theme:text-gray-900"
                 />
+                {addressLookupSuggestions.length > 0 && (
+                  <ul
+                    id="canvas-address-suggestions"
+                    role="listbox"
+                    className="mt-1 max-h-60 overflow-y-auto rounded-lg border border-gray-600 bg-gray-900/95 py-1 shadow-xl light-theme:border-gray-300 light-theme:bg-white"
+                  >
+                    {addressLookupSuggestions.map((suggestion, index) => (
+                      <li
+                        key={`${suggestion.label}-${suggestion.lon}-${suggestion.lat}`}
+                        role="option"
+                        aria-selected={index === addressLookupSuggestionIndex}
+                      >
+                        <button
+                          type="button"
+                          onMouseDown={event => event.preventDefault()}
+                          onClick={() => {
+                            setAddressLookupQuery(suggestion.label);
+                            void runAddressLookup(suggestion.label);
+                          }}
+                          className={`block w-full px-3 py-2 text-left text-xs ${index === addressLookupSuggestionIndex ? 'bg-cyan-600/30 text-white light-theme:bg-cyan-50 light-theme:text-gray-900' : 'text-gray-200 hover:bg-gray-700 light-theme:text-gray-800 light-theme:hover:bg-gray-100'}`}
+                        >
+                          {suggestion.label}
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
                 {addressLookupError && (
                   <p role="alert" className="mt-2 text-xs text-red-300 light-theme:text-red-700">
                     {addressLookupError}
@@ -34332,7 +39899,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
           {!showWelcome && cacpManifestAgent && (
             <CacpManifestModal agent={cacpManifestAgent} onClose={() => setCacpManifestAgent(null)} />
           )}
-          {!showWelcome && isHelpModalVisible && <HelpModal onClose={() => setIsHelpModalVisible(false)} activeAgent={activeAgent} onShowAbout={showAbout} onShowForwardThinking={showForwardThinking} onShowTech={showTech} onShowDisclaimer={showDisclaimer} onShowErrorConsole={() => setIsErrorConsoleVisible(true)} onShowReleaseLog={showReleaseLog} onShowLsvzFormat={showDoc} />}
+          {!showWelcome && isHelpModalVisible && <HelpModal onClose={() => setIsHelpModalVisible(false)} activeAgent={activeAgent} onShowAbout={showAbout} onShowForwardThinking={showForwardThinking} onShowTech={showTech} onShowDisclaimer={showDisclaimer} onShowErrorConsole={() => setIsErrorConsoleVisible(true)} onShowReleaseLog={showReleaseLog} onShowLsvzFormat={showDoc} onShowHelpGuides={() => openHelpIndex({ source: 'help_modal' })} onShowTutorials={() => openTutorialsSurface('help_modal')} />}
           {!showWelcome && isAboutVisible && <AboutPage onClose={() => setIsAboutVisible(false)} onShowTech={showTech} onShowDoc={showDoc} onShowReleaseLog={showReleaseLog} />}
           {!showWelcome && isForwardThinkingVisible && <ForwardThinkingPage onClose={() => setIsForwardThinkingVisible(false)} />}
           {!showWelcome && isDisclaimerVisible && <DisclaimerPage onClose={() => setIsDisclaimerVisible(false)} />}
@@ -34340,6 +39907,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
           {!showWelcome && showLegalGate && (
             <LegalAgreementGate
               onSigned={() => {
+                const wasFreeCadTrial = isFreeCadActive;
                 setHasLegalSignature(true);
                 setShowLegalGate(false);
                 const pendingLaunch = pendingLegalLaunchRef.current;
@@ -34349,6 +39917,8 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                 setFreeCadBlockNotice(null);
                 if (pendingLaunch === 'deed') {
                   handleOpenDeedUpload();
+                } else if (wasFreeCadTrial && (!pendingLaunch || pendingLaunch === 'blank')) {
+                  handleLaunchAgenticCad('resume');
                 } else {
                   handleLaunchAgenticCad(pendingLaunch ?? 'blank');
                 }
@@ -34360,10 +39930,12 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
               standard={
                 cadManagerState.standard ?? {
                   name: 'Custom CAD Standard',
+                  version: '1.0',
                   description: 'Created in CAD Standards Spreadsheet Editor',
                   codes: [],
                   layers: [],
                   linetypes: [],
+                  lastUpdated: new Date().toISOString(),
                 }
               }
               onSave={(updated) => {
@@ -34383,7 +39955,13 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
               onClose={handleDismissA2UIFloat}
               initialX={typeof window !== 'undefined' ? Math.max(24, window.innerWidth / 2 - 380) : 80}
               initialY={72}
-              width={floatingA2UIMessage.a2ui.kind === 'cad-manager' ? 'min(1180px, 96vw)' : 'min(760px, 94vw)'}
+              width={
+                floatingA2UIMessage.a2ui.kind === 'cad-manager'
+                  ? 'min(1180px, 96vw)'
+                  : floatingA2UIMessage.a2ui.widgetType === 'surface-overview'
+                    ? 'min(430px, 94vw)'
+                    : 'min(760px, 94vw)'
+              }
               maxHeight="90vh"
               accentBorder="border-cyan-500/40"
               onFullscreen={() => floatingA2UIMessage.a2ui && handleA2UIFullscreen(floatingA2UIMessage.a2ui)}
@@ -34803,7 +40381,8 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                 onImportTin={handleImportTin}
                 onExportTin={() => handleExportTinSurface(undefined, 'landxml')}
                 onCreateTinFromContours={() => handleCreateTinFromContours()}
-                canCreateTinFromContours={contourGenerations.length > 0}
+                canCreateTinFromContours={contourGenerations.length > 0 && closedTinBoundaryChoices.length > 0}
+                createTinHint={closedTinBoundaryChoices.length === 0 ? 'Draw or select a closed inclusion boundary or AOI first — every surface is bounded.' : undefined}
                 isImportingTin={isImportingTin}
                 tinImportProgress={tinImportProgress}
                 tinImportStatus={tinImportStatus}
@@ -34875,29 +40454,39 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
             >
               <SteepSlopePanel
                 tinSurfaces={steepSlopeTinSurfaces}
+                contourGenerations={contourGenerations}
                 onToggleTinSurfaceVisibility={handleToggleSteepSlopeTinSurfaceVisibility}
+                onCreateTinFromContours={(generationId) => handleCreateTinFromContours(generationId, { quiet: true })}
                 onRunAnalysis={handleRunSteepSlopeFromPanel}
                 inclusionBoundaries={inclusionBoundaries}
                 steepSlopeSegmentCount={steepSlopeSegmentCount}
                 onToggleGeometryVisibility={handleToggleSteepSlopeGeometryVisibility}
                 onClearGeometry={handleClearSteepSlopeGeometry}
                 onOpenReport={handleOpenSteepSlopeReport}
+                preCullOverlayAvailable={steepSlopePreCullOverlayAvailable}
+                preCullOverlayVisible={steepSlopePreCullOverlayVisible}
+                onTogglePreCullOverlay={handleToggleSteepSlopePreCullOverlay}
               />
             </FloatingPanel>
           )}
-          {!showWelcome && isFreeCadActive && trialUseNotice && (
+          {!showWelcome && isFreeCadActive && !hasActiveUserOrLsaiKey && trialSnapshot && !rawReplayCanvasActive && (
             <FreeCadTrialUseNotice
-              key={trialUseNotice.key}
-              remaining={trialUseNotice.remaining}
-            />
-          )}
-          {!showWelcome && isFreeCadActive && trialSnapshot && (
-            <FreeCadTrialBadge
-              snapshot={trialSnapshot}
+              remaining={trialSnapshot.remaining}
+              limit={trialSnapshot.limit}
+              deedRemaining={trialSnapshot.deedRemaining}
+              monthly={trialSnapshot.mode === 'monthly'}
+              pulseKey={trialUseNotice?.key}
+              onKey={handleUnlockClick}
               onUpgrade={openFreeCadPlan}
             />
           )}
-          {!showWelcome && isFreeCadActive && freeCadExplainer && (
+          {!showWelcome && isFreeCadActive && (
+            <FreeCadExhaustionNotice
+              isOpen={freeCadExhaustionNotice}
+              onClose={() => setFreeCadExhaustionNotice(false)}
+            />
+          )}
+          {!showWelcome && isFreeCadActive && !hasActiveUserOrLsaiKey && freeCadExplainer && (
             <FreeCadAgentExplainer
               title={freeCadExplainer.title}
               message={freeCadExplainer.message}
@@ -34916,6 +40505,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
           )}
           <FreeCadNoSignatureGate
             isOpen={showFreeCadTrialGate}
+            surface={trialGateSurface}
             onClose={() => {
               setShowFreeCadTrialGate(false);
               pendingFreeCadActionRef.current = null;
@@ -34927,17 +40517,22 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
               version={APP_VERSION} 
               initialMode={welcomeInitialMode}
               onClose={handleCloseWelcome}
+              onOpenTutorials={handleOpenTutorialsFromWelcome}
               onLaunchAgenticCad={handleLaunchAgenticCad}
               onGoHome={handleGoHome}
               onOpenDeedUpload={handleOpenDeedUpload}
               onSelectAgent={handleAgentChange}
+              onOpenRawReplay={handleOpenRawReplay}
               cadEntryMode={cadEntryMode}
               hasLegalSignature={hasLegalSignature}
+              hasActivePaidPlan={hasActivePaidPlan}
+              activePlanId={hasActivePaidPlan ? planEntitlement?.planId ?? null : null}
               trialAccepted={hasAcceptedTrialTerms()}
               trialSnapshot={trialSnapshot}
               onStartFreeCad={handleStartFreeCad}
               onStartBusinessCad={handleStartBusinessCad}
               onTrialTermsAccepted={handleFreeCadTrialAccepted}
+              onJoinTeamWaitlist={handleJoinTeamWaitlist}
               onRequestBusiness={handleFreeCadBlocked}
               blockNotice={freeCadBlockNotice}
               freeDeedsRemaining={deedCreditSnapshot?.remaining ?? null}
@@ -34948,20 +40543,6 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
             />
           )}
 
-          {/* Periodic 15-minute Host Cost Reminder Popup */}
-          <HostCostReminderModal
-            isOpen={!showWelcome && showHostCostReminder && !hasLsaiEnablingKey && !hasServiceAccess && !hasLandSurvKey && !isSuperUser && !isFreeCadActive}
-            onClose={() => setShowHostCostReminder(false)}
-            onOpenUpgrade={() => {
-              setShowHostCostReminder(false);
-              setShowUpgradeModal(true);
-            }}
-            onOpenOpenSource={() => {
-              setShowHostCostReminder(false);
-              setWelcomeInitialMode('free-code');
-              setShowWelcome(true);
-            }}
-          />
           {!showWelcome && isErrorConsoleVisible && <ErrorConsole isOpen={isErrorConsoleVisible} onClose={() => setIsErrorConsoleVisible(false)} />}
           {!showWelcome && isReleaseStagesModalVisible && <ReleaseStagesModal isOpen={isReleaseStagesModalVisible} onClose={() => setIsReleaseStagesModalVisible(false)} />}
 
@@ -34985,6 +40566,22 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
               onMaxJoinDistanceChange={handleContourBlendMaxJoinDistanceChange}
               onApply={handleContourBlendApply}
               onCancel={handleContourBlendCancel}
+            />
+          )}
+          {!showWelcome && tinBoundaryPrompt && (
+            <TinBoundaryPickerDialog
+              generationName={tinBoundaryPrompt.generationName}
+              choices={tinBoundaryPrompt.choices}
+              selectedId={tinBoundaryPrompt.selectedId}
+              onSelect={id => setTinBoundaryPrompt(prev => (prev ? { ...prev, selectedId: id } : prev))}
+              onCreate={() => {
+                const staged = tinBoundaryPrompt;
+                setTinBoundaryPrompt(null);
+                if (staged) {
+                  handleCreateTinFromContours(staged.generationId, { boundaryId: staged.selectedId });
+                }
+              }}
+              onCancel={() => setTinBoundaryPrompt(null)}
             />
           )}
           {!showWelcome && isClaudeSettingsVisible && (
@@ -35014,6 +40611,12 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
             hasLandSurvKey={hasLandSurvKey}
             hasServiceAccess={hasServiceAccess}
             serviceAccessExpiresAt={serviceAccessExpiresAt}
+            connectedProviders={{
+              google: Boolean(getProviderApiKey('google')),
+              openai: Boolean(getProviderApiKey('openai')),
+              xai: Boolean(getProviderApiKey('xai')),
+              anthropic: Boolean(getProviderApiKey('anthropic')),
+            }}
             isFreeTierLocked={isFreeTierTimeLocked}
             remainingTime={remainingTime}
             timeUntilAvailable={timeUntilAvailable}
@@ -35051,56 +40654,16 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
             }}
             onSubmitApiKey={handleApiKeySubmit}
             customerEmail={appUserEmail && appUserEmail !== 'msersen@gmail.com' ? appUserEmail : (typeof localStorage !== 'undefined' ? (localStorage.getItem('landsurv_last_purchased_email') || undefined) : undefined)}
-            hasServiceAccess={hasServiceAccess}
-            serviceAccessExpiresAt={serviceAccessExpiresAt}
-            computeCredits={computeCredits}
-            onProceedWithPayment={async (creditPackage: '1K' | '5K' | '10K') => {
-              try {
-                let appUserId = localStorage.getItem('landsurv_user_id');
-                if (!appUserId) {
-                  appUserId = crypto?.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2);
-                  localStorage.setItem('landsurv_user_id', appUserId);
-                }
-
-                const frontendUrl = window.location.origin;
-                const fullUrl = `/api/billing/purchase-credits`;
-                
-                const resp = await fetch(fullUrl, {
-                  method: 'POST',
-                  headers: {
-                    'Content-Type': 'application/json',
-                    'x-user-id': appUserId,
-                    'x-user-email': settings.userApiKey ? `${appUserId}@landsurv.ai` : '',
-                  },
-                  body: JSON.stringify({ creditPackage, successUrl: `${frontendUrl}/checkout/success?type=credits&credits=${creditPackage}`, cancelUrl: `${frontendUrl}/checkout/cancel?type=credits` }),
-                });
-                
-                if (!resp.ok) {
-                  const err = await resp.json().catch(() => ({ message: `HTTP ${resp.status}` }));
-                  throw new Error(err.message || 'Failed to create checkout session');
-                }
-                const data = await resp.json();
-                
-                if (data?.url) {
-                  window.location.href = data.url;
-                } else if (data?.sessionId) {
-                  window.location.href = `https://checkout.stripe.com/pay/${data.sessionId}`;
-                } else if (data?.checkoutUrl) {
-                  window.location.href = data.checkoutUrl;
-                } else {
-                  throw new Error('Invalid response from backend - no redirect URL');
-                }
-              } catch (e: any) {
-                alert('Failed to start checkout flow: ' + (e?.message || 'Unknown error'));
-                setShowUpgradeModal(true);
-              }
-            }}
+            activePlanId={planEntitlement?.planId === 'byok' || planEntitlement?.planId === 'solo_pro'
+              ? planEntitlement.planId
+              : null}
+            currentPeriodEnd={planEntitlement?.currentPeriodEnd ?? null}
             onProceedWithCheckout={async (selection: CheckoutSelection) => {
               const customerEmail = selection.customerEmail?.trim().toLowerCase();
               if (!customerEmail) {
-                throw new Error('Enter a valid email address to receive your purchase confirmation');
+                throw new Error('Enter a valid email address to receive your receipt');
               }
-              if (customerEmail && typeof localStorage !== 'undefined') {
+              if (typeof localStorage !== 'undefined') {
                 localStorage.setItem('landsurv_last_purchased_email', customerEmail);
               }
 
@@ -35111,38 +40674,47 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
               }
 
               const recaptchaToken = await executeCheckoutRecaptcha();
-              const checkoutType = selection.servicePlan && selection.creditPackage
-                ? 'bundle'
-                : selection.servicePlan ? 'service' : 'credits';
-              const successParams = new URLSearchParams({ type: checkoutType });
-              if (selection.servicePlan) successParams.set('service', selection.servicePlan);
-              if (selection.creditPackage) successParams.set('credits', selection.creditPackage);
-              const response = await fetch('/api/billing/purchase-bundle', {
+              const response = await fetch('/api/billing/subscribe', {
                 method: 'POST',
                 headers: {
                   'Content-Type': 'application/json',
                   'x-idempotency-key': crypto?.randomUUID
                     ? crypto.randomUUID()
-                    : `checkout_${Date.now()}_${Math.random().toString(36).slice(2)}`,
+                    : `subscribe_${Date.now()}_${Math.random().toString(36).slice(2)}`,
                   'x-recaptcha-token': recaptchaToken,
                 },
                 body: JSON.stringify({
-                  ...selection,
-                  userId,
+                  planId: selection.planId,
                   customerEmail,
-                  successUrl: `${window.location.origin}/checkout/success?${successParams.toString()}`,
-                  cancelUrl: `${window.location.origin}/checkout/cancel?type=${checkoutType}`,
+                  userId,
+                  seats: 1,
+                  // Signature captured in the modal, before payment.
+                  tos: selection.tos,
+                  gaClientId: getAnalyticsClientId(),
+                  successUrl: `${window.location.origin}/checkout/success?type=subscription`,
+                  cancelUrl: `${window.location.origin}/checkout/cancel?type=subscription`,
                 }),
               });
               const result = await response.json().catch(() => null);
               if (!response.ok) {
-                throw new Error(result?.error || `Checkout failed (HTTP ${response.status})`);
+                const checkoutError = new Error(
+                  result?.error || `Checkout failed (HTTP ${response.status})`
+                ) as Error & { code?: string; emailMatch?: boolean };
+                if (typeof result?.code === 'string') checkoutError.code = result.code;
+                if (result?.emailMatch === true) checkoutError.emailMatch = true;
+                throw checkoutError;
               }
               if (typeof result?.url !== 'string') {
                 throw new Error('Checkout session was created but no redirect URL was returned');
               }
+              trackEvent('checkout_redirect', {
+                checkout_type: 'subscription',
+                plan_id: selection.planId,
+                currency: 'USD',
+              });
               window.location.href = result.url;
             }}
+            onJoinTeamWaitlist={handleJoinTeamWaitlist}
           />
 
           {/* BYOK API Key Confirmation Modal (Google / OpenAI / xAI / Anthropic) */}
@@ -35165,6 +40737,14 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                   </button>
                   <button
                     onClick={() => {
+                      const activeKeyValue =
+                        pendingKeyProvider === 'openai' ? settings.openaiApiKey
+                        : pendingKeyProvider === 'xai' ? settings.xaiApiKey
+                        : pendingKeyProvider === 'anthropic' ? settings.anthropicApiKey
+                        : settings.userApiKey;
+                      if (activeKeyValue?.trim()) {
+                        void confirmKey(activeKeyValue.trim());
+                      }
                       setHasConfirmedApiKey(true);
                       setShowApiKeyConfirmation(false);
                       addNotification({
@@ -35183,13 +40763,32 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
             </div>
           )}
           
-          {/* FIX: Passed missing onExport and defaultFileName props to DxfExportModal to resolve a TypeScript error. */}
-          {!showWelcome && isDxfExportModalOpen && <DxfExportModal
-            isOpen={isDxfExportModalOpen}
-            onClose={() => setIsDxfExportModalOpen(false)}
-            onExport={handleExportDxf}
-            defaultFileName={defaultFileNameBase}
-          />}
+          {!showWelcome && isLandXmlImportOpen && (
+            <LandXmlImportModal
+              isOpen={isLandXmlImportOpen}
+              onClose={() => setIsLandXmlImportOpen(false)}
+              onConfirm={handleLandXmlImportConfirm}
+              projectEpsg={settings.projection?.epsg ?? null}
+              projectLinearUnit={settings.linearUnits}
+            />
+          )}
+          {!showWelcome && isDxfExportModalOpen && (
+            <OpenStandardsExportModal
+              isOpen={isDxfExportModalOpen}
+              onClose={closeExportDialog}
+              onExport={handleOpenStandardsExport}
+              defaultFileName={defaultFileNameBase}
+              initialFormat={exportDialogRequest?.format ?? 'dxf'}
+              initialSelection={exportDialogRequest?.preselect}
+              content={exportContentGroups}
+              projection={exportProjectionInfo.hasProjection ? { label: exportProjectionInfo.label, epsg: exportProjectionInfo.epsg } : null}
+              linearUnits={getLinearUnitLabel(settings.linearUnits)}
+              standardName={cadManagerState.standard?.name ?? 'USACE A/E/C CADD Standard'}
+              pennDot={pennDotDialogConfig}
+              warnings={exportWarnings}
+              onOpenProjectionSettings={() => { closeExportDialog(); setIsSettingsVisible(true); }}
+            />
+          )}
           {!showWelcome && isSessionSaveModalOpen && <SessionSaveModal
             isOpen={isSessionSaveModalOpen}
             onClose={() => setIsSessionSaveModalOpen(false)}
@@ -35215,7 +40814,12 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
             customSymbols={customSymbols}
             streetLabels={streetLabels}
             parcelLabels={parcelLabels}
-            cadLayers={cadManagerState.standard?.layers ?? []}
+            cadLayers={(cadManagerState.standard?.layers ?? []).map(layer => ({
+              name: layer.name,
+              color: layer.colorRgb,
+              lineType: layer.lineType,
+              lineWeight: layer.lineWeight,
+            }))}
             applyLsaiActions={applyLsaiActions}
             loadBaseline={loadSyncBaseline}
             saveBaseline={saveSyncBaseline}
@@ -35329,27 +40933,36 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
             defaultSize={settings.a2ui?.defaultSize ?? 'standard'}
             onLaunchDefinition={definition => {
               if (definition.id === 'point-entry') openPointEntrySurface();
+              else if (definition.id === 'area-summary') openAreaSummarySurface();
+              else if (definition.id === 'system-api-keys') handleUnlockClick();
               else if (definition.id === 'workspace-text-editor') handleOpenTextEditorFromToolbar();
               else if (definition.id === 'workspace-civil-drafter-context') {
                 openCivilDrafterContextSurface();
               }
               else if (definition.id === 'workspace-tin-surfaces') openTinSurfacesSurface();
+              else if (definition.id === 'workspace-tutorials') openTutorialsSurface('surface_catalog');
               else if (definition.id.startsWith('workspace-contour-')) {
                 const chip = definition.widgetType as A2UIContourChipId | undefined;
                 if (chip) openContourChipSurface(chip);
               }
               else if (definition.id === 'workspace-legend') openLegendStudioSurface(legendDrawingLayers, { onSetLayersViewVisible: handleApplyCadLayerVisibility });
+              else if (definition.id === 'workspace-calc') openCalcFloatingSurface();
               else if (definition.id === 'workspace-sheet-view') showView('sheetview');
               else if (definition.id === 'workspace-stormwater') openStormwaterQuickCheck();
               else if (definition.id === 'workspace-dirt-volume') openDirtVolumePanel();
               else if (definition.id === 'workspace-spreadsheet') {
                 openSpreadsheetSurface(createBlankSpreadsheetSpec());
               }
+              else if (definition.id === 'workspace-parcel-data') {
+                openParcelDataSurface();
+              }
               else if (definition.id === 'workspace-raster-underlay') openRasterUnderlaySurface();
+              else if (definition.id === 'workspace-layer-manager') openDataVisibilityPanel();
               else if (definition.widgetType === 'closure-investigation') {
                 const latestBoundary = boundaryFiles[boundaryFiles.length - 1];
                 if (latestBoundary) void handleInvestigateClosure(latestBoundary.id);
               }
+              else if (definition.id === 'raw-replay-surface-overview') openRawReplaySurfaceOverview('floating');
             }}
           />
           )}

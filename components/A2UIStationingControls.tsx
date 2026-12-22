@@ -46,6 +46,10 @@ interface A2UIStationingControlsProps {
   onAgentDrawModeChange: (mode: 'both' | 'points' | 'lines') => void;
   /** Alignments available for station/offset annotations. */
   centerlines?: Centerline[];
+  /** Opens the shared export dialog on LandXML with the active centerline preselected. */
+  onExportCenterlineLandXml?: () => void;
+  /** Opens the LandXML import confirm-and-summary dialog. */
+  onImportCenterlineLandXml?: () => void;
 }
 
 const CheckRow: React.FC<{
@@ -108,6 +112,8 @@ export const A2UIStationingControls: React.FC<A2UIStationingControlsProps> = ({
   agentDrawMode,
   onAgentDrawModeChange,
   centerlines = [],
+  onExportCenterlineLandXml,
+  onImportCenterlineLandXml,
 }) => {
   const stationing: StationingSettings = { ...DEFAULTS, ...(settings.stationing ?? {}) };
   const [stationOffsetAlignmentId, setStationOffsetAlignmentId] = useState('');
@@ -635,6 +641,39 @@ export const A2UIStationingControls: React.FC<A2UIStationingControlsProps> = ({
           </div>
         </div>
       </section>
+
+      {(onExportCenterlineLandXml || onImportCenterlineLandXml) && (
+        <section className={sectionClass} aria-label="Centerline LandXML">
+          <div className="border-b border-white/[0.07] px-2.5 py-2">
+            <h4 className="text-[11px] font-bold uppercase tracking-[0.12em] text-cyan-200">
+              Centerline LandXML
+            </h4>
+            <p className="mt-0.5 text-[9.5px] leading-snug text-slate-500">
+              Open standards exchange for alignments. Export opens the shared dialog with the review acknowledgement.
+            </p>
+          </div>
+          <div className={`${sectionBodyClass} flex flex-wrap gap-2`}>
+            {onExportCenterlineLandXml && (
+              <button
+                type="button"
+                onClick={onExportCenterlineLandXml}
+                className="rounded-md border border-cyan-400/25 bg-cyan-400/10 px-2 py-1 text-[10px] font-semibold text-cyan-100 transition-colors hover:border-cyan-300/50 hover:bg-cyan-400/15"
+              >
+                Export LandXML
+              </button>
+            )}
+            {onImportCenterlineLandXml && (
+              <button
+                type="button"
+                onClick={onImportCenterlineLandXml}
+                className="rounded-md border border-cyan-400/25 bg-cyan-400/10 px-2 py-1 text-[10px] font-semibold text-cyan-100 transition-colors hover:border-cyan-300/50 hover:bg-cyan-400/15"
+              >
+                Import LandXML
+              </button>
+            )}
+          </div>
+        </section>
+      )}
 
       <p className="px-0.5 text-[10px] leading-snug text-slate-500">
         Applies to BASELINE drawings and the Stationing &amp; CL agent. Annotation text stays a

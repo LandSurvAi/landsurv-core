@@ -1,7 +1,7 @@
 /**
  * CivilDrafterVisionHUD.tsx
  *
- * The "Gimbal Eyes" HUD for the Civil Drafter.
+ * The "Visual QA" HUD for the Civil Drafter.
  *
  * Visual states:
  *   SCANNING  – Animated crosshair sweeps over the survey while frames are
@@ -32,7 +32,7 @@ const HUD_WARN_BG = 'rgba(251,113,133,0.07)';
 interface Props {
   isScanning: boolean;
   survey: VisionSurvey | null;
-  /** Latest synthesis verification report (Gimbal Vision pass 2). */
+  /** Latest synthesis verification report (Visual QA pass 2). */
   qa?: SynthesisQaReport | null;
   /** Latest imagery-free multi-take road review. */
   roadReview?: RoadTakeReport | null;
@@ -308,7 +308,7 @@ function FrameCarousel({ frames, initialIndex, onClose }: {
         }}>
           <div style={{ minWidth: 0 }}>
             <div style={{ color: '#7DD3FC', fontFamily: 'monospace', fontSize: 10.5, fontWeight: 700, letterSpacing: '0.08em' }}>
-              SURVEYORS EYE · FRAME CAROUSEL
+              VISUAL QA · FRAME CAROUSEL
             </div>
             <div style={{ marginTop: 2, color: 'rgba(255,255,255,0.55)', fontFamily: 'monospace', fontSize: 9, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
               {current.label}
@@ -527,7 +527,7 @@ const CivilDrafterVisionHUD: React.FC<Props> = ({ isScanning, survey, qa, roadRe
       )}
 
       <div
-        data-testid="surveyors-eye-panel"
+        data-testid="visual-qa-panel"
         style={{
           position: embedded ? 'relative' : 'absolute', top: embedded ? undefined : 8, right: embedded ? undefined : 8, zIndex: embedded ? undefined : 110,
           width: embedded ? '100%' : isScanning ? 200 : 'min(98vw, 560px)',
@@ -557,7 +557,7 @@ const CivilDrafterVisionHUD: React.FC<Props> = ({ isScanning, survey, qa, roadRe
               color: '#64B5F6', fontFamily: 'monospace', fontSize: embedded ? 10 : 11,
               fontWeight: 700, letterSpacing: '0.07em',
             }}>
-              {isScanning ? 'VISUAL SURVEY · SCANNING' : `SURVEYORS EYE · ${(survey?.frames.length ?? 0) + (inspectionSurvey?.frames.length ?? 0)} FRAMES`}
+              {isScanning ? 'VISUAL SURVEY · SCANNING' : `VISUAL QA · ${(survey?.frames.length ?? 0) + (inspectionSurvey?.frames.length ?? 0)} FRAMES`}
             </span>
             {isScanning && (
               <div
@@ -822,7 +822,7 @@ const CivilDrafterVisionHUD: React.FC<Props> = ({ isScanning, survey, qa, roadRe
         )}
 
         {/* ── Ready state: film strip ─────────────────────────────────────────── */}
-        {/* ── Synthesis QA (Gimbal Vision pass 2) ─────────────────────────── */}
+        {/* ── Synthesis QA (Visual QA pass 2) ─────────────────────────────── */}
         {!isScanning && qa && qa.status !== 'unverified' && (
           <div style={{
             borderTop: '1px solid rgba(52,211,153,0.20)',
@@ -938,7 +938,7 @@ const CivilDrafterVisionHUD: React.FC<Props> = ({ isScanning, survey, qa, roadRe
               fontFamily: 'monospace', fontSize: 10,
             }}>
               <span style={{ color: '#A78BFA', fontWeight: 700, letterSpacing: '0.06em' }}>
-                SURVEYORS EYE MATH MODEL
+                VISUAL QA MATH MODEL
               </span>
               <span style={{ color: 'rgba(255,255,255,0.60)' }}>
                 {mathModel.corridors.length} corridor{mathModel.corridors.length === 1 ? '' : 's'} · {mathModel.sections} sections

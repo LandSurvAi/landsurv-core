@@ -11,13 +11,19 @@
  *
  * This module holds the user-facing knobs (rendered by
  * components/CivilDrafterContextPanel.tsx) that let the host decide how much
- * context to carry between Civil Drafter turns, how large the Surveyor's Eye
+ * context to carry between Civil Drafter turns, how large the Visual QA
  * captures are, and how much model self-review a drafting turn may spend.
  * The active config is published to `window.__civilDrafterContextConfig` and
  * mirrored to localStorage so it survives reloads.
  */
 
-export type SurveyorsEyeResolution = 'compact' | 'standard' | 'high';
+import { getGlobalSettings } from '../utils/globalSettings.ts';
+
+export type VisualQaResolution = 'compact' | 'standard' | 'high';
+export type VisionTriggerMode = 'road-only' | 'all-draws' | 'off';
+export type DrafterThinkingLevel = 'low' | 'medium' | 'high' | 'auto';
+export type CacpAutoHandoffMode = 'enforced' | 'advisory' | 'off';
+export type CacpPromptMode = 'compact' | 'full' | 'off';
 
 export interface CivilDrafterContextConfig {
   /** Master switch. When off, the host uses legacy behavior (full buildup). */
@@ -40,18 +46,31 @@ export interface CivilDrafterContextConfig {
    */
   includePointDatabase: boolean;
   /**
-   * Attach the multi-zoom gimbal vision frames and NAIP aerial to draw-intent
+   * Serialize the per-turn point database compactly (no pretty-printed whitespace)
+   * and skip duplicating it when the loaded raw file already supplies the same points.
+   */
+  compactPointContext: boolean;
+  /**
+   * Attach the multi-zoom Visual QA frames and NAIP aerial to draw-intent
    * messages. Images are token-expensive; turn off to keep requests small.
    */
   attachVisionImagery: boolean;
 
   // ── Drafting behaviour ────────────────────────────────────────────────────
+  /**
+   * Run the local deterministic Field-to-Finish (F2F) geometry engine first
+   * when drawing standard coded features (roads, curbs, paint, driveways,
+   * breaklines, fences) from survey points — instant, repeatable, zero-token.
+   */
+  deterministicPointDrafting: boolean;
   /** Query approved RAG lessons before a drafting turn. */
   useDraftingLessons: boolean;
   /** Pull county parcel frontage automatically when a draw turn has none. */
   autoParcelGrounding: boolean;
-  /** Look up OSM road ways as grounding evidence for a draw turn. */
+  /** Look up OSM road ways as grounding evidence for a road draw turn. */
   autoOsmGrounding: boolean;
+  /** Deadline in ms for parallel pre-model grounding lookups (500–5000). */
+  groundingTimeoutMs: number;
   /** Re-check the committed take against the background imagery raster. */
   runSynthesisQa: boolean;
   /**
@@ -60,16 +79,33 @@ export interface CivilDrafterContextConfig {
    * 1 = draw once with no model redraws, 3 = first take + two checks.
    */
   maxRoadTurns: number;
+  /** Run an independent critic model call on road acceptance retakes. */
+  enableRoadCritic: boolean;
+  /** Reasoning effort for Civil Drafter / Roading turns on Gemini 3/4 models. */
+  drafterThinkingLevel: DrafterThinkingLevel;
 
-  // ── Surveyor's Eye ────────────────────────────────────────────────────────
+  // ── Visual QA ─────────────────────────────────────────────────────────────
+  /** When Visual QA captures frames: roads only (fastest), all draws, or off. */
+  visionTriggerMode: VisionTriggerMode;
   /** Raster size of each vision frame. */
-  surveyorsEyeResolution: SurveyorsEyeResolution;
+  visualQaResolution: VisualQaResolution;
   /** Maximum overlapping corridor sweep frames (2–6). */
   maxCorridorFrames: number;
   /** Maximum density-zone frames (0–6). 0 disables zone frames. */
   maxZoneFrames: number;
   /** Maximum tight detail frames (0–4). 0 disables detail frames. */
   maxDetailFrames: number;
+  /** Attach Pass B background aerial frames alongside Pass A geometry. */
+  attachPassBAerial: boolean;
+  /** Maximum Pass B matched aerial frames (0–8) when Pass B is enabled. */
+  maxPassBFrames: number;
+  /** Capture a post-draw Pass 2 inspection survey of the drafted geometry. */
+  enableDraftInspection: boolean;
+  // ── Router & CACP ─────────────────────────────────────────────────────────
+  /** How CACP handles domain mismatches: auto-switch, advise only, or off. */
+  cacpAutoHandoff: CacpAutoHandoffMode;
+  /** Size of the CACP peer-skill catalog injected into agent system prompts. */
+  cacpPromptMode: CacpPromptMode;
 }
 
 export interface CivilDrafterContextVolume {
@@ -104,44 +140,83 @@ export const DEFAULT_CIVIL_DRAFTER_CONTEXT_CONFIG: CivilDrafterContextConfig = {
   freshContextPerDraw: true,
   autoResetTurns: 0,
   includePointDatabase: true,
+  compactPointContext: true,
   attachVisionImagery: true,
-  useDraftingLessons: true,
+  deterministicPointDrafting: true,
+  useDraftingLessons: false,
   autoParcelGrounding: true,
   autoOsmGrounding: true,
-  runSynthesisQa: true,
-  maxRoadTurns: 3,
-  surveyorsEyeResolution: 'standard',
-  maxCorridorFrames: 4,
-  maxZoneFrames: 3,
-  maxDetailFrames: 1,
+  groundingTimeoutMs: 2000,
+  runSynthesisQa: false,
+  maxRoadTurns: 1,
+  enableRoadCritic: false,
+  drafterThinkingLevel: 'low',
+  visionTriggerMode: 'off',
+  visualQaResolution: 'compact',
+  maxCorridorFrames: 2,
+  maxZoneFrames: 0,
+  maxDetailFrames: 0,
+  attachPassBAerial: false,
+  maxPassBFrames: 1,
+  enableDraftInspection: false,
+  cacpAutoHandoff: 'enforced',
+  cacpPromptMode: 'compact',
 };
 
-export const SURVEYORS_EYE_RESOLUTION_LABELS: Record<SurveyorsEyeResolution, string> = {
+export const VISUAL_QA_RESOLUTION_LABELS: Record<VisualQaResolution, string> = {
   compact: 'Compact · 960 × 720 (fastest)',
   standard: 'Standard · 1280 × 960 (balanced)',
   high: 'High · 1600 × 1200 (detailed)',
 };
 
-const SURVEYORS_EYE_FRAME_SIZES: Record<SurveyorsEyeResolution, { width: number; height: number }> = {
+export const VISION_TRIGGER_MODE_LABELS: Record<VisionTriggerMode, string> = {
+  'road-only': 'Roads & corridors only (fastest for point features)',
+  'all-draws': 'All drawing turns',
+  off: 'Off (default — turn on here when needed)',
+};
+
+export const DRAFTER_THINKING_LEVEL_LABELS: Record<DrafterThinkingLevel, string> = {
+  low: 'Low (fastest draws)',
+  medium: 'Medium (balanced)',
+  high: 'High (deepest reasoning)',
+  auto: 'Auto (follow model default)',
+};
+
+export const CACP_AUTO_HANDOFF_LABELS: Record<CacpAutoHandoffMode, string> = {
+  enforced: 'Enforced (auto-route mismatched domain actions)',
+  advisory: 'Advisory only (log & suggest, keep active agent)',
+  off: 'Off (never auto-switch agents)',
+};
+
+export const CACP_PROMPT_MODE_LABELS: Record<CacpPromptMode, string> = {
+  compact: 'Compact (skill IDs + short summaries, lowest tokens)',
+  full: 'Full (complete schemas & examples)',
+  off: 'Off (minimal prompt, no peer catalog)',
+};
+
+const VISUAL_QA_FRAME_SIZES: Record<VisualQaResolution, { width: number; height: number }> = {
   compact: { width: 960, height: 720 },
   standard: { width: 1280, height: 960 },
   high: { width: 1600, height: 1200 },
 };
 
-export function resolveSurveyorsEyeFrameSize(
-  config: Pick<CivilDrafterContextConfig, 'surveyorsEyeResolution'> | null | undefined,
+export function resolveVisualQaFrameSize(
+  config: Pick<CivilDrafterContextConfig, 'visualQaResolution'> | null | undefined,
 ): { width: number; height: number } {
-  const resolution = config?.surveyorsEyeResolution;
-  const key: SurveyorsEyeResolution =
+  const resolution = config?.visualQaResolution;
+  const key: VisualQaResolution =
     resolution === 'compact' || resolution === 'standard' || resolution === 'high'
       ? resolution
-      : 'standard';
-  return SURVEYORS_EYE_FRAME_SIZES[key];
+      : DEFAULT_CIVIL_DRAFTER_CONTEXT_CONFIG.visualQaResolution;
+  return VISUAL_QA_FRAME_SIZES[key];
 }
 
 const STORAGE_KEY = 'landsurv_civil_drafter_context_config';
 
-type StoredConfig = Partial<CivilDrafterContextConfig>;
+type StoredConfig = Partial<CivilDrafterContextConfig> & {
+  /** Legacy key persisted before the Visual QA rename; migrated on read. */
+  surveyorsEyeResolution?: VisualQaResolution;
+};
 
 declare global {
   // eslint-disable-next-line no-var
@@ -160,14 +235,34 @@ const clampInt = (value: unknown, min: number, max: number, fallback: number): n
   return Math.min(max, Math.max(min, parsed));
 };
 
-const isResolution = (value: unknown): value is SurveyorsEyeResolution =>
+const isResolution = (value: unknown): value is VisualQaResolution =>
   value === 'compact' || value === 'standard' || value === 'high';
+
+const isVisionTriggerMode = (value: unknown): value is VisionTriggerMode =>
+  value === 'road-only' || value === 'all-draws' || value === 'off';
+
+const isThinkingLevel = (value: unknown): value is DrafterThinkingLevel =>
+  value === 'low' || value === 'medium' || value === 'high' || value === 'auto';
+
+const isCacpAutoHandoff = (value: unknown): value is CacpAutoHandoffMode =>
+  value === 'enforced' || value === 'advisory' || value === 'off';
+
+const isCacpPromptMode = (value: unknown): value is CacpPromptMode =>
+  value === 'compact' || value === 'full' || value === 'off';
 
 /** Clamp persisted values so a stale or hand-edited config cannot break a draw. */
 export function normalizeCivilDrafterContextConfig(
   partial: StoredConfig = {},
 ): CivilDrafterContextConfig {
-  const merged = { ...DEFAULT_CIVIL_DRAFTER_CONTEXT_CONFIG, ...partial };
+  const { surveyorsEyeResolution: legacyResolution, ...current } = partial;
+  const merged = {
+    ...DEFAULT_CIVIL_DRAFTER_CONTEXT_CONFIG,
+    ...current,
+    visualQaResolution:
+      current.visualQaResolution
+      ?? legacyResolution
+      ?? DEFAULT_CIVIL_DRAFTER_CONTEXT_CONFIG.visualQaResolution,
+  };
   return {
     ...merged,
     autoResetTurns: clampTurns(merged.autoResetTurns),
@@ -175,41 +270,132 @@ export function normalizeCivilDrafterContextConfig(
     maxCorridorFrames: clampInt(merged.maxCorridorFrames, 2, 6, DEFAULT_CIVIL_DRAFTER_CONTEXT_CONFIG.maxCorridorFrames),
     maxZoneFrames: clampInt(merged.maxZoneFrames, 0, 6, DEFAULT_CIVIL_DRAFTER_CONTEXT_CONFIG.maxZoneFrames),
     maxDetailFrames: clampInt(merged.maxDetailFrames, 0, 4, DEFAULT_CIVIL_DRAFTER_CONTEXT_CONFIG.maxDetailFrames),
-    surveyorsEyeResolution: isResolution(merged.surveyorsEyeResolution)
-      ? merged.surveyorsEyeResolution
-      : DEFAULT_CIVIL_DRAFTER_CONTEXT_CONFIG.surveyorsEyeResolution,
+    maxPassBFrames: clampInt(merged.maxPassBFrames, 0, 8, DEFAULT_CIVIL_DRAFTER_CONTEXT_CONFIG.maxPassBFrames),
+    groundingTimeoutMs: clampInt(merged.groundingTimeoutMs, 500, 5000, DEFAULT_CIVIL_DRAFTER_CONTEXT_CONFIG.groundingTimeoutMs),
+    visualQaResolution: isResolution(merged.visualQaResolution)
+      ? merged.visualQaResolution
+      : DEFAULT_CIVIL_DRAFTER_CONTEXT_CONFIG.visualQaResolution,
+    visionTriggerMode: isVisionTriggerMode(merged.visionTriggerMode)
+      ? merged.visionTriggerMode
+      : DEFAULT_CIVIL_DRAFTER_CONTEXT_CONFIG.visionTriggerMode,
+    drafterThinkingLevel: isThinkingLevel(merged.drafterThinkingLevel)
+      ? merged.drafterThinkingLevel
+      : DEFAULT_CIVIL_DRAFTER_CONTEXT_CONFIG.drafterThinkingLevel,
+    cacpAutoHandoff: isCacpAutoHandoff(merged.cacpAutoHandoff)
+      ? merged.cacpAutoHandoff
+      : DEFAULT_CIVIL_DRAFTER_CONTEXT_CONFIG.cacpAutoHandoff,
+    cacpPromptMode: isCacpPromptMode(merged.cacpPromptMode)
+      ? merged.cacpPromptMode
+      : DEFAULT_CIVIL_DRAFTER_CONTEXT_CONFIG.cacpPromptMode,
   };
+}
+
+/** Local browser override, if one has been saved. */
+function readLocalCivilDrafterConfig(): StoredConfig | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as StoredConfig;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    // Rewrite a pre-rename browser override so the legacy key stops recurring.
+    if (parsed.surveyorsEyeResolution !== undefined) {
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(normalizeCivilDrafterContextConfig(parsed)));
+      } catch { /* ignore quota errors */ }
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * World-wide defaults published from DevOps. Read through the global-settings
+ * cache on every call, so a push applies on the next draw without a reload.
+ */
+export function getGlobalCivilDrafterTuning(): StoredConfig {
+  try {
+    const tuning = getGlobalSettings().agentTuning?.civilDrafter;
+    return tuning && typeof tuning === 'object' && !Array.isArray(tuning) ? tuning : {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Local overrides win over world-wide defaults; unspecified keys fall back to
+ * the factory config. Exported so the precedence is testable without storage.
+ */
+export function mergeCivilDrafterContextConfig(
+  local: StoredConfig | null | undefined,
+  global: StoredConfig | null | undefined,
+): CivilDrafterContextConfig {
+  return normalizeCivilDrafterContextConfig({ ...(global ?? {}), ...(local ?? {}) });
+}
+
+/** Where the active values came from, for the tuning panel badge. */
+export function getCivilDrafterTuningSource(): 'local' | 'global' | 'default' {
+  const local = readLocalCivilDrafterConfig();
+  if (local && Object.keys(local).length > 0) return 'local';
+  return Object.keys(getGlobalCivilDrafterTuning()).length > 0 ? 'global' : 'default';
+}
+
+function publishCivilDrafterContextConfig(cfg: CivilDrafterContextConfig): void {
+  if (typeof window === 'undefined') return;
+  (window as unknown as { __civilDrafterContextConfig?: CivilDrafterContextConfig }).__civilDrafterContextConfig = cfg;
 }
 
 /** Returns the active config, or null when context management is disabled. */
 export function getCivilDrafterContextConfig(): CivilDrafterContextConfig | null {
   if (typeof window === 'undefined') return null;
-  const cfg = (window as unknown as { __civilDrafterContextConfig?: CivilDrafterContextConfig }).__civilDrafterContextConfig;
-  return cfg && cfg.enabled ? cfg : null;
+  const merged = mergeCivilDrafterContextConfig(
+    readLocalCivilDrafterConfig(),
+    getGlobalCivilDrafterTuning(),
+  );
+  return merged.enabled ? merged : null;
 }
 
-/** Persist + publish a new config. */
+/**
+ * Always returns the normalized effective tuning config (local → world →
+ * factory), even when legacy context-retention management is toggled off.
+ */
+export function getEffectiveCivilDrafterTuning(): CivilDrafterContextConfig {
+  if (typeof window === 'undefined') return DEFAULT_CIVIL_DRAFTER_CONTEXT_CONFIG;
+  return mergeCivilDrafterContextConfig(
+    readLocalCivilDrafterConfig(),
+    getGlobalCivilDrafterTuning(),
+  );
+}
+
+/** Persist + publish a local override. */
 export function setCivilDrafterContextConfig(cfg: CivilDrafterContextConfig): void {
   if (typeof window === 'undefined') return;
   const normalized = normalizeCivilDrafterContextConfig(cfg);
-  (window as unknown as { __civilDrafterContextConfig?: CivilDrafterContextConfig }).__civilDrafterContextConfig = normalized;
+  publishCivilDrafterContextConfig(normalized);
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(normalized));
   } catch { /* ignore quota errors */ }
 }
 
-/** Hydrate from localStorage on app start. */
+/** Hydrate the effective config (local override → world default → factory). */
 export function loadCivilDrafterContextConfig(): CivilDrafterContextConfig {
   if (typeof window === 'undefined') return DEFAULT_CIVIL_DRAFTER_CONTEXT_CONFIG;
+  const merged = mergeCivilDrafterContextConfig(
+    readLocalCivilDrafterConfig(),
+    getGlobalCivilDrafterTuning(),
+  );
+  publishCivilDrafterContextConfig(merged);
+  return merged;
+}
+
+/** Drop this browser's override and return to the world/factory values. */
+export function resetCivilDrafterLocalConfig(): CivilDrafterContextConfig {
+  if (typeof window === 'undefined') return DEFAULT_CIVIL_DRAFTER_CONTEXT_CONFIG;
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as StoredConfig;
-      const merged = normalizeCivilDrafterContextConfig(parsed);
-      (window as unknown as { __civilDrafterContextConfig?: CivilDrafterContextConfig }).__civilDrafterContextConfig = merged;
-      return merged;
-    }
-  } catch { /* fall through */ }
-  (window as unknown as { __civilDrafterContextConfig?: CivilDrafterContextConfig }).__civilDrafterContextConfig = DEFAULT_CIVIL_DRAFTER_CONTEXT_CONFIG;
-  return DEFAULT_CIVIL_DRAFTER_CONTEXT_CONFIG;
+    localStorage.removeItem(STORAGE_KEY);
+  } catch { /* ignore */ }
+  const merged = mergeCivilDrafterContextConfig(null, getGlobalCivilDrafterTuning());
+  publishCivilDrafterContextConfig(merged);
+  return merged;
 }

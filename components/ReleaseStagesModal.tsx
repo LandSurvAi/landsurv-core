@@ -104,12 +104,15 @@ export const ReleaseStagesModal: React.FC<ReleaseStagesModalProps> = ({ isOpen, 
             <h4 className="font-semibold text-white mb-2 light-theme:text-gray-900">Current Agent Status</h4>
             <div className="grid grid-cols-2 gap-2 text-sm">
               <div className="text-gray-400 light-theme:text-gray-600">
+                <span className="text-amber-300 font-semibold">Release Candidate:</span> Raw Replay
+              </div>
+              <div className="text-gray-400 light-theme:text-gray-600">
                 <span className="text-blue-300 font-semibold">Beta:</span> Civil 3D Connector, Boundary Agent, Point Editor
               </div>
               <div className="text-gray-400 light-theme:text-gray-600">
                 <span className="text-purple-300 font-semibold">Alpha:</span> Civil Drafter, Profile & XS
               </div>
-              <div className="text-gray-400 col-span-2 light-theme:text-gray-600">
+              <div className="text-gray-400 light-theme:text-gray-600">
                 <span className="text-gray-300 font-semibold">Pre-Alpha:</span> All other agents
               </div>
             </div>

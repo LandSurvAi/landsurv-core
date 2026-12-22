@@ -1,6 +1,8 @@
 import type {
   A2UIScoutActivityEvent,
   ScoutCandidateAudit,
+  ScoutCredentialRequest,
+  ScoutCredentialRequestStatus,
   ScoutJurisdictionResolution,
   ScoutNarration,
   ScoutRun,
@@ -19,6 +21,7 @@ interface ScoutStoreState {
   order: string[];
   primaryRunId: string | null;
   narration: ScoutNarration | null;
+  credentialRequest: ScoutCredentialRequest | null;
   stopHandler: (() => void) | null;
 }
 
@@ -29,6 +32,7 @@ let state: ScoutStoreState = {
   order: [],
   primaryRunId: null,
   narration: null,
+  credentialRequest: null,
   stopHandler: null,
 };
 
@@ -49,6 +53,7 @@ function emptyStats(): ScoutRunStats {
     rejected: 0,
     verified: 0,
     cacheHit: false,
+    indexHit: false,
     browserHops: 0,
   };
 }
@@ -101,8 +106,19 @@ export const scoutActivityStore = {
 
   getNarration: (): ScoutNarration | null => state.narration,
 
+  getCredentialRequest: (): ScoutCredentialRequest | null => state.credentialRequest,
+
   begin(input: { id: string; title: string; subtitle?: string; sessionId?: string }): ScoutRun {
     const now = Date.now();
+    // A resolved sign-in belongs to the run that asked for it. Keep a pending
+    // request alive across runs; the user may still be typing.
+    if (
+      state.credentialRequest
+      && state.credentialRequest.status !== 'pending'
+      && state.credentialRequest.status !== 'authenticating'
+    ) {
+      state.credentialRequest = null;
+    }
     const run: ScoutRun = {
       id: input.id,
       sessionId: input.sessionId,
@@ -225,6 +241,104 @@ export const scoutActivityStore = {
     emit();
   },
 
+  setIndexHit(id: string, indexHit: boolean, indexLatencyMs?: number): void {
+    const run = state.runs[id];
+    if (!run) return;
+    state.runs[id] = {
+      ...run,
+      stats: {
+        ...run.stats,
+        indexHit,
+        ...(typeof indexLatencyMs === 'number' ? { indexLatencyMs } : {}),
+      },
+    };
+    emit();
+  },
+
+  /**
+   * Open a sign-in card. One request at a time: a repeat for the same portal
+   * returns the request already on screen instead of stacking another card.
+   */
+  requestCredentials(
+    input: Omit<ScoutCredentialRequest, 'id' | 'status' | 'requestedAt'> & { id?: string },
+  ): ScoutCredentialRequest {
+    const open = state.credentialRequest;
+    if (open && open.portalId === input.portalId && open.status === 'pending') return open;
+
+    const now = Date.now();
+    const request: ScoutCredentialRequest = {
+      ...input,
+      id: input.id ?? `scout-cred-${now.toString(36)}${Math.random().toString(36).slice(2, 6)}`,
+      status: 'pending',
+      requestedAt: now,
+    };
+    state.credentialRequest = request;
+
+    if (input.runId) {
+      const run = state.runs[input.runId];
+      if (run && run.status === 'running') {
+        const event: A2UIScoutActivityEvent = {
+          at: now,
+          phase: 'credentials',
+          kind: 'credentials',
+          message: `${input.label} requires a sign-in; the card is open in Quick Thought.`,
+          url: input.loginUrl,
+          level: 'warn',
+          runId: input.runId,
+        };
+        state.runs[input.runId] = {
+          ...run,
+          events: [...run.events, event].slice(-MAX_EVENTS),
+        };
+      }
+    }
+    emit();
+    return request;
+  },
+
+  /**
+   * Change what the open card is asking for without replacing it — used when
+   * the portal moves the user to a verification step ("check your email").
+   * An empty notice clears the previous instruction.
+   */
+  setCredentialRequestPrompt(
+    id: string,
+    prompt: { fields?: ScoutCredentialRequest['fields']; notice?: string },
+  ): void {
+    const request = state.credentialRequest;
+    if (!request || request.id !== id) return;
+    state.credentialRequest = {
+      ...request,
+      ...(prompt.fields?.length ? { fields: prompt.fields } : {}),
+      ...(prompt.notice !== undefined ? { notice: prompt.notice } : {}),
+    };
+    emit();
+  },
+
+  setCredentialRequestStatus(
+    id: string,
+    status: ScoutCredentialRequestStatus,
+    message?: string,
+  ): void {
+    const request = state.credentialRequest;
+    if (!request || request.id !== id) return;
+    const terminal = status !== 'pending' && status !== 'authenticating';
+    state.credentialRequest = {
+      ...request,
+      status,
+      message: message ?? request.message,
+      resolvedAt: terminal ? Date.now() : undefined,
+    };
+    emit();
+  },
+
+  dismissCredentialRequest(id?: string): void {
+    const request = state.credentialRequest;
+    if (!request || (id && request.id !== id)) return;
+    state.credentialRequest = null;
+    emit();
+  },
+
   narrate(
     runId: string,
     text: string,
@@ -267,6 +381,7 @@ export const scoutActivityStore = {
       order: [],
       primaryRunId: null,
       narration: null,
+      credentialRequest: null,
       stopHandler: state.stopHandler,
     };
     emit();

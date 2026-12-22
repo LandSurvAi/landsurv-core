@@ -237,8 +237,9 @@ const parseGeometryBasedClFile = (content: string): Centerline | null => {
     return {
       station: parseFloat(parts[1]),
       type: parts[2].trim().toUpperCase(),
-      easting: parseFloat(parts[3]),
-      northing: parseFloat(parts[4]),
+      // Geometry .cl rows are: Point ID, Station, Type, Northing, Easting.
+      northing: parseFloat(parts[3]),
+      easting: parseFloat(parts[4]),
     };
   }).filter((p): p is { station: number; type: string; easting: number; northing: number } => 
     p !== null && !isNaN(p.easting) && !isNaN(p.northing) && (p.easting !== 0 || p.northing !== 0)

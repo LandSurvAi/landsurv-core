@@ -17,6 +17,7 @@
 
 import React, { useState, useRef, useCallback, useMemo } from 'react';
 import { parseDxfForSymbol } from '../utils/dxfParser.ts';
+import { LOCATION_MAP_SLOT_ID } from '../utils/locationMap.ts';
 import { useErrorReporter } from '../contexts/AppStateContext';
 
 // ---------------------------------------------------------------------------
@@ -164,17 +165,28 @@ export const createDefaultVerticalTitleblockLayout = (heightIn = 23.0): Titleblo
   els.push({ id: 'firm-sub-2', type: 'text', x: 0.15, y: 0.65, text: 'CONSULTING ENGINEERS & PLS', fontSize: 6.0, fontFamily: 'sans-serif', fontWeight: 'normal', align: 'left', color: '#6b7280' });
   els.push({ id: 'div-1', type: 'line', x: 0, y: 0.90, x2: W, y2: 0.90, stroke: '#111', strokeWidth: 1.5 });
 
+  // Location map's own paper slot. The map is locked here so it can never
+  // float over the drawing viewport. Short titleblocks cannot hold both the
+  // map and the seal, so they keep the old layout.
+  const reserveMapSlot = H >= 17;
+  if (reserveMapSlot) {
+    els.push({ id: LOCATION_MAP_SLOT_ID, type: 'rect', x: 0.20, y: 1.05, w: 2.35, h: 2.35, fill: '#ffffff', stroke: '#111', strokeWidth: 1 });
+    els.push({ id: 'loc-map-lbl', type: 'text', x: 1.37, y: 3.15, text: 'LOCATION MAP', fontSize: 6.0, fontFamily: 'sans-serif', fontWeight: 'normal', align: 'center', color: '#cbd5e1' });
+    els.push({ id: 'div-map', type: 'line', x: 0, y: 3.55, x2: W, y2: 3.55, stroke: '#111', strokeWidth: 1.5 });
+  }
+  const sealY = reserveMapSlot ? 3.70 : 1.05;
+
   // Professional Seal / Stamp Box (Standard 2.35" square)
-  els.push({ id: 'seal-box', type: 'rect', x: 0.20, y: 1.05, w: 2.35, h: 2.35, fill: '#fbfbfb', stroke: '#111', strokeWidth: 1 });
-  els.push({ id: 'seal-lbl-1', type: 'text', x: 1.37, y: 1.70, text: 'LICENSED PROFESSIONAL', fontSize: 7.5, fontFamily: 'sans-serif', fontWeight: 'bold', align: 'center', color: '#9ca3af' });
-  els.push({ id: 'seal-lbl-2', type: 'text', x: 1.37, y: 1.95, text: 'LAND SURVEYOR SEAL', fontSize: 7.5, fontFamily: 'sans-serif', fontWeight: 'bold', align: 'center', color: '#9ca3af' });
-  els.push({ id: 'seal-lbl-3', type: 'text', x: 1.37, y: 2.20, text: 'STATE REGISTRATION', fontSize: 6.5, fontFamily: 'sans-serif', fontWeight: 'normal', align: 'center', color: '#9ca3af' });
-  els.push({ id: 'seal-lbl-4', type: 'text', x: 1.37, y: 2.95, text: 'DIGITAL STAMP AREA', fontSize: 6.0, fontFamily: 'sans-serif', fontWeight: 'normal', align: 'center', color: '#cbd5e1' });
-  els.push({ id: 'div-2', type: 'line', x: 0, y: 3.65, x2: W, y2: 3.65, stroke: '#111', strokeWidth: 1.5 });
+  els.push({ id: 'seal-box', type: 'rect', x: 0.20, y: sealY, w: 2.35, h: 2.35, fill: '#fbfbfb', stroke: '#111', strokeWidth: 1 });
+  els.push({ id: 'seal-lbl-1', type: 'text', x: 1.37, y: sealY + 0.65, text: 'LICENSED PROFESSIONAL', fontSize: 7.5, fontFamily: 'sans-serif', fontWeight: 'bold', align: 'center', color: '#9ca3af' });
+  els.push({ id: 'seal-lbl-2', type: 'text', x: 1.37, y: sealY + 0.90, text: 'LAND SURVEYOR SEAL', fontSize: 7.5, fontFamily: 'sans-serif', fontWeight: 'bold', align: 'center', color: '#9ca3af' });
+  els.push({ id: 'seal-lbl-3', type: 'text', x: 1.37, y: sealY + 1.15, text: 'STATE REGISTRATION', fontSize: 6.5, fontFamily: 'sans-serif', fontWeight: 'normal', align: 'center', color: '#9ca3af' });
+  els.push({ id: 'seal-lbl-4', type: 'text', x: 1.37, y: sealY + 1.90, text: 'DIGITAL STAMP AREA', fontSize: 6.0, fontFamily: 'sans-serif', fontWeight: 'normal', align: 'center', color: '#cbd5e1' });
+  els.push({ id: 'div-2', type: 'line', x: 0, y: sealY + 2.60, x2: W, y2: sealY + 2.60, stroke: '#111', strokeWidth: 1.5 });
 
   // Pinned Bottom Sections Calculation
   const projectY = Math.max(5.0, H - 6.80);
-  const midTopY = 3.65;
+  const midTopY = sealY + 2.60;
   const midBottomY = projectY;
   const midCenterY = (midTopY + midBottomY) / 2;
 
@@ -241,6 +253,69 @@ export const createDefaultVerticalTitleblockLayout = (heightIn = 23.0): Titleblo
     borderWidth: 2,
     elements: els,
   };
+};
+
+/**
+ * Upgrade a persisted factory vertical titleblock with the reserved location
+ * map slot. Custom layouts and short titleblocks are left untouched.
+ */
+export const ensureLocationMapSlot = (layout: TitleblockLayout): TitleblockLayout => {
+  if (layout.elements.some(el => el.id === LOCATION_MAP_SLOT_ID)) return layout;
+  if (layout.heightIn < 17) return layout;
+  const seal = layout.elements.find(el => el.id === 'seal-box');
+  if (!seal || seal.type !== 'rect' || seal.y > 2) return layout;
+
+  const shift = 2.65;
+  const elements: TitleblockElement[] = layout.elements.map(el => {
+    if (el.id === 'seal-box' || el.id.startsWith('seal-lbl')) {
+      return { ...el, y: el.y + shift };
+    }
+    if (el.id === 'div-2' && el.type === 'line') {
+      return { ...el, y: el.y + shift, y2: el.y2 + shift };
+    }
+    if (el.id === 'div-mid-vert' && el.type === 'line') {
+      return { ...el, y: el.y + shift };
+    }
+    return el;
+  });
+
+  const slot: TitleblockRectElement = {
+    id: LOCATION_MAP_SLOT_ID,
+    type: 'rect',
+    x: seal.x,
+    y: 1.05,
+    w: seal.w,
+    h: seal.h,
+    fill: '#ffffff',
+    stroke: '#111',
+    strokeWidth: 1,
+  };
+  const label: TitleblockTextElement = {
+    id: 'loc-map-lbl',
+    type: 'text',
+    x: seal.x + seal.w / 2,
+    y: 3.15,
+    text: 'LOCATION MAP',
+    fontSize: 6.0,
+    fontFamily: 'sans-serif',
+    fontWeight: 'normal',
+    align: 'center',
+    color: '#cbd5e1',
+  };
+  const divider: TitleblockLineElement = {
+    id: 'div-map',
+    type: 'line',
+    x: 0,
+    y: 3.55,
+    x2: layout.widthIn,
+    y2: 3.55,
+    stroke: '#111',
+    strokeWidth: 1.5,
+  };
+
+  const sealIndex = elements.findIndex(el => el.id === 'seal-box');
+  elements.splice(sealIndex, 0, slot, label, divider);
+  return { ...layout, elements };
 };
 
 // ---------------------------------------------------------------------------

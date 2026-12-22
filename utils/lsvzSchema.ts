@@ -23,8 +23,8 @@ import type { SessionState } from '../types';
 // Additive fields under existing groups DO NOT require a bump because the
 // schema is compile-time-checked against SessionState and rendered live. A new
 // top-level group or a semantic contract change is a minor-version release.
-export const LSVZ_SPEC_VERSION = '1.5';
-export const LSVZ_SPEC_RELEASE = '2026-11-15';
+export const LSVZ_SPEC_VERSION = '1.6';
+export const LSVZ_SPEC_RELEASE = '2026-12-06';
 
 // Fields that are saved for restore-on-load but aren't part of the publicly
 // documented .lsvz schema (chat histories listed separately to keep the
@@ -45,6 +45,7 @@ export type LsvzGroupId =
   | 'redline'
   | 'chat'
   | 'training'
+  | 'scene'
   | 'ui';
 
 export interface LsvzField<K extends keyof SessionState = keyof SessionState> {
@@ -73,7 +74,7 @@ export const LSVZ_SCHEMA = [
     description: 'Always present at the root of manifest.json.',
     fields: [
       { key: 'version',  description: 'App version string that wrote the file (date-based YY.MM.DD.xx since v26.x).',
-        example: '"26.11.18.01"' },
+        example: '"26.12.18.01"' },
       { key: 'savedAt',  description: 'ISO timestamp of when the .lsvz was packaged.',
         example: '"2026-11-12T15:30:00.000Z"' },
       { key: 'sessionMetadata', description: 'Optional save provenance metadata: author, note, exportFileName, exportedByAgent, and filename segment toggles.',
@@ -121,7 +122,7 @@ export const LSVZ_SCHEMA = [
       { key: 'lines',             description: 'SurveyLines — boundary, contour, flood, parcel, road, etc.',                  example: '[ ... ]' },
       { key: 'centerlines',       description: 'Horizontal alignments with PIs and curves.',                                  example: '[ ... ]' },
       { key: 'timeline',          description: 'Feature timeline and sketch groups. Stores one baseline canvas snapshot plus per-feature entity deltas; in-memory per-step snapshots are not written. Optional for older files.', example: '{ "schemaVersion":1, "baselineSnapshot":{ ... }, "features":[ { "id":"tl-...", "kind":"sketch", "label":"Sketch 1", "deltas":[ ... ] } ], "cursorFeatureId":"tl-...", "sketchCounter":1 }' },
-      { key: 'boundaryFiles',     description: 'Saved deed parcels with bearings/distances, POB info, parcel/owner metadata, drawn point/line ids, and post-Draft transform snapshot (`bakedTransform`) so amber-overlay edits round-trip correctly across saves.', example: '[ ... ]' },
+      { key: 'boundaryFiles',     description: 'Saved deed parcels with bearings/distances, POB info, parcel/owner metadata, per-tract canvas bearing-label mode (`bearingLabelMode`: deed / rotated / both), drawn point/line ids, and post-Draft transform snapshot (`bakedTransform`) so amber-overlay edits round-trip correctly across saves.', example: '[ ... ]' },
       { key: 'deedBatchJob',      description: 'Multi-deed batch-processing job: per-file status pipeline (queued → extracting → summarizing → summarized → parsed → matched → aligned → completed), deed summaries, top parcel-match results, alignment decisions, and pre-align transform snapshots so batch workflows resume across save/load.',
         example: '{ "id":"batch-1", "label":"...", "status":"running", "files":[ ... ], "totalFiles":4, "processedFiles":2, "failedFiles":0 }' },
       { key: 'closureReports',    description: 'COGO closure reports keyed to boundary files.',                               example: '[ ... ]' },
@@ -143,6 +144,8 @@ export const LSVZ_SCHEMA = [
         example: '[ { "x":1000.0, "y":2000.0, "text":"Main Street", "angle":12.5 } ]' },
       { key: 'parcelLabels',      description: 'GIS parcel centroid labels rendered as styled "N/F [OWNER]" annotation text (not survey points). Each carries parcel id, owner of record, deed book/page, block/unit, and world position/rotation.',
         example: '[ { "id":"pl-1", "x":1000.0, "y":2000.0, "angle":0, "parcelId":"12-34-567", "owner":"SMITH, J", "deedBook":"1234", "deedPage":"56" } ]' },
+      { key: 'parcels',           description: 'First-class Parcel records. Each record combines the parcel boundary (rings, centroid, area, canvas line ids) with ownership, legal description, assessed/market/taxable values, taxes, latest sale and sale history, characteristics, the complete raw attributes from the parcel GIS layer, joined CAMA/assessor attributes, and provenance for every source (parcel-gis | assessor | scout | deed | user). This is the authoritative object LSAI queries for landowner lists and parcel-data summaries; it is not just linework.',
+        example: '[ { "id":"parcel-montco-pa-3", "parcelId":"160013876004", "owner":"N/F ELITE HOME RESTORATION & MANAGEMENT", "boundary":{ "rings":[ { "vertices":[ {"x":1000,"y":2000}, {"x":1100,"y":2000}, {"x":1100,"y":2100} ] } ], "centroid":{"x":1050,"y":2050}, "areaSqUnits":10000 }, "ownerInfo":{ "name":"N/F ELITE HOME RESTORATION & MANAGEMENT", "mailingAddress":"..." }, "legal":{ "description":"LOT 12 BLOCK 4", "lot":"12", "block":"4", "subdivision":"...", "acreage":0.23 }, "values":{ "assessed":182400, "market":210000, "currency":"USD" }, "taxes":{ "annual":4821.22, "year":2026, "status":"current" }, "latestSale":{ "date":"2023-05-12", "price":195000 }, "attributes":{ "TAXPIN":"160013876004", "OWNER1":"ELITE HOME RESTORATION & MANAGEMENT" }, "enrichmentAttributes":{ "ASSESSED_VALUE":182400, "ANNUAL_TAX":4821.22 }, "sources":[ { "kind":"parcel-gis", "label":"Montgomery County, PA", "url":"https://gis.montcopa.org/...", "fetchedAt":"2026-11-18T..." }, { "kind":"scout", "label":"County CAMA", "url":"https://...", "fetchedAt":"2026-11-18T..." } ], "fetchedAt":"2026-11-18T...", "history":[ { "type":"sale", "date":"2023-05-12", "price":195000 } ] } ]' },
       { key: 'areaLabels',        description: 'Centroid annotations for FEMA flood zones and SSURGO soil map units, including their generation block id so the source fetch can be reopened.',
         example: '[ { "id":"fema-flood-label-1", "generationId":"fema-...", "x":1000.0, "y":2000.0, "angle":0, "lines":["FEMA ZONE AE"], "category":"flood-zones", "source":"fema-flood" } ]' },
       { key: 'floodAreas',        description: 'Closed FEMA NFHL polygons retained for live hatch/annotation rebuilding. Each area carries its source generation block id and attributes (zone, BFE, SFHA).',
@@ -152,6 +155,7 @@ export const LSVZ_SCHEMA = [
       { key: 'annotationTextStyles', description: 'Named annotation text styles used by generated labels and manual canvas text: font family, height, width factor, oblique, case, line spacing, color, and Leroy size.',
         example: '[ { "id":"style-1", "name":"Annotative Standard", "fontFamily":"Arial", "bold":false, "italic":false, "height":0.1, "widthFactor":1, "oblique":0, "textCase":"original", "lineSpacing":1.2 } ]' },
       { key: 'activeAnnotationTextStyle', description: 'Name of the annotation text style applied to newly placed canvas text.', example: '"Annotative Standard"' },
+      { key: 'markupPen', description: 'Unsent Markup Pen ink only. World-coordinate strokes drawn to explain a drafting request; never CAD geometry, never exported, and cleared after a completed agent turn.', example: '{ "strokes":[ { "id":"ink-1", "kind":"freehand", "semantic":"change", "color":"#F43F5E", "points":[{"easting":100,"northing":200}], "bounds":{...}, "length":42.1 } ], "tool":"pen", "semantic":"change", "armed":false }' },
       { key: 'textAnnotations', description: 'First-class canvas text entities (manual notes and generated point labels), including position, rotation, style, category, leader, masking, and visibility.',
         example: '[ { "id":"text-1", "text":"NOTE", "x":1000.0, "y":2000.0, "angle":0, "categoryId":"manual-text" } ]' },
       { key: 'annotationCategories', description: 'Per-category annotation rendering styles (boundary, callout, roads, contour-labels, property-owners, plus user-defined ids): font family, color, scale, bold/italic, text case, line spacing, visibility, existing-feature italic/scale overrides, and optional shared CAD Manager text style binding.',
@@ -162,11 +166,13 @@ export const LSVZ_SCHEMA = [
         example: '{ "standard": { "name":"Survey Standard", "version":"1.0", "codes":[...] }, "confirmedAliases": [ ... ] }' },
       { key: 'inclusionBoundaries', description: 'Named inclusion-polyline groups managed by the Inclusion Boundary Manager. Each binds a user-facing name to a unique polylineId that every constituent SurveyLine carries; agents (Contour, Flood) use these to narrow `type:"inclusion"` lines to one boundary.', example: '[ { "id":"shrinkwrap_1700000000000_ab12c", "name":"Shrinkwrap 1", "polylineId":"shrinkwrap_1700000000000_ab12c" } ]' },
       { key: 'activeInclusionBoundaryId', description: 'Id of the currently-active inclusion boundary (the default boundary peer agents consume).', example: '"shrinkwrap_1700000000000_ab12c"' },
-      { key: 'aoiBoundaries', description: 'Held Areas of Interest managed by the canvas AOI menu. Each AOI copies inclusion semantics (an aoi_-prefixed polyline group of inclusion-typed SurveyLines) but is held separately; while active it overrides the inclusion boundary for parcel/soil/contour clipping and sets the Surveyors Eye extent. Source is drawn, inclusion, boundary, or address.',
+      { key: 'aoiBoundaries', description: 'Held Areas of Interest managed by the canvas AOI menu. Each AOI copies inclusion semantics (an aoi_-prefixed polyline group of inclusion-typed SurveyLines) but is held separately; while active it overrides the inclusion boundary for parcel/soil/contour clipping and sets the Visual QA extent. Source is drawn, inclusion, boundary, or address.',
         example: '[ { "id":"aoi_1700000000000_ab12c", "name":"Project AOI", "polylineId":"aoi_1700000000000_ab12c", "source":"address", "address":"123 Main St, Norristown, PA", "bboxWgs84":[-75.36,40.11,-75.35,40.12] } ]' },
-      { key: 'activeAoiBoundaryId', description: 'Id of the currently-held Area of Interest. An active AOI overrides the active inclusion boundary for clipping and Surveyors Eye extent until released.', example: '"aoi_1700000000000_ab12c"' },
+      { key: 'activeAoiBoundaryId', description: 'Id of the currently-held Area of Interest. An active AOI overrides the active inclusion boundary for clipping and Visual QA extent until released.', example: '"aoi_1700000000000_ab12c"' },
       { key: 'dimensions',        description: 'Annotation dimensions placed on the canvas.',                                  example: '[ ... ]' },
-      { key: 'hatches',           description: 'First-class CAD hatch entities (outer boundary loops + island holes, ACAD/FEMA/custom PAT pattern name, scale, angle, color, opacity, layer, and areaSqFt) placed via the H quick key, HATCH command, A2UI Hatch Studio, or CACP skills.', example: '[ { "id":"hatch-1", "patternName":"AR-CONC", "scale":1, "angleDeg":0, "opacity":0.45, "layer":"V-SITE-PAVE", "loops":[{"vertices":[{"x":100,"y":100},{"x":150,"y":100},{"x":150,"y":150}]}], "areaSqFt":1250 } ]' },
+      { key: 'hatches',           description: 'First-class CAD hatch entities (outer boundary loops + island holes, ACAD/FEMA/custom PAT pattern name, scale, angle, color, opacity, layer, and areaSqFt) placed via the H quick key, HATCH command, A2UI Hatch Studio, or CACP skills. Hatches generated from a Calc take-off additionally carry calcId and calcAreaId and must be edited through their Calc.', example: '[ { "id":"hatch-1", "patternName":"AR-CONC", "scale":1, "angleDeg":0, "opacity":0.45, "layer":"V-SITE-PAVE", "loops":[{"vertices":[{"x":100,"y":100},{"x":150,"y":100},{"x":150,"y":150}]}], "areaSqFt":1250 } ]' },
+      { key: 'calcObjects',       description: 'Saved Calc area take-offs: named collections of measured areas with category, colour, notes, canvas visibility, hatch pattern/scale/angle/opacity, and each area\'s outer ring, island holes, perimeter, vertex count, and source line ids. Each Calc generates one CALC-TAKEOFF CanvasHatch per area, linked by calcId/calcAreaId. Calc data is pushed to Sheet View as a paper-space area table.',
+        example: '[ { "id":"calc-1", "name":"Impervious area 1", "category":"impervious", "color":"#38bdf8", "visible":true, "hatchPattern":"ANSI31", "hatchScale":1, "hatchAngle":0, "hatchOpacity":0.38, "areas":[ { "id":"area-1", "label":"Closed polyline 1", "areaSqFt":10000, "perimeterFt":400, "vertexCount":4, "holeCount":0, "lineIds":["l1","l2"], "ring":[{"x":0,"y":0},{"x":100,"y":0},{"x":100,"y":100},{"x":0,"y":100}] } ] } ]' },
       { key: 'rasterUnderlays',   description: 'Imported image / PDF plan underlays rendered beneath linework. Each entry stores the rasterized data URL, source PDF page index, opacity/visible/locked flags, the similarity transform (origin, drawing-units-per-pixel, rotation), and up to two image-to-project anchor pairs used to fit scale and rotation.', example: '[ { "id":"underlay-1", "name":"C-101.pdf", "kind":"pdf", "dataUrl":"data:image/png;base64,...", "imageWidth":2400, "imageHeight":1600, "pageNumber":1, "opacity":0.85, "visible":true, "locked":false, "transform":{"originEasting":1000,"originNorthing":2000,"scale":0.25,"rotationDeg":12.5}, "anchors":[{"imageX":100,"imageY":200,"pointNumber":"101","easting":1050,"northing":1900}] } ]' },
       { key: 'customSymbols',     description: 'User-defined point symbol library.',                                          example: '[ ... ]' },
       { key: 'customAnnotations', description: 'User-defined annotation rules (e.g. description prefix → symbol).',           example: '[ ... ]' },
@@ -266,7 +272,7 @@ export const LSVZ_SCHEMA = [
       { key: 'cogoChatHistory',          description: 'COGO conversation.',                      example: '[ ... ]' },
       { key: 'rinexChatHistory',         description: 'RINEX / GNSS conversation.',              example: '[ ... ]' },
       { key: 'zoningChatHistory',        description: 'Zoning Agent conversation.',              example: '[ ... ]' },
-      { key: 'lsvzChatHistory',          description: 'Meta LSVZ-aware concierge conversation.', example: '[ ... ]' },
+      { key: 'lsvzChatHistory',          description: 'Meta LSVZ-aware LSAI conversation.', example: '[ ... ]' },
     ],
   },
   {
@@ -279,12 +285,23 @@ export const LSVZ_SCHEMA = [
     ],
   },
   {
+    id: 'scene',
+    title: '3D scene & reference context',
+    description: 'Raw Replay environment settings plus third-party 3D reference context. Context is OpenStreetMap + USGS 3DEP data, not survey truth: it is badged, attributed, accuracy-warned, and excluded from area/volume/QA and default exports.',
+    fields: [
+      { key: 'sceneContext', description: 'Embedded 3D reference context. The full document is stored in the sibling ZIP entry `scene-context.json`; the manifest holds a small ref (path, bytes, SHA-256 checksum, bounds, CRS hash). On load the entry is verified and rehydrated to the in-memory document. Missing or corrupt entries become null with a warning and never fail the project open.',
+        example: '{ "schemaVersion":1, "path":"scene-context.json", "provider":"osm-3dep", "fetchedAt":"2026-12-06T15:04:05.000Z", "bytes":1248367, "checksum":"sha256:…", "boundsWgs84":[-75.166,39.9515,-75.161,39.955], "crsHash":"9c1e…" }' },
+      { key: 'sceneEnvironment', description: 'Raw Replay display preferences restored with the project: quality preset (performance / balanced / high / ultra), context layer visibility (buildings, roads, water, trees, terrain), and procedural audio levels (enabled, master, ambience, wildlife).',
+        example: '{ "qualityPreset":"balanced", "contextLayers":{ "buildings":true, "roads":true, "water":true, "barriers":true, "trees":true, "terrain":true }, "audio":{ "enabled":true, "master":0.35, "ambience":0.55, "wildlife":0.45 } }' },
+    ],
+  },
+  {
     id: 'ui',
     title: 'UI restoration',
     description: 'Pane layout, active agent, fullscreen flags, scale sliders, and point-layer styling so the .lsvz reopens looking like it did when saved.',
     fields: [
-      { key: 'uiState', description: 'Active agent/model/panel, fullscreen flags, scales, point-layer visibility & colors, label & centerline toggles, canvas viewport transform (scale/pan), resumable Point Editor and Image & PDF Underlay workflow progress, plus Boundary Agent UI (`activeBoundaryFileId`, `showRotatedBearings`, `parcelLabelFormatter` field include/exclude and prefix controls).',
-        example: '{ "activeAgent":"...", "activeModel":"gemini-3.7-flash", "activeVisualPanel":"...", "isChatPanelVisible":true, "attributeScale":1, "lineLabelScale":1, "dimensionScale":1, "symbolScale":1, "pointLayers":{ "pointNumber":{"visible":true,"color":"#fff"}, "description":{"visible":true,"color":"#fff"}, "elevation":{"visible":true,"color":"#fff"} }, "activeTextEditorFile":null, "linesVisible":true, "centerlinesVisible":true, "activeBoundaryFileId":"bf-tract-2", "showRotatedBearings":false, "parcelLabelFormatter":{ ... }, "canvasTransform":{ "scale":1.5, "offsetX":200, "offsetY":-150 } }' },
+      { key: 'uiState', description: 'Active agent/model/panel, fullscreen flags, scales, point-layer visibility & colors, label & centerline toggles, canvas viewport transform (scale/pan), resumable Point Editor and Image & PDF Underlay workflow progress, plus Boundary Agent UI (`activeBoundaryFileId` and `parcelLabelFormatter` field include/exclude and prefix controls).',
+        example: '{ "activeAgent":"...", "activeModel":"gemini-3.7-flash", "activeVisualPanel":"...", "isChatPanelVisible":true, "attributeScale":1, "lineLabelScale":1, "dimensionScale":1, "symbolScale":1, "pointLayers":{ "pointNumber":{"visible":true,"color":"#fff"}, "description":{"visible":true,"color":"#fff"}, "elevation":{"visible":true,"color":"#fff"} }, "activeTextEditorFile":null, "linesVisible":true, "centerlinesVisible":true, "activeBoundaryFileId":"bf-tract-2", "parcelLabelFormatter":{ ... }, "canvasTransform":{ "scale":1.5, "offsetX":200, "offsetY":-150 } }' },
     ],
   },
 ] as const satisfies readonly LsvzGroup[];

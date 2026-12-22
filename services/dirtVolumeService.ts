@@ -906,8 +906,8 @@ export function formatDirtVolumeReport(input: DirtVolumeReportInput): string {
   }
   const generatedAt = input.generatedAt ?? new Date();
   const lines: string[] = [
-    'DIRT VOLUME / EARTHWORK QUANTITY REPORT',
-    '=======================================',
+    'EARTH VOLUME QUANTITY REPORT',
+    '============================',
     '',
     `Project: ${input.projectName?.trim() || 'Not specified'}`,
     `Location: ${input.location?.trim() || 'Not specified'}`,

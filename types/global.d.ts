@@ -24,7 +24,7 @@ interface InterAgentComm {
 declare global {
   interface Window {
     interAgentComm?: InterAgentComm;
-    gtag?: (command: string, eventName: string, params?: Record<string, unknown>) => void;
+    gtag?: (command: string, eventNameOrParams?: string | Date | Record<string, unknown>, params?: Record<string, unknown>) => void;
   }
 }
 

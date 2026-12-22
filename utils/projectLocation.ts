@@ -24,7 +24,7 @@ import type {
   SurveyLine,
   SurveyPoint,
 } from '../types.ts';
-import { initProjections } from './projections.ts';
+import { initProjections, projectionProj4Key } from './projections.ts';
 
 const DEFAULT_MARGIN = 200; // project units (feet for US State Plane)
 const SQFT_PER_ACRE = 43_560;
@@ -69,7 +69,7 @@ export function wgs84ToProjected(
   if (latitude < -90 || latitude > 90 || longitude < -180 || longitude > 180) return null;
   try {
     initProjections();
-    const [easting, northing] = proj4('EPSG:4326', `EPSG:${epsg}`, [longitude, latitude]);
+    const [easting, northing] = proj4('EPSG:4326', projectionProj4Key(epsg), [longitude, latitude]);
     if (!isFiniteNumber(easting) || !isFiniteNumber(northing)) return null;
     return { northing, easting };
   } catch {
@@ -86,7 +86,7 @@ export function projectedToWgs84(
   if (!epsg || !isFiniteNumber(easting) || !isFiniteNumber(northing)) return null;
   try {
     initProjections();
-    const [longitude, latitude] = proj4(`EPSG:${epsg}`, 'EPSG:4326', [easting, northing]);
+    const [longitude, latitude] = proj4(projectionProj4Key(epsg), 'EPSG:4326', [easting, northing]);
     if (!isFiniteNumber(latitude) || !isFiniteNumber(longitude)) return null;
     if (latitude < -90 || latitude > 90 || longitude < -180 || longitude > 180) return null;
     return { latitude, longitude };

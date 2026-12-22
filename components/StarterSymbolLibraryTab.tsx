@@ -258,7 +258,7 @@ export const StarterSymbolLibraryTab: React.FC = () => {
   }, [drafts, filterCategory, search]);
 
   return (
-    <main className="flex-1 bg-slate-900 overflow-auto p-8">
+    <div className="overflow-auto rounded-xl border border-white/5 bg-slate-900 p-6 sm:p-8">
       <div className="max-w-7xl mx-auto">
         <div className="flex items-start justify-between flex-wrap gap-3 mb-6">
           <div>
@@ -374,7 +374,7 @@ export const StarterSymbolLibraryTab: React.FC = () => {
           {categories.map(c => <option key={c} value={c} />)}
         </datalist>
       </div>
-    </main>
+    </div>
   );
 };
 

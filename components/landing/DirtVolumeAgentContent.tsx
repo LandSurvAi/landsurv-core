@@ -7,10 +7,10 @@ export const DirtVolumeAgentContent: React.FC = () => {
       {
         '@context': 'https://schema.org',
         '@type': 'Product',
-        name: 'Dirt Volume Agent',
+        name: 'Earth Volume Agent',
         description:
           'Earthwork quantity takeoffs by average end area and TIN-to-TIN surface comparison, with saved scenario comparisons and copy-ready quantity reports.',
-        url: 'https://dirtvolume.landsurv.ai',
+        url: 'https://earthworkquantities.landsurv.ai',
         image: 'https://landsurv.ai/favicon-512.png',
         brand: { '@type': 'Brand', name: 'LandSurv.ai' },
         manufacturer: { '@type': 'Organization', name: 'LandSurv.ai', url: 'https://landsurv.ai' },
@@ -21,7 +21,7 @@ export const DirtVolumeAgentContent: React.FC = () => {
         itemListElement: [
           { '@type': 'ListItem', position: 1, name: 'LandSurv.ai', item: 'https://landsurv.ai' },
           { '@type': 'ListItem', position: 2, name: 'Agents', item: 'https://landsurv.ai?page=agents' },
-          { '@type': 'ListItem', position: 3, name: 'Dirt Volume Agent', item: 'https://dirtvolume.landsurv.ai' },
+          { '@type': 'ListItem', position: 3, name: 'Earth Volume Agent', item: 'https://earthworkquantities.landsurv.ai' },
         ],
       },
     ];
@@ -38,7 +38,7 @@ export const DirtVolumeAgentContent: React.FC = () => {
       <div className="flex items-center gap-4 rounded-lg border border-gray-700 bg-gray-900/50 p-4">
         <DirtVolumeIcon className="h-16 w-16 flex-shrink-0 text-amber-400" />
         <div>
-          <h3 className="text-2xl font-bold text-amber-400">Dirt Volume Agent</h3>
+          <h3 className="text-2xl font-bold text-amber-400">Earth Volume Agent</h3>
           <p className="text-gray-300">
             Obtain, compare, and report earthwork quantities — with the method and assumptions a
             reviewer can follow.
@@ -46,7 +46,7 @@ export const DirtVolumeAgentContent: React.FC = () => {
         </div>
       </div>
       <p>
-        The Dirt Volume Agent is LandSurv.ai&apos;s earthwork quantity specialist. It computes cut and
+        The Earth Volume Agent is LandSurv.ai&apos;s earthwork quantity specialist. It computes cut and
         fill from cross sections, compares existing and proposed TIN surfaces already in the project,
         runs grid takeoffs, and measures stockpiles.
       </p>

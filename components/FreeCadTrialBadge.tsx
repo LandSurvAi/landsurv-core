@@ -15,6 +15,7 @@ const FreeCadTrialBadge: React.FC<FreeCadTrialBadgeProps> = ({ snapshot, onUpgra
   const used = Math.max(0, Math.min(snapshot.limit, Math.floor(snapshot.used)));
   const deedUsed = Math.max(0, Math.min(snapshot.deedLimit, Math.floor(snapshot.deedUsed)));
   const remaining = Math.max(0, snapshot.limit - used);
+  const monthly = snapshot.mode === 'monthly';
   const exhausted = remaining <= 0;
   const low = remaining <= 5;
 
@@ -22,7 +23,7 @@ const FreeCadTrialBadge: React.FC<FreeCadTrialBadgeProps> = ({ snapshot, onUpgra
     <div
       role="status"
       aria-live="polite"
-      aria-label={`Free CAD trial: ${used} of ${snapshot.limit} inference prompts used, ${deedUsed} of ${snapshot.deedLimit} deed prompts used${exhausted ? ', CAD remains free, inference paused; drawing and saving still work' : ', trial use only, not for business use'}`}
+      aria-label={`Free CAD: ${used} of ${snapshot.limit} prompts used${monthly ? ' this month' : ''}, ${deedUsed} of ${snapshot.deedLimit} deed prompts used${exhausted ? ', CAD remains free, inference paused; drawing and saving still work' : ', trial use only, not for business use'}`}
       className={`fixed bottom-24 right-4 z-[9000] flex max-w-[calc(100vw-2rem)] items-center gap-3 rounded-lg border px-3 py-2 text-xs shadow-[0_12px_36px_rgba(0,0,0,0.45)] backdrop-blur ${
         exhausted
           ? 'border-amber-400/50 bg-slate-950/95 text-amber-200'
@@ -41,10 +42,10 @@ const FreeCadTrialBadge: React.FC<FreeCadTrialBadgeProps> = ({ snapshot, onUpgra
           </span>
         )}
         <span className="font-medium">
-          {used} of {snapshot.limit} inference prompts used
+          {used} of {snapshot.limit} {monthly ? 'prompts used this month' : 'inference prompts used'}
         </span>
         <span className="text-[10px] text-slate-400">
-          {deedUsed} of {snapshot.deedLimit} deed prompts used · {remaining} inference left
+          {deedUsed} of {snapshot.deedLimit} deed prompts used · {remaining} left{monthly ? ' this month' : ''}
         </span>
         {exhausted && (
           <>

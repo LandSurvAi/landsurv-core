@@ -1,13 +1,13 @@
 /**
  * Civil Drafter turn diagnostics.
  *
- * A drafting turn spans many moving parts: parcel/OSM grounding, the Surveyor's
- * Eye raster captures, approved-lesson retrieval, the model stream, deterministic
+ * A drafting turn spans many moving parts: parcel/OSM grounding, the Visual QA
+ * raster captures, approved-lesson retrieval, the model stream, deterministic
  * take review, the acceptance loop and the final canvas commit. When a turn
  * silently commits nothing, none of those stages leave a user-visible trace.
  *
  * This store keeps the last few turns with per-phase timings and counts so the
- * Surveyor's Eye panel can answer "what happened and where did the time go?"
+ * Visual QA panel can answer "what happened and where did the time go?"
  * without a browser devtools session.
  */
 
@@ -251,7 +251,7 @@ export function formatCivilDrafterTrace(turn: CivilDrafterTurnTrace): string {
   }
   if (turn.vision) {
     lines.push(
-      `Surveyor's Eye: ${turn.vision.captures} capture(s), ${turn.vision.frameCount} frame(s), `
+      `Visual QA: ${turn.vision.captures} capture(s), ${turn.vision.frameCount} frame(s), `
       + `${(turn.vision.byteSize / 1024 / 1024).toFixed(2)} MB, ${turn.vision.durationMs} ms`,
     );
   }

@@ -18,6 +18,8 @@ interface ContourGenerationPanelProps {
   onExportTin?: () => void;
   onCreateTinFromContours?: () => void;
   canCreateTinFromContours?: boolean;
+  /** Why Create TIN is disabled, when a closed boundary is missing. */
+  createTinHint?: string;
   isGenerating: boolean;
   isImportingTin?: boolean;
   tinImportProgress?: number;
@@ -65,6 +67,7 @@ export const ContourGenerationPanel: React.FC<ContourGenerationPanelProps> = ({
   onExportTin,
   onCreateTinFromContours,
   canCreateTinFromContours = false,
+  createTinHint,
   isGenerating,
   isImportingTin = false,
   tinImportProgress = 0,
@@ -122,9 +125,9 @@ export const ContourGenerationPanel: React.FC<ContourGenerationPanelProps> = ({
 
   // Tokenize a description for fuzzy matching: alnum tokens, lower-cased, no stop words.
   const tokenize = (s: string | undefined): Set<string> => {
-    if (!s) return new Set();
-    const tokens = s.toLowerCase().match(/[a-z0-9]+/g) ?? [];
-    return new Set(tokens.filter(t => t.length >= 2));
+    if (!s) return new Set<string>();
+    const tokens = s.toLowerCase().match(/[a-z0-9]+/g);
+    return new Set((tokens ?? []).filter((t: string) => t.length >= 2));
   };
   const jaccard = (a: Set<string>, b: Set<string>) => {
     if (a.size === 0 && b.size === 0) return 0;
@@ -222,7 +225,7 @@ export const ContourGenerationPanel: React.FC<ContourGenerationPanelProps> = ({
             <p className="text-[9.5px] leading-snug text-slate-500">
               {selectedTin
                 ? `${selectedTin.vertices.length} vertices, ${selectedTin.triangles.length} triangles`
-                : 'Import a .TIN or LandXML surface to enable TIN contour extraction.'}
+                : 'Import a proprietary .AIT or LandXML surface to enable TIN contour extraction.'}
             </p>
           </div>
         )}
@@ -591,9 +594,9 @@ export const ContourGenerationPanel: React.FC<ContourGenerationPanelProps> = ({
           onClick={onImportTin}
           disabled={!onImportTin || isImportingTin}
           className={`${chipButtonClass('indigo')} w-full`}
-          title="Import a .tin, .xml, or .landxml surface and load its vertices into project points"
+          title="Import a proprietary Ai-TIN (.ait), .xml, or .landxml surface and load its vertices into project points"
         >
-          {isImportingTin ? 'Importing TIN…' : 'Import .TIN / LandXML'}
+          {isImportingTin ? 'Importing TIN…' : 'Import .AIT / LandXML'}
         </button>
         {isImportingTin && (
           <div className="rounded-md border border-cyan-400/20 bg-cyan-400/[0.06] p-2.5">
@@ -613,10 +616,13 @@ export const ContourGenerationPanel: React.FC<ContourGenerationPanelProps> = ({
           onClick={onCreateTinFromContours}
           disabled={!canCreateTinFromContours}
           className={`${chipButtonClass('neutral')} w-full`}
-          title="Create a TIN surface from the latest contour generation and save it to File Manager"
+          title="Create a TIN surface from the latest contour generation, contained to a closed inclusion boundary or AOI"
         >
           Create TIN from Contours
         </button>
+        {!canCreateTinFromContours && createTinHint && (
+          <p className="text-[9.5px] leading-snug text-amber-200/70">{createTinHint}</p>
+        )}
         <button
           onClick={onExportTin}
           disabled={!onExportTin || tinSurfaces.length === 0}

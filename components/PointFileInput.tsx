@@ -4,41 +4,12 @@ import { PlumbBobIcon } from './icons.tsx';
 import { UploadShell, UploadPanel, UploadDropzone } from './UploadShell.tsx';
 import { type SurveyPoint } from '../types.ts';
 import { useErrorReporter } from '../contexts/AppStateContext';
+import { parsePointFile } from '../utils/pointFile.ts';
 
 interface PointFileInputProps {
   onPointsUploaded: (points: SurveyPoint[], fileName: string) => void;
   onGoBack: () => void;
 }
-
-const parsePointFile = (content: string): SurveyPoint[] => {
-    const points: SurveyPoint[] = [];
-    const lines = content.trim().split('\n');
-    
-    for (const line of lines) {
-        const cleanedLine = line.trim();
-        if (!cleanedLine || /^[a-zA-Z#]/.test(cleanedLine)) continue; // skip empty lines and headers
-
-        const parts = cleanedLine.split(/[,\s]+/).filter(Boolean);
-        if (parts.length < 3) continue;
-
-        const pn = parts[0];
-        const n = parseFloat(parts[1]);
-        const e = parseFloat(parts[2]);
-        const z = parts.length > 3 ? parseFloat(parts[3]) : 0;
-        const d = parts.length > 4 ? parts.slice(4).join(' ') : '';
-
-        if (pn && !isNaN(n) && !isNaN(e)) {
-            points.push({
-                pointNumber: pn,
-                northing: n,
-                easting: e,
-                elevation: isNaN(z) ? 0 : z,
-                description: d
-            });
-        }
-    }
-    return points;
-};
 
 
 const PointFileInput: React.FC<PointFileInputProps> = ({ onPointsUploaded, onGoBack }) => {
@@ -54,7 +25,7 @@ const PointFileInput: React.FC<PointFileInputProps> = ({ onPointsUploaded, onGoB
         if (parsedPoints.length > 0) {
             onPointsUploaded(parsedPoints, file.name);
         } else {
-            reportError({ title: 'Import failed', message: 'Could not parse any points from the file. Please check the format (P,N,E,Z,D).' });
+            reportError({ title: 'Import failed', message: 'Could not parse any points from the file. Use P,N,E,Z,D rows or CSV headers such as Point, Northing, Easting, Elevation, Description.' });
         }
       };
       reader.readAsText(file);

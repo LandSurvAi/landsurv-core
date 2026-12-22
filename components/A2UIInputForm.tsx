@@ -1,5 +1,5 @@
-import React, { useEffect, useId, useMemo, useState, useSyncExternalStore } from 'react';
-import { ArrowRight, CheckCircle2, Crosshair, ListChecks } from 'lucide-react';
+import React, { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { ArrowRight, CheckCircle2, Crosshair, ListChecks, Plus, Trash2 } from 'lucide-react';
 import type { A2UIInputFormSpec } from '../types.ts';
 import {
   buildA2UIInputInitialValues,
@@ -40,6 +40,10 @@ export const A2UIInputForm: React.FC<A2UIInputFormProps> = ({ form, onSubmit, on
   const [submitted, setSubmitted] = useState(false);
   const [isPickingPoint, setIsPickingPoint] = useState(false);
   const [pointPickNotice, setPointPickNotice] = useState<string | null>(null);
+  const [additionalParameters, setAdditionalParameters] = useState<
+    Array<{ id: string; name: string; value: string }>
+  >([]);
+  const nextParameterId = useRef(0);
 
   useEffect(() => {
     setValues(initialValues);
@@ -47,6 +51,7 @@ export const A2UIInputForm: React.FC<A2UIInputFormProps> = ({ form, onSubmit, on
     setSubmitted(false);
     setIsPickingPoint(false);
     setPointPickNotice(null);
+    setAdditionalParameters([]);
   }, [initialValues]);
 
   const updateValue = (id: string, value: string) => {
@@ -76,6 +81,29 @@ export const A2UIInputForm: React.FC<A2UIInputFormProps> = ({ form, onSubmit, on
     }
   };
 
+  const addParameter = () => {
+    nextParameterId.current += 1;
+    setAdditionalParameters(previous => [
+      ...previous,
+      { id: `parameter-${nextParameterId.current}`, name: '', value: '' },
+    ]);
+    setSubmitted(false);
+  };
+
+  const updateParameter = (id: string, patch: { name?: string; value?: string }) => {
+    setAdditionalParameters(previous =>
+      previous.map(parameter => (parameter.id === id ? { ...parameter, ...patch } : parameter)),
+    );
+    setError(null);
+    setSubmitted(false);
+  };
+
+  const removeParameter = (id: string) => {
+    setAdditionalParameters(previous => previous.filter(parameter => parameter.id !== id));
+    setError(null);
+    setSubmitted(false);
+  };
+
   const handleSubmit = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!onSubmit) return;
@@ -87,7 +115,22 @@ export const A2UIInputForm: React.FC<A2UIInputFormProps> = ({ form, onSubmit, on
       return;
     }
 
-    onSubmit(buildA2UIInputSubmission(form, values));
+    const incompleteParameter = additionalParameters.find(parameter => {
+      const name = parameter.name.trim();
+      const value = parameter.value.trim();
+      return (name || value) && (!name || !value);
+    });
+    if (incompleteParameter) {
+      setError('Each additional parameter needs both a name and a value.');
+      setSubmitted(false);
+      return;
+    }
+
+    onSubmit(buildA2UIInputSubmission(
+      form,
+      values,
+      additionalParameters.map(({ name, value }) => ({ name, value })),
+    ));
     setError(null);
     setSubmitted(true);
   };
@@ -247,6 +290,67 @@ export const A2UIInputForm: React.FC<A2UIInputFormProps> = ({ form, onSubmit, on
               </React.Fragment>
             );
           })}
+
+          <div className="col-span-full rounded-md border border-white/[0.07] bg-black/10 p-2.5">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="min-w-0">
+                <p className="text-[9.5px] font-bold uppercase tracking-[0.1em] text-slate-400">
+                  Additional parameters
+                </p>
+                <p className="mt-0.5 text-[9.5px] leading-snug text-slate-500">
+                  Name a parameter and the paired value the agent should receive with this form.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={addParameter}
+                className="inline-flex items-center gap-1 rounded-md border border-white/15 bg-white/[0.04] px-2 py-1 text-[10px] font-semibold text-slate-200 transition-colors hover:border-cyan-400/40 hover:text-cyan-100"
+              >
+                <Plus className="h-3 w-3" />
+                Add parameter
+              </button>
+            </div>
+            {additionalParameters.length > 0 && (
+              <div className="mt-2 space-y-1.5">
+                {additionalParameters.map(parameter => (
+                  <div
+                    key={parameter.id}
+                    className="grid grid-cols-1 gap-1.5 sm:grid-cols-[1fr_1fr_auto]"
+                  >
+                    <input
+                      type="text"
+                      aria-label="Parameter name"
+                      placeholder="Parameter name"
+                      value={parameter.name}
+                      onChange={event => updateParameter(parameter.id, { name: event.target.value })}
+                      autoComplete="off"
+                      spellCheck={false}
+                      className={inputClass}
+                    />
+                    <input
+                      type="text"
+                      aria-label="Parameter value"
+                      placeholder="Value"
+                      value={parameter.value}
+                      onChange={event => updateParameter(parameter.id, { value: event.target.value })}
+                      autoComplete="off"
+                      spellCheck={false}
+                      className={inputClass}
+                    />
+                    <button
+                      type="button"
+                      aria-label={`Remove ${parameter.name.trim() || 'parameter'}`}
+                      onClick={() => removeParameter(parameter.id)}
+                      className="inline-flex h-full items-center justify-center rounded-md border border-white/10 bg-white/[0.03] px-2 text-slate-400 transition-colors hover:border-rose-400/40 hover:text-rose-200"
+                      title="Remove parameter"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
 
           {error && (
             <div

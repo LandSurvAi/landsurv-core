@@ -65,7 +65,7 @@ const DEFAULT_HIGHLIGHTS: PointHighlightStyle = {
 };
 
 const DEFAULT_EFFICIENCY: PointEfficiencyStyle = {
-    enabled: true,
+    enabled: false,
     preset: 'current',
     detailScaleCutoff: POINT_EFFICIENCY_DETAIL_SCALE,
     screenPointBudget: 240,
@@ -209,7 +209,7 @@ export function createDefaultPointStudioState(legacy: LegacyPointStyleSeed = {})
         survey.labels.scaleMode = legacy.pointAttributeScaling === 'world' ? 'world' : 'screen';
         survey.labels.fontSizePx = clampNumber(10 * (legacy.attributeScale ?? 1), 6, 48);
         survey.renderSymbols = legacy.showPointSymbols === true;
-        survey.efficiency.enabled = legacy.pointEfficiencyMode !== false;
+        survey.efficiency.enabled = legacy.pointEfficiencyMode === true;
     }
     return {
         version: POINT_STUDIO_VERSION,

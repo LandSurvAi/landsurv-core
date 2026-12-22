@@ -2,18 +2,27 @@ import React, { useState, FormEvent } from 'react';
 import { XMarkIcon } from './icons';
 import { AgentType } from '../types';
 import { useAppState } from '../contexts/AppStateContext.tsx';
+import { INVESTOR_INQUIRY_EMAIL } from '../constants/contact.ts';
 
 interface InvestorInquiryFormProps {
   onClose: () => void;
   activeAgent: AgentType;
 }
 
+function apiBase(): string {
+  const configured = (import.meta as any)?.env?.VITE_API_URL as string | undefined;
+  if (!configured) return '';
+  return String(configured).trim().replace(/\/+$/, '').replace(/\/api$/, '');
+}
+
 const InvestorInquiryForm: React.FC<InvestorInquiryFormProps> = ({ onClose, activeAgent }) => {
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [message, setMessage] = useState('');
+  const [companyUrl, setCompanyUrl] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isSuccess, setIsSuccess] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const [showScrollIndicator, setShowScrollIndicator] = useState(true);
   const { addNotification } = useAppState();
 
@@ -23,24 +32,34 @@ const InvestorInquiryForm: React.FC<InvestorInquiryFormProps> = ({ onClose, acti
   const themeFocusRing = isRawAgent ? 'focus:ring-cyan-500' : 'focus:ring-green-500';
   const themeButtonBg = isRawAgent ? 'bg-cyan-600 hover:bg-cyan-700' : 'bg-green-600 hover:bg-green-700';
 
-  const handleSubmit = (e: FormEvent) => {
+  const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (!name || !email || !message) {
       addNotification({ kind: 'investor-inquiry', severity: 'error', title: 'Investor Inquiry', message: 'All fields are required.' });
       return;
     }
+
     setIsSubmitting(true);
+    setError(null);
 
-    // In a real application, you would send this data to a secure backend endpoint.
-    // The recipient's email (msersen@gmail.com) would be handled on the server-side,
-    // never exposed in the frontend code.
-    // e.g., fetch('/api/send-inquiry', { method: 'POST', body: JSON.stringify({ name, email, message }) });
+    try {
+      const response = await fetch(`${apiBase()}/api/contact/investor-inquiry`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name, email, message, website: companyUrl }),
+      });
+      const payload = await response.json().catch(() => null);
 
-    // For this demo, we'll simulate a successful submission.
-    setTimeout(() => {
-      setIsSubmitting(false);
+      if (!response.ok) {
+        throw new Error(payload?.error || 'Could not send your inquiry.');
+      }
+
       setIsSuccess(true);
-    }, 1500);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not send your inquiry.');
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   return (
@@ -63,7 +82,9 @@ const InvestorInquiryForm: React.FC<InvestorInquiryFormProps> = ({ onClose, acti
           {isSuccess ? (
             <div className="text-center">
               <h3 className="text-xl font-semibold text-green-400 mb-2">Thank You!</h3>
-              <p className="text-gray-400">Your inquiry has been received. We will get back to you shortly.</p>
+              <p className="text-gray-400">
+                Your inquiry was sent. We reply to investor inquiries within two business days.
+              </p>
             </div>
           ) : (
             <form onSubmit={handleSubmit} className="space-y-4">
@@ -101,12 +122,36 @@ const InvestorInquiryForm: React.FC<InvestorInquiryFormProps> = ({ onClose, acti
                 />
               </div>
 
+              {/* Honeypot: hidden from people, filled by bots. */}
+              <div className="hidden" aria-hidden="true">
+                <label htmlFor="companyUrl">Company website</label>
+                <input
+                  type="text"
+                  id="companyUrl"
+                  name="companyUrl"
+                  tabIndex={-1}
+                  autoComplete="off"
+                  value={companyUrl}
+                  onChange={(e) => setCompanyUrl(e.target.value)}
+                />
+              </div>
+
+              {error && (
+                <div role="alert" className="rounded-md border border-red-500/50 bg-red-500/10 px-3 py-2 text-sm text-red-300">
+                  {error} You can also email{' '}
+                  <a href={`mailto:${INVESTOR_INQUIRY_EMAIL}`} className="underline hover:text-red-200">
+                    {INVESTOR_INQUIRY_EMAIL}
+                  </a>
+                  .
+                </div>
+              )}
+
               <button
                 type="submit"
                 disabled={isSubmitting}
                 className={`w-full py-2.5 px-4 font-semibold text-white rounded-md transition-colors ${themeButtonBg} disabled:bg-gray-600`}
               >
-                {isSubmitting ? 'Submitting...' : 'Submit Inquiry'}
+                {isSubmitting ? 'Sending...' : 'Submit Inquiry'}
               </button>
             </form>
           )}

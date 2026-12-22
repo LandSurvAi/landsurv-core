@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
+import { trackScreenView } from '../utils/analytics.ts';
 import {
   Search,
   BookOpen,
@@ -30,6 +31,11 @@ import {
   type DocCodeBlock,
   type DocParameter,
 } from '../data/documentation/docsContent.ts';
+import {
+  getTutorialByDocSlug,
+  tutorialSearchText,
+} from '../data/tutorials/tutorialContent.ts';
+import { TutorialArticleBody } from './tutorials/TutorialArticleBody.tsx';
 import { APP_VERSION } from '../utils/appVersion.ts';
 import { CACP_SPEC_VERSION } from './CacpSubdomainPage.tsx';
 
@@ -88,9 +94,11 @@ export function DocumentationSubdomainPage() {
       if (article.title.toLowerCase().includes(q)) return true;
       if (article.description.toLowerCase().includes(q)) return true;
       if (article.tags.some(t => t.toLowerCase().includes(q))) return true;
-      return article.sections.some(s =>
+      if (article.sections.some(s =>
         s.title.toLowerCase().includes(q) || s.content.some(c => c.toLowerCase().includes(q))
-      );
+      )) return true;
+      const tutorial = getTutorialByDocSlug(article.id);
+      return tutorial ? tutorialSearchText(tutorial).includes(q) : false;
     });
   }, [searchQuery]);
 
@@ -102,6 +110,28 @@ export function DocumentationSubdomainPage() {
       DOC_ARTICLES[0]
     );
   }, [selectedArticleId, selectedPillarId]);
+
+  // Tutorial articles render the shared registry body instead of generic sections.
+  const currentTutorial = useMemo(
+    () => (currentArticle.tutorialId ? getTutorialByDocSlug(currentArticle.id) : undefined),
+    [currentArticle.tutorialId, currentArticle.id]
+  );
+
+  // Docs topic views are virtual page views so GA4 can show which articles
+  // people actually read. The short delay lets the initial URL-sync effect pick
+  // a deep-linked article before the first topic is recorded.
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      trackScreenView(`docs:${currentArticle.id}`, {
+        title: `${currentArticle.title} · LandSurv.ai Documentation`,
+        path: `/documentation/${currentArticle.id}`,
+        contentGroup: 'documentation',
+        pillar: currentArticle.pillarId,
+        article: currentArticle.id,
+      });
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [currentArticle.id, currentArticle.pillarId, currentArticle.title]);
 
   // Articles within the currently selected pillar
   const pillarArticles = useMemo(() => {
@@ -183,7 +213,7 @@ export function DocumentationSubdomainPage() {
 
           <div className="flex items-center gap-2 w-full md:w-auto justify-end text-xs text-gray-400">
             <span className="hidden sm:inline">Pillars:</span>
-            <span className="rounded-md bg-white/[0.05] px-2 py-1 text-gray-300 font-medium">5 Domains</span>
+            <span className="rounded-md bg-white/[0.05] px-2 py-1 text-gray-300 font-medium">{DOC_PILLARS.length} Domains</span>
             <span className="rounded-md bg-white/[0.05] px-2 py-1 text-gray-300 font-medium">{DOC_ARTICLES.length} Guides</span>
           </div>
         </div>
@@ -218,7 +248,7 @@ export function DocumentationSubdomainPage() {
       </div>
 
       {/* Pillar Selector Tabs */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3 mb-8">
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-3 gap-3 mb-8">
         {DOC_PILLARS.map(pillar => {
           const isActive = selectedPillarId === pillar.id;
           return (
@@ -331,6 +361,15 @@ export function DocumentationSubdomainPage() {
                 <ExternalLink className="w-3.5 h-3.5" />
               </a>
               <a
+                href="https://projections.landsurv.ai"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex items-center justify-between text-gray-400 hover:text-cyan-400 transition"
+              >
+                <span>Projections & NSRS 2027</span>
+                <ExternalLink className="w-3.5 h-3.5" />
+              </a>
+              <a
                 href="https://cacp.landsurv.ai"
                 target="_blank"
                 rel="noopener noreferrer"
@@ -403,7 +442,10 @@ export function DocumentationSubdomainPage() {
               </div>
             </div>
 
-            {/* Article Sections */}
+            {/* Tutorial body, or the generic article sections */}
+            {currentTutorial ? (
+              <TutorialArticleBody tutorial={currentTutorial} variant="docs" />
+            ) : (
             <div className="space-y-8">
               {currentArticle.sections.map((section, sIndex) => (
                 <div key={sIndex} className="space-y-4">
@@ -502,6 +544,7 @@ export function DocumentationSubdomainPage() {
                 </div>
               ))}
             </div>
+            )}
 
             {/* External Links & References */}
             {currentArticle.externalLinks && currentArticle.externalLinks.length > 0 && (

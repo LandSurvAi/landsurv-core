@@ -528,6 +528,18 @@ export async function loadNtV2Grid(file: File, definition: CrsDefinition): Promi
   return key;
 }
 
+/** Cached or bundled definition, without any network request. */
+export function getCrsDefinition(code: number | null | undefined): CrsDefinition | null {
+  if (!code) return null;
+  return getBundledCrs(code) || readCache().get(code) || null;
+}
+
+/** Whether an NTv2 grid has been registered in this session. */
+export function isNtV2GridLoaded(name: string | null | undefined): boolean {
+  if (!name) return false;
+  return loadedGrids.has(name);
+}
+
 /** Display helper for settings/UI. */
 export function getCrsDisplayName(code: number | null | undefined): string | null {
   if (!code) return null;

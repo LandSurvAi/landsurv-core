@@ -24,10 +24,12 @@
  * PARCEL_DATA_NATIONWIDE.md for the licensed options.
  */
 
-import type { CountyParcelIssue, HatchBoundaryLoop, ParcelLabelTextData, SurveyLine } from '../types.ts';
+import type { CountyParcelIssue, HatchBoundaryLoop, Parcel, ParcelLabelTextData, SurveyLine } from '../types.ts';
 import { queryEsriFeatures, fetchEsriJson, getServiceInfo, makePointConverter } from './esriRestClient.ts';
 import { clipSurveyLinesToBoundaries } from './resourceClipService.ts';
 import { pointInPolygon } from '../utils/contouring.ts';
+import { buildParcelRecord, mergeParcelRecordData } from '../utils/parcelRecord.ts';
+import { recordWorkingGisSource } from './scoutIndexClient.ts';
 
 export const PARCEL_LAYER_TAG = 'COUNTY-PARCEL';
 
@@ -99,6 +101,14 @@ export const PARCEL_STATEWIDE_SERVICES: ParcelGisServiceDef[] = [
     url: 'https://services1.arcgis.com/7HDiw78fcUiM2BWn/arcgis/rest/services/AK_Parcels/FeatureServer/0',
   },
   {
+    id: 'az-statewide',
+    label: 'Arizona AZGEO Statewide Parcels',
+    region: 'Arizona',
+    state: 'AZ',
+    scope: 'statewide',
+    url: 'https://services6.arcgis.com/clPWQMwZfdWn4MQZ/arcgis/rest/services/Arizona_Parcels/FeatureServer/0',
+  },
+  {
     id: 'ar-statewide',
     label: 'Arkansas Statewide Parcels',
     region: 'Arkansas',
@@ -133,6 +143,25 @@ export const PARCEL_STATEWIDE_SERVICES: ParcelGisServiceDef[] = [
     url: 'https://services3.arcgis.com/3FL1kr7L4LvwA2Kb/arcgis/rest/services/Connecticut_CAMA_and_Parcel_Layer/FeatureServer/0',
   },
   {
+    id: 'dc-statewide',
+    label: 'District of Columbia Record Lots / SSL Parcels',
+    region: 'District of Columbia',
+    state: 'DC',
+    scope: 'statewide',
+    url: 'https://maps2.dcgis.dc.gov/dcgis/rest/services/DCGIS_DATA/Property_and_Land_WebMercator/MapServer/40',
+    parcelIdFields: ['SSL', 'PARCEL', 'SQUARE'],
+    ownerFields: ['OWNERNAME', 'PREMISEADD'],
+  },
+  {
+    id: 'de-statewide',
+    label: 'Delaware FirstMap Statewide Parcels',
+    region: 'Delaware',
+    state: 'DE',
+    scope: 'statewide',
+    url: 'https://enterprise.firstmap.delaware.gov/arcgis/rest/services/Boundaries/DE_Parcels/FeatureServer/0',
+    parcelIdFields: ['PIN', 'PARCELID'],
+  },
+  {
     id: 'fl-statewide',
     label: 'Florida Statewide Cadastral',
     region: 'Florida',
@@ -160,6 +189,24 @@ export const PARCEL_STATEWIDE_SERVICES: ParcelGisServiceDef[] = [
     ownerFields: ['OWNER1', 'OWNER2'],
   },
   {
+    id: 'in-statewide',
+    label: 'IndianaMap Statewide Parcels',
+    region: 'Indiana',
+    state: 'IN',
+    scope: 'statewide',
+    url: 'https://gisdata.in.gov/server/rest/services/Hosted/Parcel_Boundaries_of_Indiana_Current/FeatureServer/0',
+    parcelIdFields: ['state_parcel_number', 'parcel_number'],
+    ownerFields: ['owner_name'],
+  },
+  {
+    id: 'ks-statewide',
+    label: 'Kansas DASC Statewide Parcels',
+    region: 'Kansas',
+    state: 'KS',
+    scope: 'statewide',
+    url: 'https://services.kansasgis.org/arcgis7/rest/services/Parcels/KS_Parcels/MapServer/0',
+  },
+  {
     id: 'ma-statewide',
     label: 'Massachusetts Property Tax Parcels',
     region: 'Massachusetts',
@@ -168,6 +215,16 @@ export const PARCEL_STATEWIDE_SERVICES: ParcelGisServiceDef[] = [
     url: 'https://services1.arcgis.com/hGdibHYSPO59RG1h/arcgis/rest/services/Massachusetts_Property_Tax_Parcels/FeatureServer/0',
     parcelIdFields: ['MAP_PAR_ID', 'LOC_ID', 'PROP_ID'],
     ownerFields: ['OWNER1'],
+  },
+  {
+    id: 'md-statewide',
+    label: 'Maryland iMAP Property View Parcel Boundaries',
+    region: 'Maryland',
+    state: 'MD',
+    scope: 'statewide',
+    url: 'https://mdgeodata.md.gov/imap/rest/services/PlanningCadastre/MD_ParcelBoundaries/MapServer/0',
+    parcelIdFields: ['ACCTID', 'MAP', 'PARCEL'],
+    ownerFields: ['OWNNAME1', 'OWNNAME2'],
   },
   {
     id: 'me-statewide',
@@ -187,6 +244,26 @@ export const PARCEL_STATEWIDE_SERVICES: ParcelGisServiceDef[] = [
     url: 'https://utility.arcgis.com/usrsvcs/servers/1627519e8d3f42bcb55532d48e9a61e5/rest/services/OpenParcels/plan_parcels_open/MapServer/0',
     parcelIdFields: ['county_pin', 'state_pin'],
     ownerFields: ['owner_name'],
+  },
+  {
+    id: 'ms-statewide',
+    label: 'Mississippi MARIS Statewide Parcels',
+    region: 'Mississippi',
+    state: 'MS',
+    scope: 'statewide',
+    url: 'https://gis.ms.gov/arcgis/rest/services/Cadastral/MS_Parcels/MapServer/0',
+    parcelIdFields: ['PPIN', 'PARCEL_NO', 'PARCELID'],
+    ownerFields: ['OWNER_NAME', 'OWNER'],
+  },
+  {
+    id: 'mt-statewide',
+    label: 'Montana Cadastral Standardized Parcels',
+    region: 'Montana',
+    state: 'MT',
+    scope: 'statewide',
+    url: 'https://gisservicemt.gov/arcgis/rest/services/MSDI_Framework/Parcels/MapServer/0',
+    parcelIdFields: ['Geocode', 'AssessmentCode', 'ParcelID'],
+    ownerFields: ['OwnerName'],
   },
   {
     id: 'nc-statewide',
@@ -217,12 +294,30 @@ export const PARCEL_STATEWIDE_SERVICES: ParcelGisServiceDef[] = [
     url: 'https://gis.ne.gov/Enterprise/rest/services/StatewideParcelsExternal/FeatureServer/0',
   },
   {
+    id: 'nh-statewide',
+    label: 'NH GRANIT Standardized Parcels',
+    region: 'New Hampshire',
+    state: 'NH',
+    scope: 'statewide',
+    url: 'https://nhgeodata.unh.edu/nhgeodata/rest/services/CAD/ParcelMosaic/MapServer/0',
+    parcelIdFields: ['PID', 'U_ID', 'NH_GIS_ID'],
+    ownerFields: ['OWNER', 'OWNER1'],
+  },
+  {
     id: 'nj-statewide',
     label: 'New Jersey Parcels & MOD-IV',
     region: 'New Jersey',
     state: 'NJ',
     scope: 'statewide',
     url: 'https://maps.nj.gov/arcgis/rest/services/Framework/Cadastral/MapServer/0',
+  },
+  {
+    id: 'nm-statewide',
+    label: 'New Mexico RGIS Statewide Parcels',
+    region: 'New Mexico',
+    state: 'NM',
+    scope: 'statewide',
+    url: 'https://gis.ose.state.nm.us/arcgis/rest/services/Parcels/NM_Parcels/MapServer/0',
   },
   {
     id: 'ny-statewide',
@@ -242,6 +337,43 @@ export const PARCEL_STATEWIDE_SERVICES: ParcelGisServiceDef[] = [
     scope: 'statewide',
     url: 'https://services2.arcgis.com/MlJ0G8iWUyC7jAmu/arcgis/rest/services/OhioStatewidePacels_full_view/FeatureServer/0',
     parcelIdFields: ['StateParcelID', 'LocalParcelID'],
+  },
+  {
+    id: 'or-statewide',
+    label: 'Oregon ORMAP Statewide Taxlots',
+    region: 'Oregon',
+    state: 'OR',
+    scope: 'statewide',
+    url: 'https://navigator.state.or.us/arcgis/rest/services/Framework/Cadastre_Taxlots/MapServer/0',
+    parcelIdFields: ['MAPTAXLOT', 'TAXLOT'],
+  },
+  {
+    id: 'ri-statewide',
+    label: 'Rhode Island RIGIS Municipal Tax Parcels',
+    region: 'Rhode Island',
+    state: 'RI',
+    scope: 'statewide',
+    url: 'https://risp.ri.gov/arcgis/rest/services/PLAN/Parcels/MapServer/0',
+    parcelIdFields: ['MBL', 'PIN', 'PARCEL_ID'],
+  },
+  {
+    id: 'tn-statewide',
+    label: 'Tennessee Comptroller Statewide Parcels',
+    region: 'Tennessee',
+    state: 'TN',
+    scope: 'statewide',
+    url: 'https://tnmap.tn.gov/arcgis/rest/services/CADASTRAL/STATEWIDE_PARCELS/MapServer/0',
+    parcelIdFields: ['GISLINK', 'PARCELID'],
+  },
+  {
+    id: 'tx-statewide',
+    label: 'Texas TxGIO StratMap Land Parcels',
+    region: 'Texas',
+    state: 'TX',
+    scope: 'statewide',
+    url: 'https://feature.tnris.org/arcgis/rest/services/Parcels/stratmap_land_parcels_48/MapServer/0',
+    parcelIdFields: ['prop_id', 'geo_id', 'parcel_id'],
+    ownerFields: ['owner_name', 'file_as_name'],
   },
   {
     id: 'ut-statewide',
@@ -284,6 +416,16 @@ export const PARCEL_STATEWIDE_SERVICES: ParcelGisServiceDef[] = [
     state: 'WI',
     scope: 'statewide',
     url: 'https://services3.arcgis.com/n6uYoouQZW75n5WI/arcgis/rest/services/Wisconsin_Statewide_Parcels_DB/FeatureServer/0',
+  },
+  {
+    id: 'wv-statewide',
+    label: 'West Virginia WVGISTC Statewide Parcels',
+    region: 'West Virginia',
+    state: 'WV',
+    scope: 'statewide',
+    url: 'https://services.wvgis.wvu.edu/arcgis/rest/services/Planning_Cadastre/WV_Parcels/MapServer/0',
+    parcelIdFields: ['CleanParcelID', 'Parcel_ID', 'PID'],
+    ownerFields: ['FullOwnerName', 'Owner'],
   },
 ];
 
@@ -434,6 +576,7 @@ const PARCEL_ID_EXACT = [
   'PAMS_PIN', 'PIN', 'PARID', 'PARCID', 'MAPID', 'SPAN', 'STATE_ID', 'COUNTY_PIN', 'STATE_PIN',
   'UNIQUEGISID', 'GISID', 'PRINT_KEY', 'SWIS_SBL_ID', 'SBL', 'UPI', 'ACCOUNT', 'TAX_ID',
   'KEY_PARCEL', 'ALTERNATEID', 'STATEPARCELID', 'LOCALPARCELID', 'STATE_PARCEL_ID', 'LOCAL_PARCEL_ID',
+  'SSL', 'MAPTAXLOT', 'GEOCODE', 'GISLINK', 'PPIN', 'CLEANPARCELID', 'ACCTID', 'PROP_ID', 'GEO_ID',
 ];
 
 /** Field-name fragments that make a field a plausible parcel id. */
@@ -773,11 +916,27 @@ export async function describeParcelService(
     ownerFields,
   };
   opts.log?.('[Parcel] custom service verified', { layerUrl, layerName, fieldCount: fieldNames.length });
+  const wkid = meta.extent?.spatialReference?.latestWkid ?? meta.extent?.spatialReference?.wkid;
+  recordWorkingGisSource({
+    url: layerUrl,
+    kind: 'parcels',
+    label: def.label,
+    provider: 'custom',
+    state: opts.state,
+    scope: 'custom',
+    geometryType: meta.geometryType ?? 'esriGeometryPolygon',
+    wkid,
+    extra: {
+      parcelIdFields,
+      ownerFields,
+      fieldCount: fieldNames.length,
+    },
+  });
   return {
     def,
     layerName,
     geometryType: meta.geometryType ?? '',
-    wkid: meta.extent?.spatialReference?.latestWkid ?? meta.extent?.spatialReference?.wkid,
+    wkid,
     fieldNames,
   };
 }
@@ -893,6 +1052,9 @@ const DEED_BOOK_PATTERNS = [/DEED.*BOOK/, /^BOOK(_|$)/, /DBOOK/, /BOOK_?NO/, /^B
 const DEED_PAGE_PATTERNS = [/DEED.*PAGE/, /^PAGE(_|$)/, /DPAGE/, /PAGE_?NO/, /^PG$/];
 const BLOCK_PATTERNS = [/^BLOCK/, /BLOCK_?NO/, /^BLK$/];
 const UNIT_PATTERNS = [/^UNIT/, /UNIT_?NO/, /^UNT$/];
+const VALUE_PATTERNS = [/ASSESSED/, /MARKET.*VALUE/, /APPRAIS/, /JUST.*VALUE/, /TAXABLE/, /LAND.*VALUE/, /IMPROVEMENT.*VALUE/, /BUILDING.*VALUE/];
+const TAX_PATTERNS = [/TAX.*AMOUNT/, /TOTAL.*TAX/, /ANNUAL.*TAX/, /TAX.*DUE/, /MILLAGE/, /TAX.*RATE/];
+const LEGAL_PATTERNS = [/LEGAL.*(?:DESC|DESCRIPTION)/, /^LEGAL$/, /SUBDIV/, /^LOT$/, /PROPERTY.*DESC/, /DEED.*DESC/];
 
 function pickFieldsByPattern(fieldNames: string[], patterns: RegExp[], limit = 2): string[] {
   const out: string[] = [];
@@ -923,15 +1085,19 @@ export function scoreAttributeLookupCandidate(args: {
     ...pickFieldsByPattern(fields, DEED_BOOK_PATTERNS),
     ...pickFieldsByPattern(fields, DEED_PAGE_PATTERNS),
   ];
-  // A layer with neither owner names nor deed references buys us nothing.
-  if (ownerFields.length === 0 && deedFields.length === 0) return 0;
+  const valueFields = pickFieldsByPattern(fields, VALUE_PATTERNS);
+  const taxFields = pickFieldsByPattern(fields, TAX_PATTERNS);
+  const legalFields = pickFieldsByPattern(fields, LEGAL_PATTERNS);
+  // A layer with no ownership, deed, value, tax, or legal data buys us nothing.
+  if (ownerFields.length === 0 && deedFields.length === 0 && valueFields.length === 0 && taxFields.length === 0 && legalFields.length === 0) return 0;
 
   const nameScore = /(cama|assess|owner|tax|boa|land|deed|parcel|prop)/i.test(args.candidateName) ? 3 : 0;
   const fieldSet = new Set(fields);
   const sharesId = args.primaryIdFields.some((f) => fieldSet.has(normalizeFieldName(f)));
   const hasJoinableId = sharesId || inferParcelIdFields(fields).length > 0;
 
-  let score = nameScore + (ownerFields.length ? 2 : 0) + (deedFields.length ? 2 : 0);
+  let score = nameScore + (ownerFields.length ? 2 : 0) + (deedFields.length ? 2 : 0)
+    + (valueFields.length ? 2 : 0) + (taxFields.length ? 2 : 0) + (legalFields.length ? 1 : 0);
   if (sharesId) score += 3;
   if (!hasJoinableId) score -= 5; // no key to join on
   return score;
@@ -1107,6 +1273,8 @@ export interface ParcelFetchResult {
   exceededTransferLimit: boolean;
   /** Lightweight summary of every parcel returned (id + owner). */
   parcels: ParcelFeatureSummary[];
+  /** Full first-class Parcel records: boundary, standardized data, raw attributes, provenance. */
+  parcelRecords: Parcel[];
   /** Centroid of each parcel's outer ring, in the project coordinate system. Used for text label placement. */
   labelPoints: Array<{ x: number; y: number; parcelId: string | null; owner: string | null; deedBook: string | null; deedPage: string | null; block: string | null; unit: string | null; deedRef: string | null }>;
   /** Set when owner/deed attributes were filled in from a secondary layer. */
@@ -1138,6 +1306,7 @@ export function clipParcelFetchToBoundary(
   }
 
   const parcels = result.parcels.filter((_, index) => keptParcels.has(index));
+  const parcelRecords = result.parcelRecords.filter((_, index) => keptParcels.has(index));
   return {
     ...result,
     lines,
@@ -1145,6 +1314,7 @@ export function clipParcelFetchToBoundary(
       polygons.some(polygon => pointInPolygon(point.x, point.y, polygon)),
     ),
     parcels,
+    parcelRecords,
     featureCount: parcels.length,
   };
 }
@@ -1177,8 +1347,10 @@ export async function fetchParcelsForBbox(
   bbox: WgsBbox,
   projectEpsg: number | undefined,
   log?: (msg: string, payload?: unknown) => void,
+  opts?: { research?: boolean },
 ): Promise<ParcelFetchResult> {
   const dbg = (msg: string, payload?: unknown) => log?.(`[Parcel] ${msg}`, payload);
+  const fullResearch = opts?.research === true;
   const normalizeParcelId = (id: string | null | undefined): string | null => {
     if (!id) return null;
     const v = id.trim().toLowerCase();
@@ -1325,13 +1497,72 @@ export async function fetchParcelsForBbox(
 
   const newLines: SurveyLine[] = [];
   const parcels: ParcelFeatureSummary[] = [];
+  const parcelRecords: Parcel[] = [];
   const labelPoints: Array<{ x: number; y: number; parcelId: string | null; owner: string | null; deedBook: string | null; deedPage: string | null; block: string | null; unit: string | null; deedRef: string | null }> = [];
+  const fetchedAt = new Date().toISOString();
+  const source = {
+    kind: 'parcel-gis' as const,
+    label: service.label,
+    url: service.url,
+    fetchedAt,
+  };
   for (const feature of features) {
     const rings = feature.geometry?.rings;
     if (!rings) continue;
     const attrs = feature.attributes ?? {};
     const parsed = extractParcelFields(attrs, resolvedIdFields, resolvedOwnerFields);
     const { parcelId, owner, deedBook, deedPage, block, unit, deedRef } = parsed;
+    const parcelOrdinal = parcels.length;
+
+    let labelPoint: (typeof labelPoints)[number] | null = null;
+    const boundaryRings: HatchBoundaryLoop[] = [];
+    let areaSqUnits = 0;
+    let ringIndex = 0;
+    for (const ring of rings) {
+      const currentRing = ringIndex++;
+      const vertices = ring.map(([x, y]) => {
+        const [ex, ey] = ptConvert ? ptConvert([x, y]) : [x, y];
+        return { x: ex, y: ey };
+      });
+      if (currentRing === 0 && vertices.length > 0) {
+        let cx = 0, cy = 0;
+        for (const vertex of vertices) {
+          cx += vertex.x;
+          cy += vertex.y;
+        }
+        labelPoint = {
+          x: cx / vertices.length,
+          y: cy / vertices.length,
+          parcelId, owner, deedBook, deedPage, block, unit, deedRef,
+        };
+      }
+      let ringArea = 0;
+      for (let i = 0; i < vertices.length - 1; i++) {
+        ringArea += vertices[i].x * vertices[i + 1].y - vertices[i + 1].x * vertices[i].y;
+      }
+      areaSqUnits += (currentRing === 0 ? 1 : -1) * Math.abs(ringArea) / 2;
+
+      const ringLineIds: string[] = [];
+      for (let i = 0; i < vertices.length - 1; i++) {
+        const from = vertices[i];
+        const to = vertices[i + 1];
+        const lineId = `PARCEL-${parcelOrdinal}-${currentRing}-${i}`;
+        ringLineIds.push(lineId);
+        newLines.push({
+          // Stable IDs make individual parcel edges selectable and let the
+          // Properties panel look up the full parcel record by parcelId.
+          id: lineId,
+          parcelId: parcelId ?? undefined,
+          from: '',
+          to: '',
+          fromPt: { x: from.x, y: from.y, z: 0 },
+          toPt: { x: to.x, y: to.y, z: 0 },
+          type: 'parcel',
+          layer: PARCEL_LAYER_TAG,
+        });
+      }
+      boundaryRings.push({ vertices, isHole: currentRing > 0, sourceLineIds: ringLineIds });
+    }
 
     parcels.push({
       parcelId,
@@ -1343,43 +1574,30 @@ export async function fetchParcelsForBbox(
       deedRef,
       attributes: attrs,
     });
-    // Compute centroid of outer ring (ring[0]) for text label placement.
-    const outerRing = rings[0];
-    if (outerRing && outerRing.length > 0) {
-      let cx = 0, cy = 0;
-      for (const pt of outerRing) {
-        cx += pt[0];
-        cy += pt[1];
-      }
-      cx /= outerRing.length;
-      cy /= outerRing.length;
-      let [lx, ly] = ptConvert ? ptConvert([cx, cy]) : [cx, cy];
-      labelPoints.push({ x: lx, y: ly, parcelId, owner, deedBook, deedPage, block, unit, deedRef });
-    }
-    let ringIndex = 0;
-    for (const ring of rings) {
-      const currentRing = ringIndex++;
-      for (let i = 0; i < ring.length - 1; i++) {
-        let [x1, y1] = ring[i];
-        let [x2, y2] = ring[i + 1];
-        if (ptConvert) {
-          [x1, y1] = ptConvert([x1, y1]);
-          [x2, y2] = ptConvert([x2, y2]);
+    if (labelPoint) labelPoints.push(labelPoint);
+
+    const boundary = labelPoint
+      ? {
+          rings: boundaryRings,
+          centroid: { x: labelPoint.x, y: labelPoint.y },
+          areaSqUnits,
+          lineIds: boundaryRings.flatMap(ring => ring.sourceLineIds ?? []),
         }
-        newLines.push({
-          // Stable IDs make individual parcel edges selectable and let the
-          // Properties panel look up the full parcel record by parcelId.
-          id: `PARCEL-${parcels.length - 1}-${currentRing}-${i}`,
-          parcelId: parcelId ?? undefined,
-          from: '',
-          to: '',
-          fromPt: { x: x1, y: y1, z: 0 },
-          toPt: { x: x2, y: y2, z: 0 },
-          type: 'parcel',
-          layer: PARCEL_LAYER_TAG,
-        });
-      }
-    }
+      : undefined;
+    parcelRecords.push(buildParcelRecord({
+      id: `parcel-${service.id}-${parcelOrdinal}`,
+      parcelId,
+      owner,
+      deedBook,
+      deedPage,
+      block,
+      unit,
+      deedRef,
+      boundary,
+      attributes: attrs,
+      source,
+      fetchedAt,
+    }));
   }
 
   // ── 4b. Secondary-layer owner/deed enrichment ───────────────────────────
@@ -1393,13 +1611,14 @@ export async function fetchParcelsForBbox(
   // owner column that is empty for every feature (Montco's parcel fabric does).
   const parcelsWithId = parcels.filter((p) => p.parcelId);
   const missingOwner = parcelsWithId.filter((p) => !p.owner).length;
+  const missingAssessmentData = parcelRecords.some((p) => !p.values || !p.taxes || !p.legal);
   const autoEligible =
     parcelsWithId.length > 0 &&
-    missingOwner >= Math.max(1, Math.ceil(parcelsWithId.length * 0.5));
+    (fullResearch || missingOwner >= Math.max(1, Math.ceil(parcelsWithId.length * 0.5)));
   const needsAttributeLookup =
     parcelsWithId.length > 0 &&
     (service.attributeLookup
-      ? parcelsWithId.some((p) => !p.owner || !p.deedRef)
+      ? parcelsWithId.some((p) => !p.owner || !p.deedRef) || (fullResearch && missingAssessmentData)
       : autoEligible);
 
   if (needsAttributeLookup && parcels.length > 0) {
@@ -1427,7 +1646,7 @@ export async function fetchParcelsForBbox(
 
     for (const lookupEntry of lookups) {
       const lookup = lookupEntry.def;
-      const missing = parcels.filter((p) => p.parcelId && (!p.owner || !p.deedRef));
+      const missing = parcels.filter((p) => p.parcelId && (fullResearch || !p.owner || !p.deedRef));
       const uniqueIds = Array.from(new Set(missing.map((p) => p.parcelId as string)));
       if (uniqueIds.length === 0) break;
       // Auto-detected lookups are best-effort: cap the work so a 4,000-parcel
@@ -1435,7 +1654,7 @@ export async function fetchParcelsForBbox(
       const maxIds = lookupEntry.auto ? 1000 : 5000;
       const idsToQuery = uniqueIds.slice(0, maxIds);
 
-      const lookupMap = new Map<string, Omit<ParcelFeatureSummary, 'attributes'>>();
+      const lookupMap = new Map<string, Omit<ParcelFeatureSummary, 'attributes'> & { attributes: Record<string, unknown> }>();
       const BATCH_SIZE = 50;
       try {
         let lookupIdFields = lookup.parcelIdFields;
@@ -1494,6 +1713,7 @@ export async function fetchParcelsForBbox(
               block: parsed.block ?? prev?.block ?? null,
               unit: parsed.unit ?? prev?.unit ?? null,
               deedRef: parsed.deedRef ?? prev?.deedRef ?? null,
+              attributes: attrs,
             });
           }
         };
@@ -1510,7 +1730,8 @@ export async function fetchParcelsForBbox(
         }));
 
         let enrichedCount = 0;
-        for (const parcel of parcels) {
+        for (let parcelIndex = 0; parcelIndex < parcels.length; parcelIndex++) {
+          const parcel = parcels[parcelIndex];
           const normId = normalizeParcelId(parcel.parcelId);
           if (!normId) continue;
           const match = lookupMap.get(normId);
@@ -1523,7 +1744,17 @@ export async function fetchParcelsForBbox(
           if (!parcel.block && match.block) parcel.block = match.block;
           if (!parcel.unit && match.unit) parcel.unit = match.unit;
           if (!parcel.deedRef) parcel.deedRef = formatDeedRef(parcel.deedBook, parcel.deedPage, parcel.block, parcel.unit);
-          if (parcel.owner !== beforeOwner || parcel.deedRef !== beforeDeedRef) enrichedCount++;
+          const record = parcelRecords[parcelIndex];
+          if (record) {
+            parcelRecords[parcelIndex] = mergeParcelRecordData(record, match.attributes, {
+              kind: 'assessor',
+              label: lookupEntry.name ?? 'County assessment layer',
+              url: lookup.url,
+              fetchedAt: new Date().toISOString(),
+              note: 'Owner, legal, value, tax, and sale fields from the county attribute layer.',
+            });
+          }
+          if (parcel.owner !== beforeOwner || parcel.deedRef !== beforeDeedRef || Object.keys(match.attributes).length > 0) enrichedCount++;
         }
 
         if (enrichedCount > 0) {
@@ -1568,11 +1799,51 @@ export async function fetchParcelsForBbox(
 
   dbg('built-lines', { lineCount: newLines.length, parcelCount: parcels.length });
 
+  if (newLines.length > 0 && service.url) {
+    const bboxArr: [number, number, number, number] = [bbox.xmin, bbox.ymin, bbox.xmax, bbox.ymax];
+    recordWorkingGisSource({
+      url: service.url,
+      kind: 'parcels',
+      label: service.label,
+      provider: service.scope === 'statewide' ? 'state' : service.scope === 'custom' ? 'custom' : 'county',
+      state: service.state,
+      county: service.county,
+      scope: service.scope ?? (service.county ? 'county' : service.state ? 'statewide' : 'regional'),
+      bboxWgs84: bboxArr,
+      extentWgs84: bboxArr,
+      geometryType: 'esriGeometryPolygon',
+      featureCount: features.length,
+      extra: {
+        parcelIdFields: resolvedIdFields,
+        ownerFields: resolvedOwnerFields,
+        ...(enrichment ? { attributeLookupUrl: enrichment.source } : {}),
+      },
+    });
+    if (enrichment && enrichment.matched > 0 && enrichment.source) {
+      recordWorkingGisSource({
+        url: enrichment.source,
+        kind: 'assessor',
+        label: enrichment.sourceName ?? `${service.label} assessment table`,
+        provider: service.scope === 'statewide' ? 'state' : 'county',
+        state: service.state,
+        county: service.county,
+        bboxWgs84: bboxArr,
+        extentWgs84: bboxArr,
+        extra: {
+          matched: enrichment.matched,
+          enriched: enrichment.enriched,
+          primaryParcelUrl: service.url,
+        },
+      });
+    }
+  }
+
   return {
     lines: newLines,
     featureCount: features.length,
     exceededTransferLimit: result.truncated,
     parcels,
+    parcelRecords,
     labelPoints,
     enrichment,
   };

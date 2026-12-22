@@ -13,6 +13,7 @@ import type {
   ProjectLocationCluster,
   ProjectLocationClusterSet,
 } from '../types.ts';
+import { projectionDisplayCode } from '../utils/projections.ts';
 
 export type ProjectLocationAction = 'parcels' | 'flood' | 'soils';
 
@@ -244,7 +245,7 @@ export const LsaiProjectLocationPanel: React.FC<LsaiProjectLocationPanelProps> =
                 : `${clusterSet.clusters.length === 1 ? '1 cluster' : `${clusterSet.clusters.length} clusters`} · ${countLabel(clusterSet.totalPoints, 'point')}`}
             </p>
             <p className="mt-0.5 text-[10px] text-slate-500">
-              {clusterSet.epsg ? `EPSG:${clusterSet.epsg}` : 'No projection set'}
+              {clusterSet.epsg ? projectionDisplayCode(clusterSet.epsg) : 'No projection set'}
               {' · '}
               nearby shots merged into one location
             </p>

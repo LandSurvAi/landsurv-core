@@ -13,6 +13,7 @@
  */
 
 import { type ClaudeConfig, getClaudeConfig } from './claudeConfig.ts';
+import { withOptionalUserApiKeyHeaders } from './apiAuth.ts';
 
 export interface ClaudeMessage {
   role: 'user' | 'assistant';
@@ -75,7 +76,7 @@ export async function streamClaude(
 
   const response = await fetch('/api/claude/stream', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: withOptionalUserApiKeyHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({
       model: cfg.model,
       region: cfg.region,

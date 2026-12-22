@@ -277,7 +277,7 @@ export const DevOpsRecordingsPanel: React.FC<DevOpsRecordingsPanelProps> = ({
               New recorder key — shown once. Paste it into the app on another device, or keep it private.
             </p>
             <div className="mt-2 flex flex-wrap items-center gap-2">
-              <code className="rounded bg-gray-950 px-3 py-1.5 font-mono text-xs text-emerald-200">{issuedKey}</code>
+              <code className="devops-demo-sensitive rounded bg-gray-950 px-3 py-1.5 font-mono text-xs text-emerald-200">{issuedKey}</code>
               <button
                 type="button"
                 onClick={() => void copyKey()}
@@ -322,9 +322,9 @@ export const DevOpsRecordingsPanel: React.FC<DevOpsRecordingsPanelProps> = ({
                 const expired = new Date(key.expiresAt).getTime() < Date.now();
                 return (
                   <tr key={key.id} className="border-t border-gray-800">
-                    <td className="px-4 py-2 font-mono text-amber-200">{key.maskedKey}</td>
+                    <td className="devops-demo-sensitive px-4 py-2 font-mono text-amber-200">{key.maskedKey}</td>
                     <td className="px-4 py-2">{key.label}</td>
-                    <td className="px-4 py-2 text-gray-400">{key.ownerEmail || '—'}</td>
+                    <td className="devops-demo-sensitive px-4 py-2 text-gray-400">{key.ownerEmail || '—'}</td>
                     <td className="px-4 py-2 text-gray-400">{formatDate(key.expiresAt)}</td>
                     <td className="px-4 py-2 text-gray-400">{formatDate(key.lastUsedAt)}</td>
                     <td className="px-4 py-2">
@@ -379,11 +379,11 @@ export const DevOpsRecordingsPanel: React.FC<DevOpsRecordingsPanelProps> = ({
             <tbody>
               {sessions.map(session => (
                 <tr key={session.id} className="border-t border-gray-800">
-                  <td className="px-4 py-2 font-medium text-gray-200">{session.title || 'Untitled training'}</td>
-                  <td className="px-4 py-2 text-gray-400">{session.projectLabel || '—'}</td>
+                  <td className="devops-demo-sensitive px-4 py-2 font-medium text-gray-200">{session.title || 'Untitled training'}</td>
+                  <td className="devops-demo-sensitive px-4 py-2 text-gray-400">{session.projectLabel || '—'}</td>
                   <td className="px-4 py-2 font-mono text-gray-400">{formatDuration(session.durationMs)}</td>
                   <td className="px-4 py-2 text-gray-400">{session.eventCount}</td>
-                  <td className="px-4 py-2 font-mono text-[10px] text-amber-200">{session.maskedKey || '—'}</td>
+                  <td className="devops-demo-sensitive px-4 py-2 font-mono text-[10px] text-amber-200">{session.maskedKey || '—'}</td>
                   <td className="px-4 py-2 text-gray-400">{formatDate(session.createdAt)}</td>
                 </tr>
               ))}

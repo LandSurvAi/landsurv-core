@@ -39,8 +39,6 @@ export type A2UICustomActionId =
   | 'civil-drafter-existing-points'
   | 'civil-drafter-auto-draft'
   | 'civil-drafter-context'
-  | 'civil-drafter-sample-raw'
-  | 'raw-crawler-example'
   | 'centerline-example'
   | 'centerline-blank'
   | 'open-image-gallery'
@@ -72,7 +70,7 @@ export type A2UIReplyResolution =
 export const A2UI_INTAKE_AGENTS: readonly AgentType[] = [
   AgentType.POINT_EDITOR,
   AgentType.DEED_READER,
-  AgentType.RAW_CRAWLER,
+  AgentType.RAW_REPLAY,
   AgentType.CIVIL_DRAFTER,
   AgentType.CIVIL_PLAN_EXPERT,
   AgentType.DXF_ANALYZER,
@@ -93,6 +91,7 @@ export function getAgentA2UIWidgetType(agent: AgentType): A2UIWidgetType | null 
       return 'point-upload';
     case AgentType.DEED_READER:
       return 'deed-upload';
+    case AgentType.RAW_REPLAY:
     case AgentType.RAW_CRAWLER:
       return 'raw-upload';
     case AgentType.CIVIL_DRAFTER:
@@ -285,12 +284,12 @@ export function buildA2UIIntakeGreeting(
       }
       break;
 
+    case AgentType.RAW_REPLAY:
     case AgentType.RAW_CRAWLER:
       detail =
-        'Welcome to the drawing canvas! Would you like to upload a field <strong>.RAW</strong> survey file for me to parse and plot, or load our example .RAW file to explore?';
+        'Welcome to the drawing canvas! Would you like to upload a field <strong>.RAW</strong> survey file for me to parse and plot?';
       questionOptions = [
-        'Yes, upload a .RAW file',
-        'Load an example raw file',
+        'Upload a Raw File',
         'Continue on canvas',
       ];
       break;
@@ -433,6 +432,7 @@ export function getDefaultSuggestedQuestions(agent: AgentType): string[] {
         'Plot building footprints',
         'Analyze the point descriptions',
       ];
+    case AgentType.RAW_REPLAY:
     case AgentType.RAW_CRAWLER:
       return [
         'Summarize all observations in this .RAW file',
@@ -623,26 +623,6 @@ export function classifyA2UIIntakeReply(
     };
   }
 
-  if (/^load\s+sample\s+\.?raw\s+survey$/i.test(trimmed)) {
-    return {
-      action: 'custom-action',
-      customActionId: 'civil-drafter-sample-raw',
-      replyText:
-        'Loading the sample <strong>.RAW</strong> survey onto the canvas for Civil Drafter…',
-      suggestedQuestions: getDefaultSuggestedQuestions(AgentType.CIVIL_DRAFTER),
-    };
-  }
-
-  if (/^load\s+(?:an\s+)?example\s+\.?raw\s+file$/i.test(trimmed)) {
-    return {
-      action: 'custom-action',
-      customActionId: 'raw-crawler-example',
-      replyText:
-        'Loading the example <strong>.RAW</strong> survey file onto the canvas…',
-      suggestedQuestions: getDefaultSuggestedQuestions(AgentType.RAW_CRAWLER),
-    };
-  }
-
   if (/^load\s+1\.5-mile\s+highway\s+example$/i.test(trimmed)) {
     return {
       action: 'custom-action',
@@ -751,6 +731,7 @@ export function classifyA2UIIntakeReply(
       lower.startsWith('yes,') ||
       lower.startsWith('yes ') ||
       lower === 'browse public arcgis catalog' ||
+      lower === 'upload a raw file' ||
       lower === 'use my location to autofill')
   ) {
     const targetAgent = lastMessage?.a2ui?.agent ?? activeAgent;

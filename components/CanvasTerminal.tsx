@@ -13,10 +13,16 @@ import { A2UISurface, A2UIHostContext } from './A2UISurface';
 import { A2UIQuickThoughtSurface } from './A2UIQuickThoughtSurface';
 import { useA2UIFileDrop } from './a2uiFileDrop.tsx';
 import { AGENT_SIDEBAR_LAYOUT_EVENT, COMMAND_DOCK_LAYOUT_EVENT, QUICK_THOUGHT_LAYOUT_EVENT } from '../utils/layoutEvents.ts';
+import { ScoutCredentialQuickThought } from './ScoutCredentialQuickThought';
 import { ScoutQuickThought } from './ScoutQuickThought';
 import { ScoutTrail } from './ScoutTrail';
+import { LsaiAwarenessCard } from './LsaiAwarenessCard.tsx';
+import { lsaiAwarenessStore, recordAwarenessMetric, requestAwarenessIntent } from '../services/lsaiAwareness.ts';
 import { TimelineControl } from './timeline/TimelineControl.tsx';
-import { WorkflowQuickThought, type WorkflowQuickThoughtNotice } from './WorkflowQuickThought';
+import { WorkflowQuickThought, type WorkflowQuickThoughtNotice } from './WorkflowQuickThought'
+import { MarkupPenDock } from './MarkupPenDock'
+import { markupPenStore } from '../services/markupPenStore.ts';
+import { isMarkupAgent } from '../utils/markupPen.ts';
 import { DockModeControl, type DockMode } from './DockModeControl';
 import {
   decomposeMessageForQuickThought,
@@ -25,6 +31,7 @@ import {
 } from '../services/a2uiQuickThought';
 import { canMirrorInputFormAsFlash, rememberCanvasPointer } from '../services/canvasFlashes';
 import { a2uiSurfaceBus } from '../services/a2uiSurfaces';
+import { openHelpIndex, openHelpTopic } from '../services/helpSurfaces';
 import { scoutActivityStore } from '../services/scoutActivityStore';
 import { ChatToolDialogs } from './ChatToolDialogs';
 import type { DockableToolItem } from './AgentToolDock';
@@ -88,7 +95,8 @@ export interface QuickThoughtHint {
 const MODEL_LABELS: Record<string, string> = {
   'gemini-3.7-flash': 'Gemini 3.7 Flash',
   'gemini-3.8-flash': 'Gemini 3.8 Flash',
-  'gemini-4-hydrogen': 'Gemini 4 Hydrogen',
+  'gemini-4-neon': 'Gemini 4 Neon',
+  'gemini-helium': 'Gemini Helium',
   'gemini-4-carbon': 'Gemini 4 Carbon',
   'gemini-4-argon': 'Gemini 4 Argon',
   'gemini-3.5-flash-lite': 'Gemini 3.5 Flash Lite',
@@ -144,6 +152,8 @@ interface CanvasTerminalProps {
     runningOsnaps?: string;
     osnapOverride?: string | null;
     isOrthoEnabled?: boolean;
+    /** Command that is snapping even while the SNAP switch is off (DIST / INVERSE). */
+    forcedSnaps?: string | null;
   };
   /** Interactive running-snap switch and per-type choices for the SNAP badge. */
   snapControls?: SnapControls;
@@ -161,6 +171,10 @@ interface CanvasTerminalProps {
   isWorkspaceEmpty?: boolean;
   messages?: ChatMessage[];
   onSendMessage?: (query: string) => void;
+  /** Send the current ink + draft to the target selected in the pen tray. */
+  onMarkupSend?: () => void;
+  /** False when the canvas has no points/linework to mark up. */
+  markupHasDrawableContent?: boolean;
   onStopGenerating?: () => void;
   isLoading?: boolean;
   thinkingTime?: number;
@@ -205,6 +219,8 @@ interface CanvasTerminalProps {
   agentChatOpenSignal?: number;
   /** Increment to dismiss the visible Quick Thought preview (e.g. after a file load). */
   quickThoughtDismissSignal?: number;
+  /** Increment to focus the master input after arming markup from a workflow action. */
+  markupFocusSignal?: number;
   /** Reports the command bar height so the tool drawer can rest on its top edge. */
   onHeightChange?: (height: number) => void;
   /** Reports the open quick-thought card's height so the sidebar can clear it. */
@@ -247,6 +263,8 @@ export const CanvasTerminal: React.FC<CanvasTerminalProps> = ({
   isWorkspaceEmpty = false,
   messages = [],
   onSendMessage,
+  onMarkupSend,
+  markupHasDrawableContent = false,
   onStopGenerating,
   isLoading = false,
   thinkingTime = 0,
@@ -273,6 +291,7 @@ export const CanvasTerminal: React.FC<CanvasTerminalProps> = ({
   chatToolDialogs = [],
   agentChatOpenSignal,
   quickThoughtDismissSignal,
+  markupFocusSignal,
   onHeightChange,
   onQuickThoughtHeightChange,
   rightExtension = 0,
@@ -291,6 +310,18 @@ export const CanvasTerminal: React.FC<CanvasTerminalProps> = ({
     scoutActivityStore.getSnapshot,
     scoutActivityStore.getSnapshot,
   );
+  // A sign-in request is an action the user must take, not a passive notice.
+  // It opens Quick Thought on its own and is not suppressed by the open chat.
+  const scoutCredentialRequest = useSyncExternalStore(
+    scoutActivityStore.subscribe,
+    scoutActivityStore.getCredentialRequest,
+    scoutActivityStore.getCredentialRequest,
+  );
+  const awarenessState = useSyncExternalStore(
+    lsaiAwarenessStore.subscribe,
+    lsaiAwarenessStore.getSnapshot,
+    lsaiAwarenessStore.getSnapshot,
+  );
   // Fullscreen surfaces own the whole viewport. The agent dock is portaled to
   // body at a higher z-index than the surface, so hide the command bar rather
   // than letting its glyph and quick-thought card float above the dialog.
@@ -298,6 +329,19 @@ export const CanvasTerminal: React.FC<CanvasTerminalProps> = ({
   const [history, setHistory] = useState<TerminalEntry[]>([]);
   const [inputText, setInputText] = useState('');
   const [agentInputText, setAgentInputText] = useState('');
+  const markupPenSnapshot = useSyncExternalStore(
+    markupPenStore.subscribe,
+    markupPenStore.getSnapshot,
+    markupPenStore.getSnapshot,
+  );
+  // A successful tray send clears the store note. Mirror that into the visible
+  // input exactly once, without touching text moved in by CAD commands.
+  const lastMarkupSettleRef = useRef(markupPenSnapshot.settledAt);
+  useEffect(() => {
+    if (markupPenSnapshot.settledAt === lastMarkupSettleRef.current) return;
+    lastMarkupSettleRef.current = markupPenSnapshot.settledAt;
+    setAgentInputText('');
+  }, [markupPenSnapshot.settledAt]);
   const [inputMode, setInputMode] = useState<'cad' | 'agent'>('agent');
   const [showSuggestions, setShowSuggestions] = useState(false);
   const [copyStatus, setCopyStatus] = useState<'idle' | 'copied' | 'error'>('idle');
@@ -575,6 +619,17 @@ export const CanvasTerminal: React.FC<CanvasTerminalProps> = ({
     agentInputRef.current?.focus();
   }, []);
 
+  const handledMarkupFocusSignalRef = useRef(markupFocusSignal ?? 0);
+  useEffect(() => {
+    const signal = markupFocusSignal ?? 0;
+    if (signal === handledMarkupFocusSignalRef.current) return;
+    handledMarkupFocusSignalRef.current = signal;
+    focusAgentCommandLine();
+    // The input is mounted by the state change above, so focus it on the next
+    // tick rather than while the command row is still collapsed.
+    window.setTimeout(() => agentInputRef.current?.focus(), 0);
+  }, [focusAgentCommandLine, markupFocusSignal]);
+
   const activateAgentMode = useCallback(() => {
     focusAgentCommandLine();
     // Only an explicit click on the Agent tab/handle opens the conversation.
@@ -736,6 +791,18 @@ export const CanvasTerminal: React.FC<CanvasTerminalProps> = ({
     };
   }, [isModelPickerOpen]);
 
+  // On phones the proactive card collapses to the socket badge; opening the
+  // agent sheet commits it as an inline message instead of covering the canvas.
+  const [isCompactAwarenessViewport, setIsCompactAwarenessViewport] = useState(false);
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    const query = window.matchMedia('(max-width: 640px)');
+    const update = () => setIsCompactAwarenessViewport(query.matches);
+    update();
+    query.addEventListener?.('change', update);
+    return () => query.removeEventListener?.('change', update);
+  }, []);
+
   // Pending questions and A2UI prompts surface as a quick thought; only an
   // explicit socket/tab click opens the full agent feed.
   const lastMessage = messages.length > 0 ? messages[messages.length - 1] : null;
@@ -764,6 +831,21 @@ export const CanvasTerminal: React.FC<CanvasTerminalProps> = ({
       standaloneA2UIKey !== floatingA2UIKey &&
       standaloneA2UIKey !== dockedA2UIKey
   );
+  // A surface returned to chat is the focus only until the conversation moves
+  // on. Remember when it entered the feed; once a newer message arrives, the
+  // transcript leads and the surface is rendered above it instead of hiding it.
+  const standaloneChatFocusRef = useRef<{ surface: ChatMessage; messageCount: number } | null>(null);
+  if (standaloneA2UIInChat && standaloneA2UIMessage) {
+    if (standaloneChatFocusRef.current?.surface !== standaloneA2UIMessage) {
+      standaloneChatFocusRef.current = { surface: standaloneA2UIMessage, messageCount: messages.length };
+    }
+  } else {
+    standaloneChatFocusRef.current = null;
+  }
+  const standaloneSurfaceIsCurrent = standaloneA2UIInChat && (
+    !standaloneChatFocusRef.current ||
+    messages.length <= standaloneChatFocusRef.current.messageCount
+  );
   const latestAgentFullText = (latestModelMessage?.result || latestModelMessage?.text || '').trim();
   // The collapsed command bar gets a quick thought, never the full answer.
   const latestAgentPreview = deriveQuickThoughtPreview(
@@ -777,7 +859,7 @@ export const CanvasTerminal: React.FC<CanvasTerminalProps> = ({
         (latestModelMessage.questionOptions?.length ?? 0) > 0 ||
         latestModelMessage.quickThoughtText)
   );
-  const keepRecentAgentMessages = standaloneA2UIInChat ? 0 : isLoading ? 2 : 1;
+  const keepRecentAgentMessages = standaloneSurfaceIsCurrent ? 0 : isLoading ? 2 : 1;
   const shouldCollapseAgentFeed =
     !showEarlierAgentMessages &&
     (standaloneA2UIInChat || (messages.length > 2 && (isLoading || latestModelHasContent)));
@@ -810,9 +892,19 @@ export const CanvasTerminal: React.FC<CanvasTerminalProps> = ({
       lastMessage.a2ui.status !== 'dismissed'
   );
   const baseQuickThoughtBreakdown = decomposeMessageForQuickThought(lastMessage, behaviorAgent);
+  // On a blank LSAI workspace the deterministic Quick Thought observation owns the
+  // opening. Suppress the predetermined options so the two never race.
+  const awarenessOwnsColdStart =
+    behaviorAgent === AgentType.LSVZ_AGENT
+    && isWorkspaceEmpty
+    && awarenessState.enabled
+    && !awarenessState.muted
+    && awarenessState.coldStartOfferEnabled
+    && !isForcedAgent;
   // Greetings often arrive without embedded prompts. Give every agent a useful
   // first Quick Thought so its opening state is immediately actionable.
   const initialQuickThoughtOptions =
+    !awarenessOwnsColdStart &&
     messages.length <= 1 &&
     lastMessage?.role === MessageRole.MODEL &&
     !baseQuickThoughtBreakdown.hasActionablePrompt &&
@@ -842,13 +934,40 @@ export const CanvasTerminal: React.FC<CanvasTerminalProps> = ({
   // A finished answer is also a quick thought while the chat stays closed.
   const hasCompletedAgentThought =
     Boolean(latestModelMessage) &&
+    !latestModelMessage?.lsaiAwareness &&
     !isLoading &&
     !hasPendingPrompt &&
     Boolean(latestAgentPreview);
   const quickThoughtHintText = quickThoughtHint?.text?.trim() ?? '';
   const hasQuickThoughtHint = quickThoughtHintText.length > 0;
-  const hasAgentThoughtContent = hasPendingPrompt || hasCompletedAgentThought;
-  const hasQuickThought = hasAgentThoughtContent || hasQuickThoughtHint;
+  const hasCredentialPrompt = Boolean(scoutCredentialRequest && scoutCredentialRequest.status !== 'dismissed');
+  const hasAgentThoughtContent = hasPendingPrompt || hasCompletedAgentThought || hasCredentialPrompt;
+  // A proactive observation is lower priority than a real prompt. When one is
+  // already visible, the observation waits as an ambient socket badge instead
+  // of replacing the card.
+  const awarenessObservation = awarenessState.enabled && !awarenessState.muted
+    ? awarenessState.observation
+    : null;
+  const hasHigherPriorityPrompt =
+    hasPendingQuestionOptions
+    || hasActiveA2UI
+    || Boolean(lastMessage?.quickThoughtText)
+    // Synthetic opening options are replaceable by the cold-start observation;
+    // a real prompt from the agent is not.
+    || baseQuickThoughtBreakdown.hasActionablePrompt
+    || Boolean(liveScoutActivity)
+    || hasQuickThoughtHint
+    || hasCredentialPrompt;
+  const showAwarenessCard = Boolean(
+    awarenessObservation
+    && !awarenessState.ambient
+    && !hasHigherPriorityPrompt
+    && !isBottomAgentChatOpen
+    && !isAgentChatOpen
+    && !isForcedAgent
+    && !isCompactAwarenessViewport,
+  );
+  const hasQuickThought = hasAgentThoughtContent || hasQuickThoughtHint || showAwarenessCard;
   // Escalation: a multi-field custom panel handed off from Quick Thought belongs
   // beside the canvas, not floating over the conversation. Dock it once; the
   // user can still move it back to Chat from the placement controls.
@@ -882,23 +1001,34 @@ export const CanvasTerminal: React.FC<CanvasTerminalProps> = ({
   const isQuickThoughtPanelEscalated = Boolean(
     quickThoughtPanelKey && quickThoughtPanelKey === dockedA2UIKey,
   );
-  const surveyorsEyeSurfaceKey = `${AgentType.CAD_MANAGER}:surveyors-eye`;
-  const surveyorsEyeVisible =
-    (dockedA2UIKey === surveyorsEyeSurfaceKey && isToolDockOpen) ||
-    floatingA2UIKey === surveyorsEyeSurfaceKey ||
+  const visualQaSurfaceKey = `${AgentType.CAD_MANAGER}:visual-qa`;
+  const visualQaVisible =
+    (dockedA2UIKey === visualQaSurfaceKey && isToolDockOpen) ||
+    floatingA2UIKey === visualQaSurfaceKey ||
     openA2UISurfaces.some(surface =>
-      surface.definitionId === 'surveyors-eye' ||
+      surface.definitionId === 'visual-qa' ||
       surface.definitionId === 'workspace-gimbal-vision'
     );
+  // The full Point Efficiency card is a pop-out of the Quick Thought offer, so
+  // the compact card stands down while the detailed one is on screen.
+  const pointEfficiencySurfaceKey = `${AgentType.POINT_EDITOR}:point-efficiency-prompt`;
+  const pointEfficiencySurfaceVisible =
+    (dockedA2UIKey === pointEfficiencySurfaceKey && isToolDockOpen) ||
+    floatingA2UIKey === pointEfficiencySurfaceKey;
   const workflowOwnedByActiveAgent =
     !workflowThought?.ownerAgent || workflowThought.ownerAgent === behaviorAgent;
-  const workflowOffersVisibleSurveyorsEye =
-    workflowThought?.surface === 'surveyors-eye' && surveyorsEyeVisible;
-  const workflowSuppressedByNewPrompt = Boolean(workflowThought) && (hasPendingQuestionOptions || hasActiveA2UI);
+  const workflowOffersVisibleVisualQa =
+    workflowThought?.surface === 'visual-qa' && visualQaVisible;
+  const workflowOffersVisiblePointEfficiency =
+    workflowThought?.surface === 'point-efficiency' && pointEfficiencySurfaceVisible;
+  const workflowSuppressedByNewPrompt = Boolean(workflowThought)
+    && (hasPendingQuestionOptions
+      || (hasActiveA2UI && workflowThought.surface !== 'point-efficiency'));
   const hasWorkflowThoughtNotice =
     Boolean(workflowThought) &&
     workflowOwnedByActiveAgent &&
-    !workflowOffersVisibleSurveyorsEye &&
+    !workflowOffersVisibleVisualQa &&
+    !workflowOffersVisiblePointEfficiency &&
     !workflowSuppressedByNewPrompt &&
     !isBottomAgentChatOpen &&
     !isAgentChatOpen;
@@ -921,7 +1051,9 @@ export const CanvasTerminal: React.FC<CanvasTerminalProps> = ({
     workflowThought,
   ]);
   const pendingOptions = lastMessage?.questionOptions ?? quickThoughtBreakdown.options ?? [];
-  const thoughtKey = quickThoughtHint?.key
+  const thoughtKey = showAwarenessCard && awarenessObservation
+    ? `awareness:${awarenessObservation.eventId}`
+    : quickThoughtHint?.key
     ? `hint:${quickThoughtHint.key}`
     : lastMessage
       ? `${behaviorAgent}:${messages.length}:${lastMessage.role}:${lastMessage.quickThoughtText ?? ''}:${lastMessage.quickThoughtLabel ?? ''}:${pendingOptions.join('|')}:${lastMessage.a2ui?.widgetType ?? ''}:${lastMessage.a2ui?.status ?? ''}:${quickThoughtBreakdown.kind ?? ''}:${latestAgentPreview}:${liveScoutActivity?.id ?? ''}`
@@ -1010,11 +1142,36 @@ export const CanvasTerminal: React.FC<CanvasTerminalProps> = ({
 
   const isQuickThoughtHoverRevealed =
     thoughtKey !== null && hoverRevealedThoughtKey === thoughtKey;
+  // The tools live beside the Timeline now, so Quick Thought only needs to
+  // surface unsent ink and point at them. Errors show in the dock itself.
+  const hasUnsentMarkup =
+    markupPenSnapshot.strokes.length > 0 && !markupPenSnapshot.dockOpen;
+  const hasMarkupActivity = markupPenSnapshot.isSubmitting || hasUnsentMarkup;
+  // Workflow notices and unsent ink outrank a proactive observation even though
+  // they are computed later than the card key. Keep one visual surface at a time.
+  const awarenessCardRender = showAwarenessCard && !hasWorkflowThoughtNotice && !hasMarkupActivity;
+  const effectiveQuickThoughtLabel = awarenessCardRender ? '' : quickThoughtLabel;
+  const awarenessBadgeRender = Boolean(
+    awarenessObservation
+    && !awarenessCardRender
+    && !isBottomAgentChatOpen
+    && !isAgentChatOpen
+    && !isForcedAgent,
+  );
   const isQuickThoughtVisible =
-    (hasQuickThought || hasWorkflowThoughtNotice) &&
-    !isBottomAgentChatOpen &&
-    !isAgentChatOpen &&
-    (hasWorkflowThoughtNotice || !isThoughtDismissed || isQuickThoughtHoverRevealed);
+    (hasQuickThought || hasWorkflowThoughtNotice || hasMarkupActivity || showAwarenessCard) &&
+    (hasCredentialPrompt || (!isBottomAgentChatOpen && !isAgentChatOpen)) &&
+    (hasCredentialPrompt || hasWorkflowThoughtNotice || hasMarkupActivity || !isThoughtDismissed || isQuickThoughtHoverRevealed);
+
+  // If the user opens the feed while an observation is waiting, commit it as an
+  // inline LSAI message instead of leaving a card floating above the thread.
+  const awarenessCommittedForRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!isBottomAgentChatOpen || !awarenessObservation) return;
+    if (awarenessCommittedForRef.current === awarenessObservation.eventId) return;
+    awarenessCommittedForRef.current = awarenessObservation.eventId;
+    lsaiAwarenessStore.open();
+  }, [awarenessObservation, isBottomAgentChatOpen]);
 
   useEffect(() => () => clearQuickThoughtHideTimer(), [clearQuickThoughtHideTimer]);
 
@@ -1252,7 +1409,7 @@ export const CanvasTerminal: React.FC<CanvasTerminalProps> = ({
 
     if (!wasAgentFeedExpandedRef.current) {
       wasAgentFeedExpandedRef.current = true;
-      if (standaloneA2UIInChat) scrollAgentFeedToStandaloneStart('auto');
+      if (standaloneSurfaceIsCurrent) scrollAgentFeedToStandaloneStart('auto');
       else if (messages.length > 0) scrollAgentFeedToMessageStart('auto');
       return;
     }
@@ -1272,6 +1429,7 @@ export const CanvasTerminal: React.FC<CanvasTerminalProps> = ({
     inputMode,
     isAgentFloating,
     standaloneA2UIInChat,
+    standaloneSurfaceIsCurrent,
     scrollAgentFeedToBottom,
     scrollAgentFeedToMessageStart,
     scrollAgentFeedToStandaloneStart,
@@ -1303,6 +1461,13 @@ export const CanvasTerminal: React.FC<CanvasTerminalProps> = ({
     } catch {
       /* clipboard unavailable */
     }
+  };
+
+  // A HELP command can carry a help target instead of the command reference.
+  // Opening happens once per submission, before the transcript entry renders.
+  const openHelpTarget = (result: CommandResult) => {
+    if (result.helpTopicId) openHelpTopic(result.helpTopicId, 'command');
+    else if (result.helpQuery) openHelpIndex({ initialQuery: result.helpQuery, source: 'command' });
   };
 
   const resultLinks = (result: CommandResult, rawInput?: string): TerminalLink[] => {
@@ -1436,6 +1601,7 @@ export const CanvasTerminal: React.FC<CanvasTerminalProps> = ({
       ...commandContext,
       onClear: () => setHistory([]),
     });
+    openHelpTarget(result);
 
     // The CAD line stays deterministic: an unknown verb is pointed at the AI
     // line instead of being guessed at.
@@ -1481,8 +1647,12 @@ export const CanvasTerminal: React.FC<CanvasTerminalProps> = ({
   const handleAgentSubmit = (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     const q = agentInputText.trim();
-    if (!q || isLoading) return;
-    onSendMessage?.(q);
+    const hasInk = markupPenStore.getSnapshot().strokes.length > 0;
+    if ((!q && !hasInk) || isLoading) return;
+    markupPenStore.setNote(q);
+    if (hasInk && onMarkupSend) onMarkupSend();
+    else onSendMessage?.(q);
+    markupPenStore.setNote('');
     setAgentInputText('');
     setShowSuggestions(false);
   };
@@ -1910,6 +2080,13 @@ export const CanvasTerminal: React.FC<CanvasTerminalProps> = ({
     window.dispatchEvent(new CustomEvent(COMMAND_DOCK_LAYOUT_EVENT, {
       detail: { expanded: isExpanded },
     }));
+    // Leaving the workspace unmounts the bar without a state change, so release
+    // the raised drawer layer on cleanup as well.
+    return () => {
+      window.dispatchEvent(new CustomEvent(COMMAND_DOCK_LAYOUT_EVENT, {
+        detail: { expanded: false },
+      }));
+    };
   }, [isExpanded]);
 
   // Report the quick-thought card's height so the sidebar can stop just above
@@ -2029,6 +2206,32 @@ export const CanvasTerminal: React.FC<CanvasTerminalProps> = ({
     );
   };
 
+  // The standalone surface keeps its normal placement controls but obeys the
+  // feed's reading order: new results below it, the current surface at the end.
+  const standaloneSurfaceCard = hasStandaloneA2UI && standaloneA2UIMessage?.a2ui ? (
+    <div
+      ref={standaloneA2UIRef}
+      data-testid="a2ui-standalone-chat-message"
+      data-latest-result={standaloneA2UIInChat ? 'true' : undefined}
+      data-stale={standaloneA2UIInChat && !standaloneSurfaceIsCurrent ? 'true' : undefined}
+      className={`flex w-full min-w-0 flex-col gap-1 items-start transition-opacity duration-200 ${
+        standaloneA2UIInChat && !showEarlierAgentMessages
+          ? 'rounded-lg bg-white/[0.015] ring-1 ring-inset ring-white/10'
+          : ''
+      }`}
+    >
+      <span className="inline-flex items-center gap-2 px-1">
+        <span aria-hidden="true" className="h-[2px] w-5 rounded-full bg-emerald-300/80" />
+        <span className="text-[10px] font-black uppercase leading-none tracking-[0.22em] text-emerald-300">
+          Interactive Surface
+        </span>
+      </span>
+      <div className="min-w-0 max-w-[94%] md:max-w-3xl p-2.5 rounded-lg overflow-hidden bg-[#0f1620] text-white/90 rounded-bl-none border border-white/15">
+        {renderA2UICard(standaloneA2UIMessage)}
+      </div>
+    </div>
+  ) : null;
+
   // The service/inference pill belongs to the command bar, not to one mode's row.
   const keyInfoBadge = keyInfo?.hasServiceAndInference ? (
     <button
@@ -2110,7 +2313,7 @@ export const CanvasTerminal: React.FC<CanvasTerminalProps> = ({
       } as React.CSSProperties}
       onWheel={e => e.stopPropagation()}
       className={`fixed inset-x-0 bottom-0 ${
-        isTimelineControlOpen || isSnapMenuOpen || isModelPickerOpen ? 'z-50' : 'z-30'
+        isExpanded || isTimelineControlOpen || isSnapMenuOpen || isModelPickerOpen ? 'z-50' : 'z-30'
       } select-none overflow-visible border-t border-white/20 bg-[#080d14] shadow-[0_-18px_50px_rgba(0,0,0,0.6)] backdrop-blur-md font-mono text-white flex flex-col transition-colors`}
       data-testid="canvas-command-bar"
       data-mode={inputMode}
@@ -2140,10 +2343,10 @@ export const CanvasTerminal: React.FC<CanvasTerminalProps> = ({
         </div>
       </div>
 
-      {/* Right-mounted drawer handle. In the workspace it opens/closes the right
-          Agent Tool Shelf; in standalone CAD mode (or when Help expands the command
-          line) it toggles the command bar drawer. */}
-      {typeof document !== 'undefined' && createPortal(
+      {/* Standalone drawer handle. In the workspace the ToolShelf toggle lives
+          in the history row beside SNAP; this floating handle remains for
+          standalone CAD mode and for the HELP collapse cue. */}
+      {typeof document !== 'undefined' && (!onToggleToolDock || (isCollapsePulsing && isExpanded)) && createPortal(
         <div
           className="pointer-events-none fixed inset-x-0 z-[9970]"
           style={{ bottom: commandBarHeightPx, height: 0 }}
@@ -2441,6 +2644,8 @@ export const CanvasTerminal: React.FC<CanvasTerminalProps> = ({
             </div>
           )}
 
+          {!standaloneSurfaceIsCurrent && standaloneSurfaceCard}
+
           {visibleAgentMessages.map((msg, visibleIndex) => {
             const index = firstVisibleAgentMessageIndex + visibleIndex;
             const isLatestAgentMessage = index === messages.length - 1;
@@ -2519,6 +2724,32 @@ export const CanvasTerminal: React.FC<CanvasTerminalProps> = ({
                     )}
                   </div>
                 )}
+                {msg.lsaiAwareness ? (
+                  <LsaiAwarenessCard
+                    mode="inline"
+                    visibleOffers={awarenessState.visibleOffers}
+                    observation={{
+                      eventId: msg.lsaiAwareness.eventId,
+                      kind: msg.lsaiAwareness.kind,
+                      text: msg.text || msg.result || '',
+                      why: msg.lsaiAwareness.why,
+                      facts: msg.lsaiAwareness.facts,
+                      offers: msg.lsaiAwareness.offers ?? [],
+                      createdAt: msg.lsaiAwareness.createdAt,
+                      presentation: 'inline',
+                    }}
+                    onOffer={offer => {
+                      if (msg.lsaiAwareness) recordAwarenessMetric(msg.lsaiAwareness.kind, 'accepted');
+                      onSendMessage?.(offer.prompt);
+                    }}
+                    onIntent={intent => {
+                      if (msg.lsaiAwareness) recordAwarenessMetric(msg.lsaiAwareness.kind, 'accepted');
+                      requestAwarenessIntent(intent);
+                      onSendMessage?.(intent);
+                    }}
+                    onMute={() => lsaiAwarenessStore.mute()}
+                  />
+                ) : (
                 <div
                   className="text-[12.5px] leading-relaxed break-words [overflow-wrap:anywhere] [&>*]:max-w-full [&_pre]:max-w-full [&_pre]:overflow-x-auto [&_pre]:whitespace-pre-wrap [&_code]:break-words [&_table]:block [&_table]:max-w-full [&_table]:overflow-x-auto"
                   dangerouslySetInnerHTML={{
@@ -2535,6 +2766,7 @@ export const CanvasTerminal: React.FC<CanvasTerminalProps> = ({
                     })(),
                   }}
                 />
+                )}
 
                 {/* A2UI Interactive Upload / Intake Surface */}
                 {renderA2UICard(msg)}
@@ -2594,28 +2826,7 @@ export const CanvasTerminal: React.FC<CanvasTerminalProps> = ({
             );
           })}
 
-          {hasStandaloneA2UI && standaloneA2UIMessage?.a2ui && (
-            <div
-              ref={standaloneA2UIRef}
-              data-testid="a2ui-standalone-chat-message"
-              data-latest-result={standaloneA2UIInChat ? 'true' : undefined}
-              className={`flex w-full min-w-0 flex-col gap-1 items-start transition-opacity duration-200 ${
-                standaloneA2UIInChat && !showEarlierAgentMessages
-                  ? 'rounded-lg bg-white/[0.015] ring-1 ring-inset ring-white/10'
-                  : ''
-              }`}
-            >
-              <span className="inline-flex items-center gap-2 px-1">
-                <span aria-hidden="true" className="h-[2px] w-5 rounded-full bg-emerald-300/80" />
-                <span className="text-[10px] font-black uppercase leading-none tracking-[0.22em] text-emerald-300">
-                  Interactive Surface
-                </span>
-              </span>
-              <div className="min-w-0 max-w-[94%] md:max-w-3xl p-2.5 rounded-lg overflow-hidden bg-[#0f1620] text-white/90 rounded-bl-none border border-white/15">
-                {renderA2UICard(standaloneA2UIMessage)}
-              </div>
-            </div>
-          )}
+          {standaloneSurfaceIsCurrent && standaloneSurfaceCard}
 
           {chatToolDialogs.length > 0 && (
             <ChatToolDialogs items={chatToolDialogs} />
@@ -2659,7 +2870,7 @@ export const CanvasTerminal: React.FC<CanvasTerminalProps> = ({
             data-testid="command-history-row"
             className={`flex items-center gap-2 py-1 pl-3 bg-transparent text-[10px] leading-none min-h-[22px] ${
               isSnapMenuOpen || isTimelineControlOpen ? 'overflow-visible' : 'overflow-hidden'
-            } ${onToggleToolDock && !(isCollapsePulsing && isExpanded) ? 'pr-24' : 'pr-14'}`}
+            } ${!onToggleToolDock || (isCollapsePulsing && isExpanded) ? 'pr-14' : 'pr-3'}`}
           >
             <span
               aria-hidden="true"
@@ -2706,14 +2917,27 @@ export const CanvasTerminal: React.FC<CanvasTerminalProps> = ({
                   : latestEntry.text}
               </span>
             ) : (
-              <span
-                onClick={executeHelp}
-                className="group/help truncate text-white/50 hover:text-white cursor-pointer transition-colors"
-                title="Click to view commands (or type HELP)"
-              >
-                <span className="border-b border-transparent pb-px transition-colors group-hover/help:border-white/40">
-                  Type Help for commands
+              <span className="flex min-w-0 items-center gap-2 truncate">
+                <span
+                  onClick={executeHelp}
+                  className="group/help shrink-0 text-white/50 hover:text-white cursor-pointer transition-colors"
+                  title="Click to view commands (or type HELP)"
+                >
+                  <span className="border-b border-transparent pb-px transition-colors group-hover/help:border-white/40">
+                    Type Help for commands
+                  </span>
                 </span>
+                <span className="hidden text-white/20 md:inline" aria-hidden="true">·</span>
+                <a
+                  href="https://github.com/LandSurvAi/landsurv-core"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  data-no-drag
+                  className="hidden truncate text-[10px] text-white/35 transition-colors hover:text-cyan-300 md:inline"
+                  title="Free CAD is always free — explore the open-source landsurv-core Apache-2.0 repository"
+                >
+                  Free CAD forever · landsurv-core (Apache-2.0)
+                </a>
               </span>
             )}
 
@@ -2734,6 +2958,43 @@ export const CanvasTerminal: React.FC<CanvasTerminalProps> = ({
 
             {/* Live Snaps / Ortho Badges in the history line */}
             <div className="ml-auto flex items-center gap-2 shrink-0 text-[10px] border-l border-white/15 pl-2">
+              {activeAgent && isMarkupAgent(activeAgent) && (
+                <button
+                  type="button"
+                  data-no-drag
+                  data-testid="markup-pen-trigger"
+                  aria-pressed={markupPenSnapshot.dockOpen}
+                  aria-label="Markup tools"
+                  disabled={!markupHasDrawableContent}
+                  onClick={() => {
+                    if (markupPenSnapshot.dockOpen) {
+                      markupPenStore.closeDock();
+                      return;
+                    }
+                    markupPenStore.arm();
+                  }}
+                  title={
+                    !markupHasDrawableContent
+                      ? 'Load points or linework to mark up.'
+                      : markupPenSnapshot.dockOpen
+                        ? 'Hide markup tools'
+                        : 'Mark up — draw on the plan, then send it with your note'
+                  }
+                  className={`inline-flex h-5 items-center gap-1 rounded border px-1.5 text-[9px] font-bold uppercase tracking-wider transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
+                    markupPenSnapshot.dockOpen
+                      ? 'border-cyan-400/30 bg-cyan-400/[0.06] text-cyan-100 hover:border-cyan-300/55 hover:bg-cyan-400/[0.12]'
+                      : 'border-white/20 bg-white/[0.04] text-white/75 hover:border-white/40 hover:bg-white/[0.08] hover:text-white'
+                  }`}
+                >
+                  <span aria-hidden="true">✎</span>
+                  <span>Mark up</span>
+                  {markupPenSnapshot.strokes.length > 0 && (
+                    <span className="rounded-full border border-current px-1 font-mono text-[8px] font-semibold tabular-nums">
+                      {markupPenSnapshot.strokes.length}
+                    </span>
+                  )}
+                </button>
+              )}
               <TimelineControl onOpenChange={setIsTimelineControlOpen} />
               {onOpenProperties && (
                 <button
@@ -2796,6 +3057,19 @@ export const CanvasTerminal: React.FC<CanvasTerminalProps> = ({
                     className={`h-1 w-1 rounded-full ${statusBadges.isOrthoEnabled ? 'bg-white shadow-[0_0_5px_rgba(255,255,255,0.55)]' : 'bg-white/25'}`}
                   />
                   ORTHO
+                </span>
+              )}
+              {showStatusBadges && statusBadges?.forcedSnaps && (
+                <span
+                  data-testid="snap-forced-badge"
+                  className="inline-flex shrink-0 items-center gap-1 rounded border border-cyan-400/40 bg-cyan-500/10 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider text-cyan-200"
+                  title={`${statusBadges.forcedSnaps} snaps to geometry even while the SNAP switch is off`}
+                >
+                  <span
+                    aria-hidden="true"
+                    className="h-1 w-1 rounded-full bg-cyan-300 shadow-[0_0_5px_rgba(34,211,238,0.8)]"
+                  />
+                  {statusBadges.forcedSnaps} SNAPS
                 </span>
               )}
               {showStatusBadges && statusBadges?.runningOsnaps && (() => {
@@ -2907,6 +3181,29 @@ export const CanvasTerminal: React.FC<CanvasTerminalProps> = ({
                   </div>
                 );
               })()}
+              {onToggleToolDock && !(isCollapsePulsing && isExpanded) && (
+                <button
+                  type="button"
+                  data-no-drag
+                  data-testid="tool-shelf-toggle"
+                  aria-pressed={isToolDockOpen}
+                  aria-expanded={isToolDockOpen}
+                  onClick={onToggleToolDock}
+                  title={isToolDockOpen ? `Hide ${agentLabel} ToolShelf` : `Open ${agentLabel} ToolShelf`}
+                  aria-label={isToolDockOpen ? 'Hide ToolShelf' : 'Open ToolShelf'}
+                  className={`inline-flex shrink-0 items-center gap-1 rounded border px-1.5 py-0.5 text-[9px] font-semibold tracking-wide transition-colors ${
+                    isToolDockOpen
+                      ? 'border-white/40 bg-white/[0.10] text-white'
+                      : 'border-white/25 bg-white/[0.06] text-white/80 hover:border-white/40 hover:bg-white/[0.08] hover:text-white'
+                  } ${introPulse && !isToolDockOpen ? 'tool-shelf-intro-flash' : ''}`}
+                >
+                  <span
+                    aria-hidden="true"
+                    className={`h-1 w-1 shrink-0 rounded-full ${isToolDockOpen ? 'bg-white shadow-[0_0_5px_rgba(255,255,255,0.55)]' : 'bg-white/25'}`}
+                  />
+                  ToolShelf
+                </button>
+              )}
             </div>
           </div>
 
@@ -2943,7 +3240,10 @@ export const CanvasTerminal: React.FC<CanvasTerminalProps> = ({
                   data-no-drag
                   type="text"
                   value={agentInputText}
-                  onChange={e => setAgentInputText(e.target.value)}
+                  onChange={e => {
+                    setAgentInputText(e.target.value);
+                    markupPenStore.setNote(e.target.value);
+                  }}
                   onKeyDown={handleKeyDownAgentInput}
                   placeholder={`Ask ${agentLabel} anything...`}
                   className="min-w-0 flex-1 bg-transparent text-white placeholder-white/35 outline-none font-sans text-xs selection:bg-white/20"
@@ -2971,10 +3271,14 @@ export const CanvasTerminal: React.FC<CanvasTerminalProps> = ({
                 ) : (
                   <button
                     type="submit"
-                    disabled={!agentInputText.trim()}
-                    className="flex h-5 w-5 items-center justify-center rounded border transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40 shrink-0"
-                    style={{ backgroundColor: 'rgba(255,255,255,0.10)', borderColor: 'rgba(255,255,255,0.30)', color: '#fff' }}
-                    title="Send to Agent"
+                    disabled={!agentInputText.trim() && markupPenSnapshot.strokes.length === 0}
+                    className="black-hole-btn black-hole-btn--neutral black-hole-btn--static flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-white transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
+                    title={markupPenSnapshot.strokes.length > 0
+                      ? (activeAgent === AgentType.CIVIL_DRAFTER ? 'Refine with this markup' : 'Send markup to agent')
+                      : 'Send to Agent'}
+                    aria-label={markupPenSnapshot.strokes.length > 0
+                      ? (activeAgent === AgentType.CIVIL_DRAFTER ? 'Refine with this markup' : 'Send markup to agent')
+                      : 'Send to Agent'}
                   >
                     <SendIcon className="h-3 w-3" />
                   </button>
@@ -3122,7 +3426,7 @@ export const CanvasTerminal: React.FC<CanvasTerminalProps> = ({
               onFocusCapture={handleQuickThoughtInteraction}
               onMouseEnter={handleQuickThoughtPointerEnter}
               onMouseLeave={handleQuickThoughtPointerLeave}
-              className="absolute bottom-full left-0 z-[9986] mb-6 w-[min(336px,calc(100vw-24px))] animate-fade-in-up overflow-hidden rounded-xl border border-white/20 bg-[#0a1018]/[0.985] font-sans text-white shadow-[0_18px_44px_-12px_rgba(0,0,0,0.85)] backdrop-blur-xl"
+              className="absolute bottom-full left-0 z-[9986] mb-6 w-[min(386px,calc(100vw-24px))] animate-fade-in-up overflow-hidden rounded-xl border border-white/20 bg-[#0a1018]/[0.985] font-sans text-white shadow-[0_18px_44px_-12px_rgba(0,0,0,0.85)] backdrop-blur-xl"
             >
               <span
                 aria-hidden="true"
@@ -3148,7 +3452,7 @@ export const CanvasTerminal: React.FC<CanvasTerminalProps> = ({
                   className="max-w-[45%] shrink-0 truncate font-mono text-[10px] font-semibold uppercase tracking-[0.16em]"
                   style={{ color: accentColor }}
                 >
-                  {quickThoughtLabel}
+                  {effectiveQuickThoughtLabel}
                 </span>
                 <button
                   type="button"
@@ -3156,6 +3460,8 @@ export const CanvasTerminal: React.FC<CanvasTerminalProps> = ({
                   data-testid="dismiss-agent-notification"
                   onClick={() => {
                     workflowThought?.onDismiss?.();
+                    if (hasCredentialPrompt) scoutActivityStore.dismissCredentialRequest();
+                    if (showAwarenessCard) lsaiAwarenessStore.dismiss();
                     if (thoughtKey) setDismissedThoughtKey(thoughtKey);
                     setHoverReveal(null);
                     clearQuickThoughtHideTimer();
@@ -3169,6 +3475,42 @@ export const CanvasTerminal: React.FC<CanvasTerminalProps> = ({
               </div>
 
               <div className="px-3 pb-3">
+                {awarenessCardRender && awarenessObservation && (
+                  <LsaiAwarenessCard
+                    observation={awarenessObservation}
+                    visibleOffers={awarenessState.visibleOffers}
+                    onOffer={offer => lsaiAwarenessStore.engageOffer(offer.id)}
+                    onIntent={intent => lsaiAwarenessStore.submitIntent(intent)}
+                    onMute={() => lsaiAwarenessStore.mute()}
+                    onOpenConversation={() => {
+                      lsaiAwarenessStore.open();
+                      openAgentConversation(true);
+                    }}
+                  />
+                )}
+                {activeAgent && isMarkupAgent(activeAgent) && hasUnsentMarkup && (
+                  <div
+                    data-testid="markup-quick-thought-attention"
+                    className="mb-2 flex items-center gap-2 rounded-md border border-cyan-300/25 bg-cyan-300/[0.06] px-2 py-1.5"
+                  >
+                    <span aria-hidden="true" className="shrink-0 text-[11px] leading-none text-cyan-200">✎</span>
+                    <span className="min-w-0 flex-1 text-[10.5px] leading-snug text-white/75">
+                      {markupPenSnapshot.strokes.length} markup stroke{markupPenSnapshot.strokes.length === 1 ? '' : 's'} on the plan — the tools sit left of the Timeline.
+                    </span>
+                    <button
+                      type="button"
+                      data-no-drag
+                      data-testid="markup-quick-thought-open"
+                      onClick={() => {
+                        markupPenStore.openDock();
+                        focusAgentCommandLine();
+                      }}
+                      className="shrink-0 rounded border border-cyan-300/35 bg-cyan-400/10 px-1.5 py-0.5 text-[9px] font-semibold text-cyan-100 transition-colors hover:bg-cyan-400/20"
+                    >
+                      Open
+                    </button>
+                  </div>
+                )}
                 {!hasWorkflowThoughtNotice && quickThoughtFileDrop.enabled && (
                   <div
                     data-testid="quick-thought-drop-hint"
@@ -3192,7 +3534,7 @@ export const CanvasTerminal: React.FC<CanvasTerminalProps> = ({
                 {hasWorkflowThoughtNotice && workflowThought && (
                   <WorkflowQuickThought notice={workflowThought} />
                 )}
-                {!hasWorkflowThoughtNotice && (
+                {!hasWorkflowThoughtNotice && !showAwarenessCard && (
                 <div
                   ref={thoughtTextRef}
                   data-testid="agent-thought-text"
@@ -3208,9 +3550,11 @@ export const CanvasTerminal: React.FC<CanvasTerminalProps> = ({
                 </div>
                 )}
 
-                {!hasWorkflowThoughtNotice && hasAgentThoughtContent && <ScoutQuickThought />}
+                <ScoutCredentialQuickThought onContinue={onSendMessage} />
 
-                {!hasWorkflowThoughtNotice && lastMessage && hasAgentThoughtContent && (
+                {!hasWorkflowThoughtNotice && hasAgentThoughtContent && !showAwarenessCard && <ScoutQuickThought />}
+
+                {!hasWorkflowThoughtNotice && lastMessage && hasAgentThoughtContent && !showAwarenessCard && (
                   <>
                   <A2UIQuickThoughtSurface
                     breakdown={quickThoughtBreakdown}
@@ -3327,6 +3671,12 @@ export const CanvasTerminal: React.FC<CanvasTerminalProps> = ({
                 className="h-10 w-10 transition-transform duration-200 group-hover:scale-105"
                 style={{ color: accentColor }}
               />
+              {awarenessBadgeRender && (
+                <span
+                  aria-hidden="true"
+                  className="pointer-events-none absolute -right-1 -top-1 h-2 w-2 rounded-full bg-cyan-300 shadow-[0_0_8px_rgba(103,232,249,0.9)]"
+                />
+              )}
             </span>
           </button>
         </div>
@@ -3421,7 +3771,10 @@ export const CanvasTerminal: React.FC<CanvasTerminalProps> = ({
               data-no-drag
               type="text"
               value={agentInputText}
-              onChange={e => setAgentInputText(e.target.value)}
+              onChange={e => {
+                setAgentInputText(e.target.value);
+                markupPenStore.setNote(e.target.value);
+              }}
               onKeyDown={handleKeyDownAgentInput}
               placeholder={`Ask ${agentLabel} anything...`}
               className="min-w-0 flex-1 bg-transparent text-white placeholder-white/35 outline-none text-xs selection:bg-white/20"
@@ -3441,17 +3794,35 @@ export const CanvasTerminal: React.FC<CanvasTerminalProps> = ({
               <button
                 type="submit"
                 data-no-drag
-                disabled={!agentInputText.trim()}
-                className="flex h-5 w-5 shrink-0 items-center justify-center rounded border transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
-                style={{ backgroundColor: 'rgba(255,255,255,0.10)', borderColor: 'rgba(255,255,255,0.30)', color: '#fff' }}
-                title="Send to Agent"
+                disabled={!agentInputText.trim() && markupPenSnapshot.strokes.length === 0}
+                className="black-hole-btn black-hole-btn--neutral black-hole-btn--static flex h-6 shrink-0 items-center justify-center rounded-md px-2 text-[9.5px] font-semibold text-white transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
+                title={markupPenSnapshot.strokes.length > 0
+                  ? (activeAgent === AgentType.CIVIL_DRAFTER ? 'Refine with this markup' : 'Send markup to agent')
+                  : 'Send to Agent'}
+                aria-label={markupPenSnapshot.strokes.length > 0
+                  ? (activeAgent === AgentType.CIVIL_DRAFTER ? 'Refine with this markup' : 'Send markup to agent')
+                  : 'Send to Agent'}
               >
-                <SendIcon className="h-3 w-3" />
+                {markupPenSnapshot.strokes.length > 0 ? (
+                  <>
+                    {activeAgent === AgentType.CIVIL_DRAFTER ? 'Refine' : 'Send'}
+                    <SendIcon className="ml-1 h-3 w-3" />
+                  </>
+                ) : (
+                  <SendIcon className="h-3 w-3" />
+                )}
               </button>
             )}
           </form>
-        </div>,
+                </div>,
         document.body
+      )}
+
+      {activeAgent && (
+        <MarkupPenDock
+          agent={activeAgent}
+          hasDrawableContent={markupHasDrawableContent}
+        />
       )}
     </div>
   );

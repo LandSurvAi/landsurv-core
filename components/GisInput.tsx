@@ -26,10 +26,18 @@ import {
   type GeoJSONFeatureCollection,
 } from '../utils/arcgisServerClient.ts';
 import { ARCGIS_DATA_CATALOG, MAPPING_SUPPORT_LIST_URL } from '../constants/arcgisDataSources.ts';
+import { STATE_GIS_DIRECTORY } from '../constants/stateGisDirectory.ts';
+import {
+  UNIVERSAL_GIS_FILE_ACCEPT,
+  ingestUniversalGisFile,
+  isSupportedUniversalGisFileName,
+} from '../services/universalGisFileIngest.ts';
+import { fetchWfsCapabilities, isLikelyWfsUrl, queryWfsFeaturesGeoJson } from '../utils/wfsClient.ts';
 import type { InclusionBoundary } from '../types.ts';
 
 interface GisInputProps {
   onGisUploaded: (content: string, fileName: string, source?: 'file' | 'url') => void;
+  onUniversalGisFileDropped?: (file: File) => Promise<void> | void;
   onGoBack: () => void;
   backButtonTitle?: string;
   /** Named inclusion boundaries drawn on the canvas (project CRS). */
@@ -68,6 +76,7 @@ function suggestFileName(sourceUrl: string): string {
 
 const GisInput: React.FC<GisInputProps> = ({
   onGisUploaded,
+  onUniversalGisFileDropped,
   onGoBack,
   backButtonTitle = 'Go to Home Screen',
   inclusionBoundaries = [],
@@ -104,23 +113,39 @@ const GisInput: React.FC<GisInputProps> = ({
     addNotification({ kind: 'gis-input', severity: 'error', title: 'GIS Agent', message });
   }, [addNotification]);
 
-  // ── GeoJSON file upload ──────────────────────────────────────────────────
+  // ── Universal GIS file upload (.geojson, .json, .zip/.shp, .kml/.kmz, .gpx, .tif/.tiff) ──
 
-  const handleFile = useCallback((file: File) => {
-    const validExtensions = ['.geojson', '.json'];
+  const handleFile = useCallback(async (file: File) => {
+    if (!file) return;
     const lowerCaseName = file.name.toLowerCase();
+    const isPlainJson = lowerCaseName.endsWith('.geojson');
 
-    if (file && (validExtensions.some(ext => lowerCaseName.endsWith(ext)) || file.type === 'application/json')) {
-      const reader = new FileReader();
-      reader.onload = (e) => {
-        const content = e.target?.result as string;
-        onGisUploaded(content, file.name, 'file');
-      };
-      reader.readAsText(file);
-    } else {
-      notifyError('Please upload a valid .geojson or .json file.');
+    if (!isSupportedUniversalGisFileName(file.name) && file.type !== 'application/json') {
+      notifyError('Supported GIS formats: .zip (Shapefile), .shp, .geojson, .json (Esri/GeoJSON), .kml, .kmz, .gpx, .tif / .tiff (GeoTIFF DEM or Ortho).');
+      return;
     }
-  }, [notifyError, onGisUploaded]);
+
+    if (!isPlainJson && onUniversalGisFileDropped) {
+      try {
+        await onUniversalGisFileDropped(file);
+        return;
+      } catch (err) {
+        notifyError(`Failed to import "${file.name}": ${err instanceof Error ? err.message : String(err)}`);
+        return;
+      }
+    }
+
+    try {
+      const outcome = await ingestUniversalGisFile(file, { preferContoursWhenApplicable: false });
+      if (outcome.kind === 'geojson-vector') {
+        onGisUploaded(outcome.geoJsonText, outcome.fileName, 'file');
+      } else {
+        notifyError(`"${file.name}" is a raster GeoTIFF — drop it on the workspace with a project EPSG set to extract contours or place as an underlay.`);
+      }
+    } catch (err) {
+      notifyError(`Could not parse "${file.name}": ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }, [notifyError, onGisUploaded, onUniversalGisFileDropped]);
 
   // ── ArcGIS loading ───────────────────────────────────────────────────────
 
@@ -256,6 +281,35 @@ const GisInput: React.FC<GisInputProps> = ({
    */
   const handleFetchFromUrl = useCallback(async (input: string) => {
     if (!input) return;
+
+    // Support OGC WFS endpoints published by university/state clearinghouses
+    if (isLikelyWfsUrl(input)) {
+      setIsLoadingUrl(true);
+      try {
+        const u = new URL(input);
+        const explicitType = u.searchParams.get('typeNames') || u.searchParams.get('typeName');
+        let targetType = explicitType ?? '';
+        let version = u.searchParams.get('version') || '2.0.0';
+        if (!targetType) {
+          const caps = await fetchWfsCapabilities(input);
+          version = caps.version;
+          if (caps.featureTypes.length === 0) {
+            throw new Error('WFS server returned 0 feature types in GetCapabilities.');
+          }
+          targetType = caps.featureTypes[0].name;
+        }
+        const bbox = getInclusionBboxWgs84?.(aoiBoundaryId || null) ?? undefined;
+        const wfsGeoJson = await queryWfsFeaturesGeoJson(input, targetType, { bboxWgs84: bbox, version });
+        setUrl(input);
+        presentFeatures(wfsGeoJson as unknown as GeoJSONFeatureCollection);
+      } catch (err) {
+        notifyError(`Failed to load WFS service: ${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        setIsLoadingUrl(false);
+      }
+      return;
+    }
+
     const { kind, cleanUrl } = classifyArcGisUrl(input);
 
     if (kind === 'query') {
@@ -773,21 +827,21 @@ const GisInput: React.FC<GisInputProps> = ({
   const renderUploadView = () => (
     <>
       <p className="mb-6 max-w-xl text-[12.5px] leading-relaxed text-slate-300/85">
-        Upload a GeoJSON file, or connect to any public ArcGIS server — paste a server root to browse its folders and layers, or a layer URL to load it directly.
+        Upload a <strong>Zipped Shapefile (.zip)</strong>, <strong>GeoJSON</strong>, <strong>GeoTIFF (.tif DEM or Ortho)</strong>, <strong>KML / KMZ</strong>, <strong>GPX</strong>, or <strong>Esri JSON</strong>, or connect to any public ArcGIS REST or OGC WFS server across all 50 states + DC.
       </p>
       <UploadDropzone
         id="gis-file-input"
-        accept=".geojson,.json,application/json"
+        accept={UNIVERSAL_GIS_FILE_ACCEPT}
         onFiles={(selected) => {
           const file = selected?.[0];
-          if (file) handleFile(file);
+          if (file) void handleFile(file);
         }}
         onDrop={handleDrop}
         onDragEnter={handleDragEnter}
         onDragLeave={handleDragLeave}
         isDragging={isDragging}
-        title="Drop your GeoJSON file here"
-        hint="or click to browse"
+        title="Drop Shapefile (.zip), GeoJSON, GeoTIFF (.tif), KML/KMZ, or GPX"
+        hint="Automatically reprojects .prj CRS & extracts LiDAR DEM / vector contours"
       />
 
       <div className="my-5 flex w-full items-center gap-3">
@@ -806,8 +860,17 @@ const GisInput: React.FC<GisInputProps> = ({
                         <option key={source.url} value={source.url} title={source.description}>{source.name}</option>
                       ))}
                     </optgroup>
-                  ))}
-              </select>
+                  ))}                  <optgroup label="State GIS Clearinghouse REST Servers (50 States + DC)">
+                    {STATE_GIS_DIRECTORY.flatMap(portal =>
+                      portal.secondaryPortals
+                        .filter(sp => sp.architecture === 'arcgis-rest' && /\/rest\/services/i.test(sp.url))
+                        .map(sp => (
+                          <option key={`${portal.abbr}-${sp.url}`} value={sp.url}>
+                            {portal.abbr} — {sp.name}
+                          </option>
+                        )),
+                    )}
+                  </optgroup>              </select>
           </div>
           <form onSubmit={(e) => { e.preventDefault(); handleFetchFromUrl(url); }} className="flex gap-2">
             <input type="url" value={url} onChange={(e) => setUrl(e.target.value)} placeholder="…or paste any ArcGIS server, service, layer, or query URL" className="flex-grow rounded-lg border border-white/[0.12] bg-white/[0.04] px-3 py-2.5 text-[12px] text-slate-200 placeholder:text-slate-500 focus:border-[color:var(--up-accent)] focus:outline-none"/>

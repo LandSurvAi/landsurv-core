@@ -94,6 +94,14 @@ export class PointAgent {
     this.reservationCounter = maxId;
   }
 
+  /** Reset all per-session numbering state and reservations. */
+  public reset() {
+    this.reservations.clear();
+    this.reservationCounter = 0;
+    this.availablePoints = [];
+    this.labelingSettings = { style: 'numeric', prefix: '', nextNumber: 1 };
+  }
+
   /** Register the React-side bridge for the `update_point_list` skill. Called
    *  once from App.tsx on mount. */
   public registerPointListBridge(fn: (req: PointListUpdateRequest) => { listId: string }) {

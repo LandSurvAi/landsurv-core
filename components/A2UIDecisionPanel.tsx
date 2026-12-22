@@ -24,6 +24,30 @@ interface A2UIDecisionRow {
   costUsd: number | null;
 }
 
+interface A2UIDecisionProbe {
+  ok: boolean;
+  outcome: string;
+  httpStatus: number | null;
+  latencyMs: number;
+  decisionSurface: string | null;
+  confidence: number | null;
+  errorDetail: string | null;
+}
+
+interface A2UIDecisionRuntimeStatus {
+  envEnabled: boolean;
+  keySource: 'DECISIONS_API_KEY' | 'GOOGLE_API_KEY' | 'none';
+  sampleRate: number;
+  monthlyCapUsd: number;
+  timeoutMs: number;
+  debugEnabled: boolean;
+  catalogVersion: string;
+  catalogSize: number;
+  spentUsd: number;
+  postgresTelemetryAvailable: boolean;
+  probe?: A2UIDecisionProbe | null;
+}
+
 interface A2UIDecisionPanelProps {
   apiBase: string;
   token: string;
@@ -42,6 +66,9 @@ function percent(value: number): string {
 export function A2UIDecisionPanel({ apiBase, token }: A2UIDecisionPanelProps) {
   const [summary, setSummary] = useState<A2UIDecisionSummary | null>(null);
   const [rows, setRows] = useState<A2UIDecisionRow[]>([]);
+  const [runtimeStatus, setRuntimeStatus] = useState<A2UIDecisionRuntimeStatus | null>(null);
+  const [probeResult, setProbeResult] = useState<A2UIDecisionProbe | null>(null);
+  const [probing, setProbing] = useState(false);
   const [settings, setSettings] = useState<Record<string, unknown>>({});
   const [version, setVersion] = useState(0);
   const [flagOn, setFlagOn] = useState(false);
@@ -59,13 +86,16 @@ export function A2UIDecisionPanel({ apiBase, token }: A2UIDecisionPanelProps) {
     setLoading(true);
     setError(null);
     try {
-      const [decisionsRes, settingsRes] = await Promise.all([
+      const [decisionsRes, settingsRes, statusRes] = await Promise.all([
         fetch(`${apiBase}/api/devops/a2ui-decisions?days=14&limit=50`, {
           headers: { Authorization: `Bearer ${token}` },
         }),
         fetch(`${apiBase}/api/devops/global-settings`, {
           headers: { Authorization: `Bearer ${token}` },
         }),
+        fetch(`${apiBase}/api/devops/a2ui-decisions/status`, {
+          headers: { Authorization: `Bearer ${token}` },
+        }).catch(() => null),
       ]);
 
       if (!decisionsRes.ok) throw new Error(`Decisions request failed (HTTP ${decisionsRes.status})`);
@@ -73,6 +103,13 @@ export function A2UIDecisionPanel({ apiBase, token }: A2UIDecisionPanelProps) {
       setSummary(decisionsBody.summary ?? null);
       setRows(Array.isArray(decisionsBody.rows) ? decisionsBody.rows : []);
       setDegraded(Boolean(decisionsBody.degraded));
+
+      if (statusRes && statusRes.ok) {
+        const statusBody = await statusRes.json().catch(() => null);
+        if (statusBody && typeof statusBody === 'object') {
+          setRuntimeStatus(statusBody as A2UIDecisionRuntimeStatus);
+        }
+      }
 
       if (settingsRes.ok) {
         const settingsBody = await settingsRes.json();
@@ -93,6 +130,25 @@ export function A2UIDecisionPanel({ apiBase, token }: A2UIDecisionPanelProps) {
   useEffect(() => {
     void load();
   }, [load]);
+
+  const runProbe = useCallback(async () => {
+    if (!token || probing) return;
+    setProbing(true);
+    setError(null);
+    try {
+      const res = await fetch(`${apiBase}/api/devops/a2ui-decisions/status?probe=true`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) throw new Error(`Probe failed (HTTP ${res.status})`);
+      const body = (await res.json()) as A2UIDecisionRuntimeStatus;
+      setRuntimeStatus(body);
+      setProbeResult(body.probe ?? null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to probe Decision 1 API');
+    } finally {
+      setProbing(false);
+    }
+  }, [apiBase, probing, token]);
 
   const toggleShadow = useCallback(async () => {
     if (!token || saving) return;
@@ -137,13 +193,21 @@ export function A2UIDecisionPanel({ apiBase, token }: A2UIDecisionPanelProps) {
             and a Decisions API key.
           </p>
         </div>
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3">
           <div className="text-right text-xs text-slate-400">
             <div>Shadow flag</div>
             <div className={flagOn ? 'text-emerald-300' : 'text-slate-500'}>
               {loading ? 'Loading…' : flagOn ? 'Enabled' : 'Disabled'}
             </div>
           </div>
+          <button
+            type="button"
+            onClick={() => void runProbe()}
+            disabled={loading || probing || !token}
+            className="rounded-md border border-cyan-500/50 bg-cyan-600/20 px-3 py-2 text-sm font-semibold text-cyan-200 transition-colors hover:bg-cyan-600/35 disabled:opacity-60"
+          >
+            {probing ? 'Testing…' : 'Test Decision 1 connection'}
+          </button>
           <button
             type="button"
             onClick={() => void toggleShadow()}
@@ -156,6 +220,45 @@ export function A2UIDecisionPanel({ apiBase, token }: A2UIDecisionPanelProps) {
           </button>
         </div>
       </div>
+
+      {runtimeStatus && (
+        <div className="mb-4 flex flex-wrap items-center gap-2 rounded-md border border-slate-700 bg-slate-800/50 px-3 py-2 text-xs text-slate-300">
+          <span className={runtimeStatus.envEnabled ? 'text-emerald-300' : 'text-amber-300'}>
+            Backend env: <strong>{runtimeStatus.envEnabled ? 'ENABLED' : 'DISABLED'}</strong>
+          </span>
+          <span className="text-slate-600">·</span>
+          <span className={runtimeStatus.keySource !== 'none' ? 'text-emerald-300' : 'text-rose-300'}>
+            Key: <strong>{runtimeStatus.keySource}</strong>
+          </span>
+          <span className="text-slate-600">·</span>
+          <span>Sample: <strong>{percent(runtimeStatus.sampleRate)}</strong></span>
+          <span className="text-slate-600">·</span>
+          <span>Cap: <strong>{money(runtimeStatus.spentUsd)} / {money(runtimeStatus.monthlyCapUsd)}</strong></span>
+          <span className="text-slate-600">·</span>
+          <span>Debug inspector: <strong>{runtimeStatus.debugEnabled ? 'ON' : 'OFF'}</strong></span>
+          <span className="text-slate-600">·</span>
+          <span className={runtimeStatus.postgresTelemetryAvailable ? 'text-emerald-300' : 'text-amber-300'}>
+            Telemetry DB: <strong>{runtimeStatus.postgresTelemetryAvailable ? 'OK' : 'Unavailable'}</strong>
+          </span>
+        </div>
+      )}
+
+      {probeResult && (
+        <div
+          className={`mb-4 rounded-md border px-3 py-2 text-xs ${
+            probeResult.ok
+              ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200'
+              : 'border-rose-500/40 bg-rose-500/10 text-rose-200'
+          }`}
+        >
+          <strong>Decision 1 probe {probeResult.ok ? 'PASSED' : 'FAILED'}</strong> — outcome:{' '}
+          <code className="font-mono">{probeResult.outcome}</code>
+          {probeResult.httpStatus != null ? ` (HTTP ${probeResult.httpStatus})` : ''} · {probeResult.latencyMs} ms
+          {probeResult.decisionSurface ? ` · surface: ${probeResult.decisionSurface}` : ''}
+          {probeResult.confidence != null ? ` (${percent(probeResult.confidence)})` : ''}
+          {probeResult.errorDetail ? ` — ${probeResult.errorDetail}` : ''}
+        </div>
+      )}
 
       {error && (
         <div className="mb-4 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm text-amber-200">

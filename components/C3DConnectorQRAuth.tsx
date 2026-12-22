@@ -1,6 +1,6 @@
 import React, { useState, useCallback, useEffect } from 'react';
 import { X, QrCode, Copy, Check, AlertCircle, Loader } from 'lucide-react';
-import QRCode from 'qrcode.react';
+import QRCode from 'react-qr-code';
 import { useAppState } from '../contexts/AppStateContext.tsx';
 
 interface QRAuthProps {
@@ -205,7 +205,6 @@ export const C3DConnectorQRAuth: React.FC<QRAuthProps> = ({ onClose, onAuthSucce
                     value={qrCodeURL}
                     size={256}
                     level="H"
-                    includeMargin={true}
                     className="w-full h-auto max-w-xs"
                   />
                 </div>

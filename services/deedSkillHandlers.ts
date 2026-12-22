@@ -10,6 +10,7 @@ import { useEffect, useRef, type Dispatch, type SetStateAction } from 'react';
 import { interAgentComm, type AgentMessage, type AgentResponse } from './InterAgentCommunication';
 import { AgentType } from '../types';
 import { findBoundaryFileForTract } from '../utils/boundaryTractFiles.ts';
+import { readableTractDescription } from '../utils/boundaryDescriptions.ts';
 import type {
   BoundaryFile,
   BoundaryFileCall,
@@ -229,6 +230,7 @@ function descriptionRow(
     grantor: tract.grantor,
     grantee: tract.grantee,
     reason: tract.reason,
+    description: readableTractDescription(tract),
     snippet: includeSnippet ? tract.snippet : undefined,
     status: state,
     needsSource: state === 'pending' && Boolean(tract.reason),
@@ -328,6 +330,7 @@ export function registerDeedSkillHandlers(getOpts: () => DeedSkillHandlersOpts):
           tractName: tract.tractName,
           sourcePage: tract.sourcePage,
           acreage: tract.acreage,
+          description: readableTractDescription(tract),
         })),
       });
     }),

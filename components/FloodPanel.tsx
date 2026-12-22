@@ -110,8 +110,8 @@ export const FloodPanel: React.FC<FloodPanelProps> = ({
   const [description, setDescription] = useState('');
   /** Asked up-front so the agent can bring BFE lines in the same pass. */
   const [includeBfe, setIncludeBfe] = useState(true);
-  /** Full NFHL stack is the default: one fetch should produce the whole FEMA map. */
-  const [includeAllLayers, setIncludeAllLayers] = useState(true);
+  /** Reference layers are opt-in: the default fetch is flood zones + BFEs. */
+  const [includeAllLayers, setIncludeAllLayers] = useState(false);
   const [showReport, setShowReport] = useState(false);
   const [copied, setCopied] = useState(false);
 
@@ -283,9 +283,9 @@ export const FloodPanel: React.FC<FloodPanelProps> = ({
             className="mt-0.5 h-3.5 w-3.5 accent-cyan-400"
           />
           <span>
-            <span className="font-semibold text-cyan-200">Complete NFHL map stack</span>
+            <span className="font-semibold text-cyan-200">Additional FEMA reference layers</span>
             <span className="block text-[10px] text-gray-500">
-              FIRM panels, cross-sections, political jurisdictions, LOMRs/LOMAs, water, levees, structures, and every other FEMA NFHL map layer.
+              Optional cross-sections, political jurisdictions, LOMRs/LOMAs, water, levees, structures, and the rest of the NFHL map stack. Off by default so only flood zones and BFEs plot; turn on for the full FEMA map.
             </span>
           </span>
         </label>
@@ -541,7 +541,7 @@ export const FloodPanel: React.FC<FloodPanelProps> = ({
         <code className="text-blue-300">FEMA-BFE</code>, and every other FEMA layer uses its own{' '}
         <code className="text-cyan-300">FEMA-NFHL-*</code> layer so the entire map can be styled or hidden independently.
         <br />
-        FIRM panel and base-index attributes stay in the inventory, but their rectangular panel outlines are not plotted over the flood map.
+        Flood zones and BFEs are plotted by default; the rest of the NFHL reference stack is opt-in above. FIRM panel, base-index, and availability attributes stay in the inventory, but their rectangular tile outlines are never plotted over the flood map.
       </p>
     </div>
   );

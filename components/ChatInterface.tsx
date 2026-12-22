@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect, useCallback } from 'react';
+import React, { useState, useRef, useEffect, useCallback, useSyncExternalStore } from 'react';
 import { type ChatMessage, MessageRole, AgentType, useAgent, useUI } from '../types.ts';
 import { useUIState } from '../contexts/UIStateContext.tsx';
 import { SendIcon, BrainCircuitIcon, StopIcon, LsvzIcon, DxfAnalyzerIcon, LightbulbIcon, CourthouseIcon, RoadIcon, PlumbBobIcon, DocumentDuplicateIcon, ChevronDownIcon, ChevronUpIcon, FolderIcon, DocumentTextIcon, CrosshairsIcon, CameraIcon, ArrowUpTrayIcon, ChevronDoubleRightIcon, GisAgentIcon, SparklesIcon } from './icons.tsx';
@@ -9,6 +9,9 @@ import { formatRelayTag } from '../services/conversationIdentity.ts';
 import { sanitizeZoningAnswer } from '../utils/zoningRender.ts';
 import { formatChatHtml } from '../utils/chatHtml.ts';
 import { A2UISurface } from './A2UISurface.tsx';
+import { LsaiAwarenessCard } from './LsaiAwarenessCard.tsx';
+import { lsaiAwarenessStore, recordAwarenessMetric, requestAwarenessIntent } from '../services/lsaiAwareness.ts';
+import { MARKUP_TARGET_LABELS } from '../utils/markupPen.ts';
 
 interface ChatInterfaceProps {
   messages: ChatMessage[];
@@ -33,7 +36,8 @@ interface ChatInterfaceProps {
 const MODEL_LABELS: Record<string, string> = {
     'gemini-3.7-flash': 'Gemini 3.7 Flash',
     'gemini-3.8-flash': 'Gemini 3.8 Flash',
-    'gemini-4-hydrogen': 'Gemini 4 Hydrogen',
+    'gemini-4-neon': 'Gemini 4 Neon',
+    'gemini-helium': 'Gemini Helium',
     'gemini-4-carbon': 'Gemini 4 Carbon',
     'gemini-4-argon': 'Gemini 4 Argon',
     'gemini-3.5-flash-lite': 'Gemini 3.5 Flash Lite',
@@ -102,6 +106,11 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({
   const { activeAgent } = useAgent();
   const { toggleChatPanel } = useUI();
   const { isToolsDrawerOpen, setIsToolsDrawerOpen } = useUIState();
+  const awarenessStore = useSyncExternalStore(
+    lsaiAwarenessStore.subscribe,
+    lsaiAwarenessStore.getSnapshot,
+    lsaiAwarenessStore.getSnapshot,
+  );
 
   const handleSend = () => {
     if (input.trim()) {
@@ -376,6 +385,28 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({
                     <span>{formatModelDisplay(msg.model || currentModelName)}</span>
                 </div>
               )}
+              {msg.markupAttachment && (
+                <figure className="mb-2 overflow-hidden rounded-md border border-white/15 bg-white/[0.03]" data-testid="markup-attachment-card">
+                  {msg.markupAttachment.thumbnailDataUrl && (
+                    <img
+                      src={msg.markupAttachment.thumbnailDataUrl}
+                      alt={`Markup with ${msg.markupAttachment.strokeCount} stroke${msg.markupAttachment.strokeCount === 1 ? '' : 's'}`}
+                      className="h-24 w-full object-cover"
+                    />
+                  )}
+                  <figcaption className="flex flex-wrap items-center gap-1.5 px-2 py-1">
+                    <span className="text-[10px] font-semibold text-white/85">
+                      Markup · {msg.markupAttachment.strokeCount} stroke{msg.markupAttachment.strokeCount === 1 ? '' : 's'}
+                    </span>
+                    <span className="text-[9px] text-white/50">
+                      {msg.markupAttachment.bySemantic.change} change · {msg.markupAttachment.bySemantic.add} add · {msg.markupAttachment.bySemantic.verify} verify
+                    </span>
+                    <span className="ml-auto rounded-full border border-white/20 px-1.5 py-[1px] text-[8px] font-semibold uppercase tracking-[0.08em] text-white/60">
+                      {MARKUP_TARGET_LABELS[msg.markupAttachment.target]}
+                    </span>
+                  </figcaption>
+                </figure>
+              )}
               {msg.thinking && (
                 <div className="mb-2">
                     <button onClick={() => onToggleExpand(index)} className="flex items-center gap-1 text-xs text-gray-400 font-semibold mb-1">
@@ -385,6 +416,32 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({
                     {msg.isExpanded && <p className="text-xs text-gray-400 border-l-2 border-gray-500 pl-2" dangerouslySetInnerHTML={{ __html: formatChatHtml(msg.thinking) }} />}
                 </div>
               )}
+              {msg.lsaiAwareness ? (
+                <LsaiAwarenessCard
+                  mode="inline"
+                  visibleOffers={awarenessStore.visibleOffers}
+                  observation={{
+                    eventId: msg.lsaiAwareness.eventId,
+                    kind: msg.lsaiAwareness.kind,
+                    text: msg.text || msg.result || '',
+                    why: msg.lsaiAwareness.why,
+                    facts: msg.lsaiAwareness.facts,
+                    offers: msg.lsaiAwareness.offers ?? [],
+                    createdAt: msg.lsaiAwareness.createdAt,
+                    presentation: 'inline',
+                  }}
+                  onOffer={offer => {
+                    if (msg.lsaiAwareness) recordAwarenessMetric(msg.lsaiAwareness.kind, 'accepted');
+                    onSendMessage(offer.prompt);
+                  }}
+                  onIntent={intent => {
+                    if (msg.lsaiAwareness) recordAwarenessMetric(msg.lsaiAwareness.kind, 'accepted');
+                    requestAwarenessIntent(intent);
+                    onSendMessage(intent);
+                  }}
+                  onMute={() => lsaiAwarenessStore.mute()}
+                />
+              ) : (
               <div
                 dir="auto"
                 className="text-[13px] leading-relaxed break-words [overflow-wrap:anywhere] [&>*]:max-w-full [&_pre]:max-w-full [&_pre]:overflow-x-auto [&_pre]:whitespace-pre-wrap [&_code]:break-words [&_table]:block [&_table]:max-w-full [&_table]:overflow-x-auto"
@@ -402,6 +459,7 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({
                 return formatChatHtml(raw);
               })() }}
               />
+              )}
 
               {/* A2UI Interactive Surface (uploads, intake, and data explorers) */}
               {msg.a2ui && msg.a2ui.kind !== 'intake-prompt' && !msg.a2ui.quickThoughtOnly && (

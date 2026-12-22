@@ -74,7 +74,7 @@ export const parseGeoJsonFile = (content: string): GisFeature[] => {
       return geojson.features.map((feature: any, index: number): GisFeature => ({
         id: feature.properties?.id || `feature_${index}`,
         name: feature.properties?.name || feature.id || `Feature ${index}`,
-        type: feature.geometry?.type || 'Unknown',
+        type: (feature.geometry?.type || 'Unknown') as GisFeature['type'],
         properties: feature.properties || {},
         geometry: feature.geometry,
       }));
@@ -83,7 +83,7 @@ export const parseGeoJsonFile = (content: string): GisFeature[] => {
         {
           id: geojson.properties?.id || 'feature_0',
           name: geojson.properties?.name || geojson.id || 'Feature 0',
-          type: geojson.geometry?.type || 'Unknown',
+          type: (geojson.geometry?.type || 'Unknown') as GisFeature['type'],
           properties: geojson.properties || {},
           geometry: geojson.geometry,
         },

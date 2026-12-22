@@ -7,7 +7,8 @@ import {
   type LegendDrawingLayer,
   type LegendEntry,
 } from '../services/legendStudio.ts';
-import { TOOLBAR_DROPDOWN_PANEL_CLASS, useToolbarDropdown } from './toolbarDropdown.ts';
+import { useToolbarDropdown } from './toolbarDropdown.ts';
+import { ToolbarDropdownPanel } from './ToolbarDropdownPanel.tsx';
 import { LegendQuickActions } from './LegendQuickActions.tsx';
 
 export interface LegendPickerProps {
@@ -33,7 +34,7 @@ export const LegendPicker: React.FC<LegendPickerProps> = ({
   );
   const [search, setSearch] = useState('');
   const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(() => new Set());
-  const { isOpen, open, close, containerRef, triggerRef } = useToolbarDropdown(() => setSearch(''));
+  const { isOpen, open, close, containerRef, panelRef, triggerRef } = useToolbarDropdown(() => setSearch(''));
 
   const filteredEntries = useMemo(() => {
     const needle = search.trim().toUpperCase();
@@ -171,12 +172,13 @@ export const LegendPicker: React.FC<LegendPickerProps> = ({
         )}
       </button>
 
-      {isOpen && (
-        <div
-          className={TOOLBAR_DROPDOWN_PANEL_CLASS}
-          data-testid="legend-picker-panel"
-          aria-label="Legend"
-        >
+      <ToolbarDropdownPanel
+        isOpen={isOpen}
+        anchorRef={containerRef}
+        panelRef={panelRef}
+        testId="legend-picker-panel"
+        ariaLabel="Legend"
+      >
           <div className="flex items-center gap-2 border-b border-white/[0.05] px-2.5 py-2 light-theme:border-gray-200">
             <span aria-hidden="true" className="text-teal-300">
               ▤
@@ -290,8 +292,7 @@ export const LegendPicker: React.FC<LegendPickerProps> = ({
             <span>Open Legend editor</span>
             <span aria-hidden="true">→</span>
           </button>
-        </div>
-      )}
+      </ToolbarDropdownPanel>
     </div>
   );
 };

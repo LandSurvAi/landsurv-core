@@ -37,25 +37,53 @@ import { legendStore } from '../services/legendStudio.ts';
 import { legendToSvgMarkup } from '../utils/legendLayout.ts';
 import { PaperObjectLockButton, PaperResizeHandle } from './PaperObjectChrome.tsx';
 import { clampPaperPosition, paperScaleFromDrag } from '../utils/paperObjects.ts';
-import { Compass, FileDown, Files, Frame, Layers, Lock, Map as MapIcon, Maximize2, Palette, RotateCw, Ruler, Tag, Target, Trash2, Unlock } from 'lucide-react';
+import { Compass, FileDown, Files, Frame, Layers, Lock, Map as MapIcon, Maximize2, Palette, RotateCw, Ruler, Sparkles, Tag, Target, Trash2, Unlock } from 'lucide-react';
 import jsPDF from 'jspdf';
 import { parseDxfForSymbol } from '../utils/dxfParser.ts';
 import { parseBearingToRadians } from '../utils/cogo.ts';
 import { boundaryReadingAngle, isBoundaryAnnotationLine } from '../utils/boundaryAnnotations.ts';
 import proj4 from 'proj4';
+import { initProjections, projectionProj4Key } from '../utils/projections.ts';
 import { useAppState, useErrorReporter } from '../contexts/AppStateContext';
 import { useCanvasState } from '../contexts/CanvasStateContext';
 import { getStaticMap, clearStaticMapsCache } from '../services/staticMapsService';
 import { WebGpuBasemap, isWebGpuEnabled, WEBGPU_PREF_EVENT } from '../utils/webgpuBasemap';
 import { clearMapCache, decodeImageCached } from '../utils/mapTileCache';
+import { SheetLocationMap } from './SheetLocationMap.tsx';
+import {
+    DEFAULT_LOCATION_MAP,
+    LOCATION_MAP_SCALES,
+    LOCATION_MAP_SLOT_ID,
+    buildLocationMapSvgMarkup,
+    collectLocationMapParcel,
+    findLocationMapSlot,
+    fitLocationMapInSlot,
+    locationMapExtent,
+    locationMapImageKey,
+    loadLocationMapImage,
+    peekLocationMapExtent,
+    peekLocationMapImage,
+    resolveLocationMapBox,
+    titleblockBoxOnSheet,
+    type PaperBoxInches,
+    type SheetLocationMapSettings,
+} from '../utils/locationMap.ts';
+import { generateDraftedLocationMap } from '../services/locationMapAiService.ts';
 import type { SheetViewCommand, SheetViewSnapshot } from '../services/sheetViewProtocol.ts';
 import { screenDragToSheetPanDelta } from '../utils/sheetViewPan.ts';
+import {
+    appendCalcNotesBody,
+    isSoilLimitationsNotesBlock,
+    sheetNotesBlockText,
+    type SheetNotesBlock,
+} from '../utils/sheetNotes.ts';
 import {
     TitleblockEditor,
     TitleblockRenderer,
     titleblockToSvgMarkup,
     DEFAULT_TITLEBLOCK_LAYOUT,
     createDefaultVerticalTitleblockLayout,
+    ensureLocationMapSlot,
     type TitleblockLayout,
     type TitleblockContext,
     type TitleblockImageElement,
@@ -91,6 +119,24 @@ const SHEET_PRESETS: SheetSize[] = [
 ];
 
 const ENGINEER_SCALES = [10, 20, 30, 40, 50, 60, 80, 100, 200, 400, 500, 1000, 2000];
+
+/** Solid titleblock artwork boxes, translated into sheet inches. */
+function titleblockOccupiedBoxes(layout: TitleblockLayout, sheetWIn: number, sheetHIn: number): PaperBoxInches[] {
+    const tb = titleblockBoxOnSheet(sheetWIn, sheetHIn, layout.widthIn, layout.heightIn);
+    return layout.elements.flatMap(el => {
+        // The reserved map slot is the map's own home, not blocking artwork.
+        if (el.id === LOCATION_MAP_SLOT_ID) return [];
+        if (el.type === 'rect' || el.type === 'image') {
+            return [{ xIn: tb.xIn + el.x, yIn: tb.yIn + el.y, wIn: el.w, hIn: el.h }];
+        }
+        if (el.type === 'text' && el.rotation == null) {
+            const fontIn = el.fontSize / 72;
+            const widthIn = el.width ?? Math.min(layout.widthIn, Math.max(0.4, el.text.length * fontIn * 0.52));
+            return [{ xIn: tb.xIn + el.x, yIn: tb.yIn + Math.max(0, el.y - fontIn), wIn: widthIn, hIn: fontIn * 1.35 }];
+        }
+        return [];
+    }).filter(box => box.wIn > 0 && box.hIn > 0);
+}
 
 /**
  * Given a viewport size (in inches) and data extents (in survey feet), return
@@ -210,16 +256,37 @@ export function detectClusters(points: SurveyPoint[], lines: SurveyLine[]): Enti
     // only offsite controls or distant blunders miles away form separate clusters.
     const CLUSTER_THRESHOLD_FT = 4500;
 
-    const parent = new Array(nodes.length).fill(0).map((_, i) => i);
-    const find = (i: number): number => {
-        if (parent[i] === i) return i;
-        parent[i] = find(parent[i]);
-        return parent[i];
+    // Iterative union-find with union by size. A recursive find() followed
+    // parent chains thousands of links deep on large drawings and threw
+    // "Maximum call stack size exceeded" as soon as Sheet View mounted.
+    const parent = new Int32Array(nodes.length);
+    const treeSize = new Int32Array(nodes.length);
+    for (let i = 0; i < nodes.length; i++) {
+        parent[i] = i;
+        treeSize[i] = 1;
+    }
+    const find = (start: number): number => {
+        let root = start;
+        while (parent[root] !== root) root = parent[root];
+        let cursor = start;
+        while (parent[cursor] !== root) {
+            const next = parent[cursor];
+            parent[cursor] = root;
+            cursor = next;
+        }
+        return root;
     };
     const union = (i: number, j: number) => {
-        const rootI = find(i);
-        const rootJ = find(j);
-        if (rootI !== rootJ) parent[rootI] = rootJ;
+        let rootI = find(i);
+        let rootJ = find(j);
+        if (rootI === rootJ) return;
+        if (treeSize[rootI] < treeSize[rootJ]) {
+            const swap = rootI;
+            rootI = rootJ;
+            rootJ = swap;
+        }
+        parent[rootJ] = rootI;
+        treeSize[rootI] += treeSize[rootJ];
     };
 
     // 1. Line endpoint connectivity (endpoints connected by a line are in the same cluster)
@@ -238,17 +305,83 @@ export function detectClusters(points: SurveyPoint[], lines: SurveyLine[]): Enti
         }
     }
 
-    // 2. Spatial proximity linking between entities within CLUSTER_THRESHOLD_FT
+    // 2. Spatial proximity linking between entities within CLUSTER_THRESHOLD_FT.
+    // Entities are bucketed into grid cells so this pass scales with entity
+    // count instead of comparing every pair — the old O(n²) sweep locked up
+    // the sheet on contour-heavy drawings.
+    const PROXIMITY_CELL_FT = CLUSTER_THRESHOLD_FT / 3; // 1500 ft
+    interface GridCell {
+        first: number;
+        x: number;
+        y: number;
+        minE: number; maxE: number; minN: number; maxN: number;
+    }
+
+    const cells = new Map<string, GridCell>();
+    const oversized: number[] = [];
+    const cellOf = (v: number) => Math.floor(v / PROXIMITY_CELL_FT);
+
     for (let i = 0; i < nodes.length; i++) {
-        for (let j = i + 1; j < nodes.length; j++) {
-            if (find(i) === find(j)) continue;
-            const ni = nodes[i];
-            const nj = nodes[j];
-            const dE = Math.max(0, Math.max(ni.minE, nj.minE) - Math.min(ni.maxE, nj.maxE));
-            const dN = Math.max(0, Math.max(ni.minN, nj.minN) - Math.min(ni.maxN, nj.maxN));
-            if (Math.hypot(dE, dN) <= CLUSTER_THRESHOLD_FT) {
-                union(i, j);
+        const n = nodes[i];
+        // Wide / tall entities are matched directly: inserting them into every
+        // cell they overlap would make the grid as expensive as the old loop.
+        if (n.maxE - n.minE > PROXIMITY_CELL_FT * 2 || n.maxN - n.minN > PROXIMITY_CELL_FT * 2) {
+            oversized.push(i);
+            continue;
+        }
+        const x = cellOf(n.cx);
+        const y = cellOf(n.cy);
+        const key = `${x},${y}`;
+        const cell = cells.get(key);
+        if (cell) {
+            // Every entity centred in one cell is within the threshold of every
+            // other entity in it, so a single union per entity is enough.
+            cell.minE = Math.min(cell.minE, n.minE);
+            cell.maxE = Math.max(cell.maxE, n.maxE);
+            cell.minN = Math.min(cell.minN, n.minN);
+            cell.maxN = Math.max(cell.maxN, n.maxN);
+            union(cell.first, i);
+        } else {
+            cells.set(key, { first: i, x, y, minE: n.minE, maxE: n.maxE, minN: n.minN, maxN: n.maxN });
+        }
+    }
+
+    const cellEntries = [...cells.values()];
+    const cellByKey = new Map<string, GridCell>();
+    for (const cell of cellEntries) cellByKey.set(`${cell.x},${cell.y}`, cell);
+    // A normal entity's box can spill one cell past its centre cell, so search
+    // two cells beyond the threshold radius to never miss a link.
+    const cellRadius = Math.ceil(CLUSTER_THRESHOLD_FT / PROXIMITY_CELL_FT) + 3;
+    for (const a of cellEntries) {
+        for (let dx = 0; dx <= cellRadius; dx++) {
+            for (let dy = -cellRadius; dy <= cellRadius; dy++) {
+                if (dx === 0 && dy <= 0) continue; // visit each cell pair once
+                const b = cellByKey.get(`${a.x + dx},${a.y + dy}`);
+                if (!b) continue;
+                const dE = Math.max(0, Math.max(a.minE, b.minE) - Math.min(a.maxE, b.maxE));
+                const dN = Math.max(0, Math.max(a.minN, b.minN) - Math.min(a.maxN, b.maxN));
+                if (Math.hypot(dE, dN) <= CLUSTER_THRESHOLD_FT) union(a.first, b.first);
             }
+        }
+    }
+
+    // Oversized entities are compared against each cell's content box (and each
+    // other) with the exact bbox-gap test.
+    for (const i of oversized) {
+        const n = nodes[i];
+        for (const cell of cellEntries) {
+            const dE = Math.max(0, Math.max(n.minE, cell.minE) - Math.min(n.maxE, cell.maxE));
+            const dN = Math.max(0, Math.max(n.minN, cell.minN) - Math.min(n.maxN, cell.maxN));
+            if (Math.hypot(dE, dN) <= CLUSTER_THRESHOLD_FT) union(i, cell.first);
+        }
+    }
+    for (let a = 0; a < oversized.length; a++) {
+        const n = nodes[oversized[a]];
+        for (let b = a + 1; b < oversized.length; b++) {
+            const m = nodes[oversized[b]];
+            const dE = Math.max(0, Math.max(n.minE, m.minE) - Math.min(n.maxE, m.maxE));
+            const dN = Math.max(0, Math.max(n.minN, m.minN) - Math.min(n.maxN, m.maxN));
+            if (Math.hypot(dE, dN) <= CLUSTER_THRESHOLD_FT) union(oversized[a], oversized[b]);
         }
     }
 
@@ -815,18 +948,6 @@ interface TitleblockFields {
     notes: string;
 }
 
-interface SheetNotesBlock {
-    id: string;
-    title: string;
-    body: string;
-    xIn: number;
-    topIn: number;
-    widthIn: number;
-    fontPt: number;
-    /** When true, the block cannot be moved or scaled on paper. */
-    locked?: boolean;
-}
-
 interface Sheet {
     id: string;
     /** User-visible name in the sheet manager tabs. */
@@ -840,6 +961,8 @@ interface Sheet {
     scaleBar?: SheetScaleBar;
     /** Compact wrapped notes placed directly on paper space. */
     notesBlock?: SheetNotesBlock | null;
+    /** Per-sheet titleblock location map. */
+    locationMap?: SheetLocationMapSettings;
 }
 
 interface SheetSet {
@@ -907,6 +1030,7 @@ const makeDefaultSheet = (name: string, sheetNumber: string, projectName: string
         notes: '',
     },
     scaleBar: makeDefaultScaleBar(),
+    locationMap: { ...DEFAULT_LOCATION_MAP },
 });
 
 const makeDefaultSet = (projectName: string): SheetSet => {
@@ -957,6 +1081,10 @@ const loadSet = (projectName?: string): SheetSet | null => {
                     ...sh,
                     viewports,
                     scaleBar: (sh.scaleBar as SheetScaleBar) ?? makeDefaultScaleBar(viewports[0]?.id ?? ''),
+                    locationMap: {
+                        ...DEFAULT_LOCATION_MAP,
+                        ...((sh.locationMap as Partial<SheetLocationMapSettings>) ?? {}),
+                    },
                 };
             });
             // Upgrade to clean industry-standard vertical title block on 24x36 / 11x17+ sets
@@ -973,6 +1101,11 @@ const loadSet = (projectName?: string): SheetSet | null => {
                     }
                     return el;
                 });
+            }
+            // Give existing factory titleblocks the reserved map slot so the
+            // map no longer has to live on the drawing canvas.
+            if (parsed.tbLayout) {
+                parsed.tbLayout = ensureLocationMapSlot(parsed.tbLayout as TitleblockLayout);
             }
             return parsed as SheetSet;
         }
@@ -1032,6 +1165,8 @@ interface SheetViewProps {
         text: string;
         mode?: 'titleblock' | 'sheet-notes';
         title?: string;
+        /** Append to the block's Calc appendix instead of replacing its body. */
+        merge?: boolean;
     } | null;
     onPendingNotesConsumed?: () => void;
     /**
@@ -1070,11 +1205,6 @@ function wrapSheetNoteText(text: string, maxChars: number): string[] {
     return lines;
 }
 
-/** Soil-limitation blocks are tagged by the App queue id / default title. */
-function isSoilLimitationsNotesBlock(block: SheetNotesBlock): boolean {
-    return block.id.startsWith('soil-limits-') || /SOIL LIMITATIONS/i.test(block.title || '');
-}
-
 function escapeSheetNoteXml(value: string): string {
     return value.replace(/[<>&'"]/g, char => ({
         '<': '&lt;', '>': '&gt;', '&': '&amp;', "'": '&apos;', '"': '&quot;',
@@ -1092,7 +1222,7 @@ function buildSheetNotesBlockSvg(
     const pad = Math.max(3, 0.07 * ppi);
     const maxChars = Math.max(18, Math.floor((widthPx - pad * 2) / (fontPx * 0.53)));
     const titleLines = wrapSheetNoteText(block.title, maxChars);
-    const bodyLines = wrapSheetNoteText(block.body, maxChars);
+    const bodyLines = wrapSheetNoteText(sheetNotesBlockText(block), maxChars);
     const lineHeight = fontPx * 1.22;
     const titleLineHeight = titlePx * 1.2;
     const ruleY = pad + titleLines.length * titleLineHeight;
@@ -1382,16 +1512,45 @@ const SheetView: React.FC<SheetViewProps> = ({
         consumedSheetNoteIdsRef.current.add(pendingNotes.id);
         const incoming = pendingNotes.text.trim();
         if (pendingNotes.mode === 'sheet-notes') {
-            updateActiveSheet({
-                notesBlock: {
-                    id: pendingNotes.id,
-                    title: pendingNotes.title ?? 'SOIL LIMITATIONS — PA E&S TABLE E.1',
-                    body: incoming.slice(0, 20000),
-                    xIn: 0.75,
-                    topIn: 0.75,
-                    widthIn: 4.75,
-                    fontPt: 5.5,
-                },
+            const merge = pendingNotes.merge === true;
+            updateActiveSheet(s => {
+                const existing = s.notesBlock;
+                const carriedCalcBody = existing?.calcBody?.trim();
+                if (merge && existing) {
+                    const calcBody = appendCalcNotesBody(existing.calcBody, incoming);
+                    if (calcBody === (existing.calcBody ?? '')) return {};
+                    return { notesBlock: { ...existing, calcBody } };
+                }
+                if (merge) {
+                    // First Calc push: keep the table in the appendix (not the
+                    // body) so a later soil push carries it forward.
+                    return {
+                        notesBlock: {
+                            id: pendingNotes.id,
+                            title: pendingNotes.title ?? 'AREA CALCULATIONS',
+                            body: '',
+                            calcBody: incoming.slice(0, 20000),
+                            xIn: 0.75,
+                            topIn: 0.75,
+                            widthIn: 4.75,
+                            fontPt: 5.5,
+                        },
+                    };
+                }
+                return {
+                    notesBlock: {
+                        id: pendingNotes.id,
+                        title: pendingNotes.title ?? 'SOIL LIMITATIONS — PA E&S TABLE E.1',
+                        body: incoming.slice(0, 20000),
+                        // A soil refresh replaces the base notes but must keep
+                        // any Calc tables already pushed to this sheet.
+                        ...(carriedCalcBody ? { calcBody: carriedCalcBody } : {}),
+                        xIn: 0.75,
+                        topIn: 0.75,
+                        widthIn: 4.75,
+                        fontPt: 5.5,
+                    },
+                };
             });
             onPendingNotesConsumed?.();
             return;
@@ -1424,6 +1583,11 @@ const SheetView: React.FC<SheetViewProps> = ({
                 if (!block || !isSoilLimitationsNotesBlock(block)) return sheet;
                 if (!body) {
                     changed = true;
+                    // Clearing the soil report removes its text, not a Calc
+                    // take-off that shares the same notes block.
+                    if (block.calcBody?.trim()) {
+                        return { ...sheet, notesBlock: { ...block, body: '', title: 'AREA CALCULATIONS' } };
+                    }
                     return { ...sheet, notesBlock: null };
                 }
                 if (block.body === body) return sheet;
@@ -1834,6 +1998,230 @@ const SheetView: React.FC<SheetViewProps> = ({
     }, [extents, points, lines, projectName]);
 
 
+    // ── Location map (locked paper-space slot at the upper-right) ──────────
+    const [locationMapImages, setLocationMapImages] = useState<Record<string, string>>({});
+    const [aiLocationMapImages, setAiLocationMapImages] = useState<Record<string, string>>({});
+    const [aiLocationMapBusy, setAiLocationMapBusy] = useState(false);
+    const [locationMapLoading, setLocationMapLoading] = useState(false);
+    const [locationMapError, setLocationMapError] = useState<string | null>(null);
+    const [locationMapAlerted, setLocationMapAlerted] = useState(false);
+    const locationMapSectionRef = useRef<HTMLElement | null>(null);
+    const locationMapAlertTimerRef = useRef<number | null>(null);
+    const activeLocationMap = activeSheet.locationMap ?? DEFAULT_LOCATION_MAP;
+
+    const locationMapCenterForSheet = useCallback((sheet: Sheet): { e: number; n: number } => {
+        const lm = sheet.locationMap ?? DEFAULT_LOCATION_MAP;
+        if (lm.centerE != null && lm.centerN != null) return { e: lm.centerE, n: lm.centerN };
+        const vp = sheet.viewports.find(v => v.id === selectedVpId) ?? sheet.viewports[0];
+        if (vp?.centerE != null && vp?.centerN != null) return { e: vp.centerE, n: vp.centerN };
+        if (parcelLabels.length > 0) return { e: parcelLabels[0].x, n: parcelLabels[0].y };
+        if (extents) return { e: (extents.minE + extents.maxE) / 2, n: (extents.minN + extents.maxN) / 2 };
+        return { e: 0, n: 0 };
+    }, [extents, parcelLabels, selectedVpId]);
+
+    const activeLocationMapCenter = locationMapCenterForSheet(activeSheet);
+    const locationMapAvoidBoxes = useMemo(
+        () => titleblockOccupiedBoxes(set.tbLayout, effW, effH),
+        [set.tbLayout, effW, effH],
+    );
+    const activeLocationMapSlot = useMemo(
+        () => findLocationMapSlot(set.tbLayout, effW, effH),
+        [set.tbLayout, effW, effH],
+    );
+    const activeLocationMapBox = useMemo(
+        () => activeLocationMapSlot
+            ? fitLocationMapInSlot(activeLocationMapSlot, activeLocationMap.sizeIn)
+            : resolveLocationMapBox(
+                effW, effH, set.tbLayout.widthIn, set.tbLayout.heightIn, activeLocationMap.sizeIn, locationMapAvoidBoxes,
+            ),
+        [activeLocationMapSlot, effW, effH, set.tbLayout.widthIn, set.tbLayout.heightIn, activeLocationMap.sizeIn, locationMapAvoidBoxes],
+    );
+    const activeLocationMapExtent = locationMapExtent(
+        activeLocationMapCenter.e, activeLocationMapCenter.n,
+        activeLocationMap.sizeIn, activeLocationMap.scaleFt, settings.projection?.epsg,
+    );
+    const activeLocationMapKey = locationMapImageKey(activeSheet.id, activeLocationMap.source, activeLocationMapExtent);
+    // Prefer the raster's reported window over the requested one: the NAIP
+    // service can snap its export, and Google rounds its zoom, so using the
+    // requested extent alone shifts the parcel linework against the imagery.
+    const activeLocationMapImageExtent = peekLocationMapExtent(activeLocationMapKey) ?? activeLocationMapExtent;
+    const activeLocationMapParcel = useMemo(
+        () => collectLocationMapParcel(lines, activeLocationMapImageExtent),
+        // The extent is rebuilt each render; depend on its scalar inputs instead.
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+        [
+            lines, activeLocationMapKey,
+            activeLocationMapImageExtent.minE, activeLocationMapImageExtent.minN,
+            activeLocationMapImageExtent.maxE, activeLocationMapImageExtent.maxN,
+            activeLocationMapCenter.e, activeLocationMapCenter.n, activeLocationMap.sizeIn, activeLocationMap.scaleFt,
+        ],
+    );
+
+    const centerLatLngForLocationMap = useCallback((e: number, n: number): { lat: number; lng: number } | null => {
+        const epsg = settings.projection?.epsg;
+        // Geographic projects already store lng/lat in (e, n).
+        if (epsg === 4326) return { lat: n, lng: e };
+        if (epsg) {
+            try {
+                // The map can resolve before the root projection hook has run.
+                initProjections();
+                const [lng, lat] = proj4(projectionProj4Key(epsg), 'EPSG:4326', [e, n]) as [number, number];
+                if (Number.isFinite(lat) && Number.isFinite(lng)) return { lat, lng };
+            } catch { /* fall through to georeferenced points */ }
+        }
+        const geo = points.filter(p => typeof p.latitude === 'number' && typeof p.longitude === 'number');
+        if (geo.length > 0) {
+            return {
+                lat: geo.reduce((sum, p) => sum + (p.latitude ?? 0), 0) / geo.length,
+                lng: geo.reduce((sum, p) => sum + (p.longitude ?? 0), 0) / geo.length,
+            };
+        }
+        if (!epsg && Math.abs(e) <= 180 && Math.abs(n) <= 90) return { lat: n, lng: e };
+        return null;
+    }, [points, settings.projection?.epsg]);
+
+    const ensureLocationMapImage = useCallback(async (sheet: Sheet): Promise<string | null> => {
+        const lm = sheet.locationMap ?? DEFAULT_LOCATION_MAP;
+        if (!lm.enabled || lm.useAiArtwork) return null;
+        const center = locationMapCenterForSheet(sheet);
+        const extent = locationMapExtent(center.e, center.n, lm.sizeIn, lm.scaleFt, settings.projection?.epsg);
+        const key = locationMapImageKey(sheet.id, lm.source, extent);
+        const existing = locationMapImages[key] ?? peekLocationMapImage(key);
+        if (existing) {
+            // The module cache may have been warmed by a PDF prefetch or another
+            // sheet. Mirror it into React state so the live map actually paints.
+            setLocationMapImages(prev => (prev[key] ? prev : { ...prev, [key]: existing }));
+            return existing;
+        }
+        const url = await loadLocationMapImage({
+            sheetId: sheet.id,
+            source: lm.source,
+            extent,
+            epsg: settings.projection?.epsg,
+            centerLatLng: centerLatLngForLocationMap(center.e, center.n),
+            apiKey: (settings as { userApiKey?: string }).userApiKey,
+        });
+        if (url) setLocationMapImages(prev => (prev[key] ? prev : { ...prev, [key]: url }));
+        return url;
+    }, [locationMapImages, locationMapCenterForSheet, centerLatLngForLocationMap, settings]);
+
+    useEffect(() => {
+        if (!activeLocationMap.enabled || activeLocationMap.useAiArtwork) {
+            setLocationMapLoading(false);
+            setLocationMapError(null);
+            return;
+        }
+        if (locationMapImages[activeLocationMapKey]) {
+            setLocationMapLoading(false);
+            setLocationMapError(null);
+            return;
+        }
+        let cancelled = false;
+        setLocationMapLoading(true);
+        setLocationMapError(null);
+        void ensureLocationMapImage(activeSheet)
+            .then(url => {
+                if (cancelled) return;
+                if (url) {
+                    setLocationMapError(null);
+                } else {
+                    setLocationMapError(
+                        settings.projection?.epsg || centerLatLngForLocationMap(activeLocationMapCenter.e, activeLocationMapCenter.n)
+                            ? 'The map service did not return imagery. Check the connection and Retry.'
+                            : 'No georeferenced map center yet. Set a project projection or add points with coordinates.',
+                    );
+                }
+            })
+            .catch(err => {
+                if (!cancelled) setLocationMapError(err instanceof Error ? err.message : 'Could not load the site map.');
+            })
+            .finally(() => {
+                if (!cancelled) setLocationMapLoading(false);
+            });
+        return () => { cancelled = true; };
+    }, [
+        activeSheet, activeLocationMap.enabled, activeLocationMap.useAiArtwork, activeLocationMapKey,
+        ensureLocationMapImage, locationMapImages, settings.projection?.epsg,
+        centerLatLngForLocationMap, activeLocationMapCenter.e, activeLocationMapCenter.n,
+    ]);
+
+    const handleGenerateAiLocationMap = useCallback(async () => {
+        setAiLocationMapBusy(true);
+        try {
+            const base = locationMapImages[activeLocationMapKey] ?? await ensureLocationMapImage(activeSheet);
+            if (!base) throw new Error('The location map has no imagery to draft from yet. Check the project projection and map source.');
+            // Give the model the map AND the linework: rasterize the same square
+            // (parcel boundary + "Parcel" callout) the sheet will plot, so the
+            // drafted artwork keeps the real property geometry.
+            const draftSvg = buildLocationMapSvgMarkup({
+                widthPx: 640,
+                heightPx: 640,
+                extent: activeLocationMapImageExtent,
+                parcel: activeLocationMapParcel,
+                imageUrl: base,
+                opacity: 1,
+                showParcel: activeLocationMap.showParcel,
+                squareCrop: activeLocationMap.squareCrop,
+            });
+            const draftImage = await svgToPng(draftSvg, 640, 640);
+            const result = await generateDraftedLocationMap({
+                baseMapDataUrl: draftImage,
+                roadNames: streetLabels.map(label => label.text),
+                projectName: activeSheet.tbFields.projectName,
+                userPrompt: activeLocationMap.aiPrompt,
+            }, (settings as { userApiKey?: string }).userApiKey);
+            setAiLocationMapImages(prev => ({ ...prev, [activeSheet.id]: result.dataUrl }));
+            updateActiveSheet(s => ({
+                locationMap: { ...(s.locationMap ?? DEFAULT_LOCATION_MAP), useAiArtwork: true },
+            }));
+        } catch (err) {
+            reportError({
+                title: 'AI location map failed',
+                message: err instanceof Error ? err.message : String(err),
+                error: err,
+            });
+        } finally {
+            setAiLocationMapBusy(false);
+        }
+    }, [activeLocationMapKey, locationMapImages, ensureLocationMapImage, activeSheet, streetLabels, settings, updateActiveSheet, reportError, activeLocationMap.aiPrompt, activeLocationMapExtent, activeLocationMapParcel, activeLocationMap.showParcel, activeLocationMap.squareCrop]);
+
+    const focusLocationMapSettings = useCallback(() => {
+        setLocationMapAlerted(true);
+        if (locationMapAlertTimerRef.current != null) {
+            window.clearTimeout(locationMapAlertTimerRef.current);
+        }
+        locationMapAlertTimerRef.current = window.setTimeout(() => {
+            setLocationMapAlerted(false);
+            locationMapAlertTimerRef.current = null;
+        }, 2600);
+        locationMapSectionRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+    }, []);
+
+    useEffect(() => () => {
+        if (locationMapAlertTimerRef.current != null) {
+            window.clearTimeout(locationMapAlertTimerRef.current);
+        }
+    }, []);
+
+    const handleRetryLocationMap = useCallback(async () => {
+        setLocationMapLoading(true);
+        setLocationMapError(null);
+        try {
+            const url = await ensureLocationMapImage(activeSheet);
+            if (!url) setLocationMapError('Still no imagery from the map service. Check the connection and try again.');
+        } catch (err) {
+            setLocationMapError(err instanceof Error ? err.message : 'Could not load the site map.');
+        } finally {
+            setLocationMapLoading(false);
+        }
+    }, [activeSheet, ensureLocationMapImage]);
+
+    const handleRecenterLocationMap = useCallback(() => {
+        updateActiveSheet(s => ({
+            locationMap: { ...(s.locationMap ?? DEFAULT_LOCATION_MAP), centerE: null, centerN: null },
+        }));
+    }, [updateActiveSheet]);
+
     // ── Basemap caching & fetching (Dumps on reload or when loading another file) ──
     const [basemapCache, setBasemapCache] = useState<Record<string, string>>(() => Object.fromEntries(SHEET_BASEMAP_CACHE));
     const basemapCacheRef = useRef<Record<string, string>>(basemapCache);
@@ -1895,7 +2283,7 @@ const SheetView: React.FC<SheetViewProps> = ({
 
             if (epsg) {
                 try {
-                    const projectCrs = `EPSG:${epsg}`;
+                    const projectCrs = projectionProj4Key(epsg);
                     const p0 = proj4(projectCrs, 'EPSG:3857', [minE, minN]);
                     const p1 = proj4(projectCrs, 'EPSG:3857', [maxE, maxN]);
                     m0x = Math.min(p0[0], p1[0]);
@@ -2618,6 +3006,35 @@ const SheetView: React.FC<SheetViewProps> = ({
         const tbSvgInner = titleblockToSvgMarkup(set.tbLayout, tbCtx, pdfPpi);
         const tbBlock = `<g transform="translate(${tbX},${tbY})">${tbSvgInner}</g>`;
 
+        const sheetLm = sheet.locationMap;
+        let locationMapBlock = '';
+        if (sheetLm?.enabled) {
+            const lmCenter = locationMapCenterForSheet(sheet);
+            const lmExtent = locationMapExtent(lmCenter.e, lmCenter.n, sheetLm.sizeIn, sheetLm.scaleFt, settings.projection?.epsg);
+            const lmSlot = findLocationMapSlot(set.tbLayout, eW, eH);
+            const lmBox = lmSlot
+                ? fitLocationMapInSlot(lmSlot, sheetLm.sizeIn)
+                : resolveLocationMapBox(
+                    eW, eH, set.tbLayout.widthIn, set.tbLayout.heightIn, sheetLm.sizeIn,
+                    titleblockOccupiedBoxes(set.tbLayout, eW, eH),
+                );
+            const lmKey = locationMapImageKey(sheet.id, sheetLm.source, lmExtent);
+            const lmImageExtent = peekLocationMapExtent(lmKey) ?? lmExtent;
+            const lmPhoto = locationMapImages[lmKey] ?? peekLocationMapImage(lmKey) ?? null;
+            const lmImage = (sheetLm.useAiArtwork ? aiLocationMapImages[sheet.id] ?? null : null) ?? lmPhoto;
+            const lmInner = buildLocationMapSvgMarkup({
+                widthPx: lmBox.wIn * pdfPpi,
+                heightPx: lmBox.hIn * pdfPpi,
+                extent: lmImageExtent,
+                parcel: collectLocationMapParcel(lines, lmImageExtent),
+                imageUrl: lmImage,
+                opacity: sheetLm.opacity,
+                showParcel: sheetLm.showParcel,
+                squareCrop: sheetLm.squareCrop,
+            });
+            locationMapBlock = `<g transform="translate(${(lmBox.xIn * pdfPpi).toFixed(2)},${(lmBox.yIn * pdfPpi).toFixed(2)})">${lmInner}</g>`;
+        }
+
         let sbBlock = '';
         if (sheet.scaleBar?.enabled !== false) {
             const sb = sheet.scaleBar ?? makeDefaultScaleBar(sheet.viewports[0]?.id ?? '');
@@ -2642,11 +3059,12 @@ const SheetView: React.FC<SheetViewProps> = ({
             ${vpGroups}
             ${notesBlock}
             ${tbBlock}
+            ${locationMapBlock}
             ${sbBlock}
             ${legendBlock}
         </svg>`;
         return { svg, widthPx: sheetPxW, heightPx: sheetPxH };
-    }, [set.tbLayout, points, lines, extents, layerColors, buildTbContext, getEffectiveVpRotation, basemapCache, plotHatches, hatchPathData, solidHatchIds, contourLabels, streetLabels, parcelLabels, mapAreaLabels, textAnnotations, pointLayers, settings.coordinatePrecision, annotationScale, annotationCategories, annotationTextStyles, activeTextStyleName, parcelLabelFormatter, parcelCadTextStyles]);
+    }, [set.tbLayout, points, lines, extents, layerColors, buildTbContext, getEffectiveVpRotation, basemapCache, plotHatches, hatchPathData, solidHatchIds, contourLabels, streetLabels, parcelLabels, mapAreaLabels, textAnnotations, pointLayers, settings.coordinatePrecision, settings.projection?.epsg, annotationScale, annotationCategories, annotationTextStyles, activeTextStyleName, parcelLabelFormatter, parcelCadTextStyles, locationMapImages, aiLocationMapImages, locationMapCenterForSheet]);
 
     /** Rasterize an SVG to a PNG data URL via an offscreen canvas. */
     const svgToPng = (svg: string, w: number, h: number): Promise<string> => new Promise((resolve, reject) => {
@@ -2679,6 +3097,7 @@ const SheetView: React.FC<SheetViewProps> = ({
                 }
             }
         }
+        await ensureLocationMapImage(activeSheet);
         const { svg, widthPx, heightPx } = buildSheetSvg(activeSheet, pdfPpi);
         try {
             const png = await svgToPng(svg, widthPx, heightPx);
@@ -2689,7 +3108,7 @@ const SheetView: React.FC<SheetViewProps> = ({
         } catch (e) {
             reportError({ title: 'Export failed', message: e instanceof Error ? e.message : String(e), error: e });
         }
-    }, [activeSheet, effW, effH, buildSheetSvg, reportError, fetchBasemapForVp]);
+    }, [activeSheet, effW, effH, buildSheetSvg, reportError, fetchBasemapForVp, ensureLocationMapImage]);
 
     const handleExportSetPdf = useCallback(async () => {
         if (!freeCadGuard('pdf-export')) return;
@@ -2706,6 +3125,7 @@ const SheetView: React.FC<SheetViewProps> = ({
                         }
                     }
                 }
+                await ensureLocationMapImage(sheet);
                 const { svg, widthPx, heightPx } = buildSheetSvg(sheet, pdfPpi);
                 const png = await svgToPng(svg, widthPx, heightPx);
                 const wIn = widthPx / pdfPpi;
@@ -3614,6 +4034,29 @@ const SheetView: React.FC<SheetViewProps> = ({
                                 </div>
                             );
                         })()}
+
+                        {activeLocationMap.enabled && (
+                            <SheetLocationMap
+                                settings={activeLocationMap}
+                                box={activeLocationMapBox}
+                                ppi={effectivePpi}
+                                extent={activeLocationMapImageExtent}
+                                imageUrl={
+                                    (activeLocationMap.useAiArtwork ? aiLocationMapImages[activeSheet.id] ?? null : null)
+                                    ?? locationMapImages[activeLocationMapKey]
+                                    ?? null
+                                }
+                                parcel={activeLocationMapParcel}
+                                emptyLabel={
+                                    locationMapError
+                                        ? 'Site map unavailable'
+                                        : locationMapLoading
+                                            ? 'Loading site map…'
+                                            : 'Location map'
+                                }
+                                onOpenSettings={focusLocationMapSettings}
+                            />
+                        )}
                     </div>
                 </div>
 
@@ -4256,7 +4699,192 @@ const SheetView: React.FC<SheetViewProps> = ({
                         )}
                     </section>
 
-                    {/* Section 3: Titleblock Information */}
+                    {/* Section 3: Location Map */}
+                    <section
+                        ref={locationMapSectionRef}
+                        id="sheet-location-map-settings"
+                        aria-label="Location Map settings"
+                        className={`bg-slate-900/60 border border-slate-800 rounded-lg p-3 space-y-2.5${locationMapAlerted ? ' panel-alert-section' : ''}`}
+                    >
+                        <div className="flex items-center justify-between">
+                            <h3 className="text-[11px] font-semibold uppercase tracking-[0.12em] text-cyan-300 flex items-center gap-1.5">
+                                <MapIcon className="h-3.5 w-3.5" /> Location Map
+                            </h3>
+                            <label className="flex items-center gap-1.5 text-[10px] text-gray-300 cursor-pointer">
+                                <input
+                                    type="checkbox"
+                                    checked={activeLocationMap.enabled}
+                                    onChange={e => updateActiveSheet(s => ({
+                                        locationMap: { ...(s.locationMap ?? DEFAULT_LOCATION_MAP), enabled: e.target.checked },
+                                    }))}
+                                />
+                                On this sheet
+                            </label>
+                        </div>
+                        <p className="text-[10px] text-gray-500 leading-snug">
+                            Locked square map at the upper-right of the sheet. Double-click it on the sheet to jump back here; every sheet keeps its own scale.
+                        </p>
+
+                        {locationMapLoading && (
+                            <p className="text-[10px] text-cyan-300/90" aria-live="polite">Loading site map imagery…</p>
+                        )}
+                        {locationMapError && (
+                            <div role="alert" className="flex items-start gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-[10px] text-amber-100">
+                                <span className="flex-1 leading-snug">{locationMapError}</span>
+                                <button
+                                    type="button"
+                                    onClick={handleRetryLocationMap}
+                                    disabled={locationMapLoading}
+                                    className="shrink-0 rounded border border-amber-300/40 bg-amber-400/15 px-1.5 py-0.5 font-semibold text-amber-100 hover:bg-amber-400/25 disabled:opacity-50"
+                                >
+                                    Retry
+                                </button>
+                            </div>
+                        )}
+
+                        <div className="grid grid-cols-2 gap-1.5">
+                            <label className="text-[10px] text-gray-400">
+                                Map source
+                                <select
+                                    value={activeLocationMap.source}
+                                    onChange={e => updateActiveSheet(s => ({
+                                        locationMap: {
+                                            ...(s.locationMap ?? DEFAULT_LOCATION_MAP),
+                                            source: e.target.value as SheetLocationMapSettings['source'],
+                                        },
+                                    }))}
+                                    className="w-full mt-0.5 bg-gray-900 border border-gray-700 rounded-md px-2 py-1 text-[11px] text-gray-200"
+                                >
+                                    <option value="naip">NAIP aerial</option>
+                                    <option value="satellite">Google satellite</option>
+                                    <option value="roadmap">Google roadmap</option>
+                                </select>
+                            </label>
+                            <label className="text-[10px] text-gray-400">
+                                Scale
+                                <select
+                                    value={activeLocationMap.scaleFt}
+                                    onChange={e => updateActiveSheet(s => ({
+                                        locationMap: {
+                                            ...(s.locationMap ?? DEFAULT_LOCATION_MAP),
+                                            scaleFt: Number(e.target.value) || 600,
+                                        },
+                                    }))}
+                                    className="w-full mt-0.5 bg-gray-900 border border-gray-700 rounded-md px-2 py-1 text-[11px] text-gray-200"
+                                >
+                                    {LOCATION_MAP_SCALES.map(scale => (
+                                        <option key={scale} value={scale}>1" = {scale}'</option>
+                                    ))}
+                                </select>
+                            </label>
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-1.5">
+                            <label className="text-[10px] text-gray-400">
+                                Map size (in)
+                                <input
+                                    type="number"
+                                    min={1}
+                                    max={2.5}
+                                    step={0.25}
+                                    value={activeLocationMap.sizeIn}
+                                    onChange={e => updateActiveSheet(s => ({
+                                        locationMap: {
+                                            ...(s.locationMap ?? DEFAULT_LOCATION_MAP),
+                                            sizeIn: Math.max(1, Math.min(2.5, parseFloat(e.target.value) || 2)),
+                                        },
+                                    }))}
+                                    className="w-full mt-0.5 bg-gray-900 border border-gray-700 rounded-md px-2 py-1 text-[11px] text-gray-200"
+                                />
+                            </label>
+                            <label className="text-[10px] text-gray-400">
+                                Opacity ({Math.round(activeLocationMap.opacity * 100)}%)
+                                <input
+                                    type="range"
+                                    min={0.15}
+                                    max={1}
+                                    step={0.05}
+                                    value={activeLocationMap.opacity}
+                                    onChange={e => updateActiveSheet(s => ({
+                                        locationMap: {
+                                            ...(s.locationMap ?? DEFAULT_LOCATION_MAP),
+                                            opacity: parseFloat(e.target.value) || 1,
+                                        },
+                                    }))}
+                                    className="w-full mt-1 accent-cyan-500"
+                                />
+                            </label>
+                        </div>
+
+                        <div className="flex flex-wrap gap-x-3 gap-y-1 text-[10px] text-gray-300">
+                            <label className="flex items-center gap-1.5 cursor-pointer">
+                                <input
+                                    type="checkbox"
+                                    checked={activeLocationMap.squareCrop}
+                                    onChange={e => updateActiveSheet(s => ({
+                                        locationMap: { ...(s.locationMap ?? DEFAULT_LOCATION_MAP), squareCrop: e.target.checked },
+                                    }))}
+                                />
+                                Square crop
+                            </label>
+                            <label className="flex items-center gap-1.5 cursor-pointer">
+                                <input
+                                    type="checkbox"
+                                    checked={activeLocationMap.showParcel}
+                                    onChange={e => updateActiveSheet(s => ({
+                                        locationMap: { ...(s.locationMap ?? DEFAULT_LOCATION_MAP), showParcel: e.target.checked },
+                                    }))}
+                                />
+                                Show parcel
+                            </label>
+                        </div>
+
+                        <div className="flex gap-1.5">
+                            <button
+                                type="button"
+                                onClick={handleRecenterLocationMap}
+                                className="flex-1 py-1.5 px-2 text-[10px] font-semibold rounded-md bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700"
+                            >
+                                Recenter
+                            </button>
+                            <button
+                                type="button"
+                                onClick={handleGenerateAiLocationMap}
+                                disabled={aiLocationMapBusy}
+                                className="flex-1 py-1.5 px-2 text-[10px] font-semibold rounded-md bg-violet-600/80 hover:bg-violet-500 text-white border border-violet-400/40 disabled:opacity-50 disabled:cursor-wait inline-flex items-center justify-center gap-1"
+                            >
+                                <Sparkles className="h-3 w-3" />
+                                {aiLocationMapBusy ? 'Drafting…' : 'AI Draft'}
+                            </button>
+                        </div>
+
+                        {activeLocationMap.useAiArtwork && (
+                            <button
+                                type="button"
+                                onClick={() => updateActiveSheet(s => ({
+                                    locationMap: { ...(s.locationMap ?? DEFAULT_LOCATION_MAP), useAiArtwork: false },
+                                }))}
+                                className="w-full py-1 px-2 text-[10px] rounded-md bg-slate-950 hover:bg-slate-900 text-slate-300 border border-slate-700"
+                            >
+                                Use photographic map instead
+                            </button>
+                        )}
+
+                        <textarea
+                            rows={2}
+                            value={activeLocationMap.aiPrompt}
+                            onChange={e => updateActiveSheet(s => ({
+                                locationMap: { ...(s.locationMap ?? DEFAULT_LOCATION_MAP), aiPrompt: e.target.value },
+                            }))}
+                            placeholder="Optional AI direction (e.g. muted sepia, stronger parcel linework)"
+                            className="w-full bg-gray-900 border border-gray-700/80 rounded-md px-2 py-1 text-[10.5px] text-gray-200"
+                        />
+                        <p className="text-[9.5px] text-gray-500 leading-snug">
+                            AI Draft draws the map plus the road names already on the plan. Review it before plotting — the photographic map stays the factual source.
+                        </p>
+                    </section>
+
+                    {/* Section 4: Titleblock Information */}
                     <section className="bg-slate-900/60 border border-slate-800 rounded-lg p-3 space-y-2.5">
                         <h3 className="text-xs font-bold uppercase tracking-wider text-emerald-300 flex items-center gap-1.5">
                             <Tag className="h-3.5 w-3.5" /> Titleblock Fields
@@ -4324,7 +4952,7 @@ const SheetView: React.FC<SheetViewProps> = ({
                         </div>
                     </section>
 
-                    {/* Section 4: Export to PDF */}
+                    {/* Section 5: Export to PDF */}
                     <section className="bg-slate-900/60 border border-slate-800 rounded-lg p-3 space-y-2">
                         <h3 className="text-[11px] font-semibold uppercase tracking-[0.12em] text-slate-300 flex items-center gap-1.5">
                             <FileDown className="h-3.5 w-3.5 text-cyan-400" /> Publish & Export

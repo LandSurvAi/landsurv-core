@@ -1,5 +1,6 @@
 import React from 'react';
 import { Download, CheckCircle, Shield, Zap, Code, CloudIcon, UserIcon, ChevronLeft, Sparkles, Rocket, BookOpen, Settings, BarChart3, Map } from 'lucide-react';
+import { trackEvent } from '../utils/analytics.ts';
 
 export const Civil3DLandingPage: React.FC<{ onClose?: () => void }> = ({ onClose }) => {
   // Handle "Back to App" navigation for both modal and direct URL access
@@ -15,6 +16,11 @@ export const Civil3DLandingPage: React.FC<{ onClose?: () => void }> = ({ onClose
         if (hostname !== 'localhost' && parts.length > 2) {
           const rootDomain = parts.slice(1).join('.');
           const rootUrl = `${window.location.protocol}//${rootDomain}${window.location.port ? ':' + window.location.port : ''}/`;
+          trackEvent('subdomain_navigation', {
+            from_host: hostname,
+            to_host: rootDomain,
+            cta: 'back-to-app',
+          });
           window.location.href = rootUrl;
         } else {
           window.history.back();
@@ -121,6 +127,13 @@ export const Civil3DLandingPage: React.FC<{ onClose?: () => void }> = ({ onClose
                       const mainDomain = domainParts.slice(-2).join('.');
                       downloadUrl = `${protocol}//connector-download.${mainDomain}${port}`;
                     }
+                    try {
+                      trackEvent('subdomain_navigation', {
+                        from_host: hostname,
+                        to_host: new URL(downloadUrl).hostname,
+                        cta: 'download-connector',
+                      });
+                    } catch { /* malformed download URL — navigation still wins */ }
                     window.location.href = downloadUrl;
                   };
                   
@@ -471,7 +484,7 @@ export const Civil3DLandingPage: React.FC<{ onClose?: () => void }> = ({ onClose
               <a href="/release-log" className="text-cyan-400 hover:text-cyan-300 transition">
                 Release Notes
               </a>
-              <a href="https://github.com/msersen/landsurv-ai/issues" className="text-cyan-400 hover:text-cyan-300 transition" target="_blank" rel="noopener noreferrer">
+              <a href="https://github.com/LandSurvAi/landsurv-core/issues" className="text-cyan-400 hover:text-cyan-300 transition" target="_blank" rel="noopener noreferrer">
                 Report Issue
               </a>
               <a href="/contact" className="text-cyan-400 hover:text-cyan-300 transition">
@@ -485,7 +498,7 @@ export const Civil3DLandingPage: React.FC<{ onClose?: () => void }> = ({ onClose
         <footer className="border-t border-gray-800 bg-gray-900/50 mt-16 py-8">
           <div className="max-w-6xl mx-auto px-4 text-center text-gray-500 text-sm">
             <p>LandsurvConnector v0.1.0-alpha | Thin Client for LandSurv.ai Cloud Brain</p>
-            <p className="mt-2">© {new Date().getFullYear()} LandSurv.ai. All rights reserved.</p>
+            <p className="mt-2">© {new Date().getFullYear()} LandSurv.ai™. All rights reserved. · <a href="https://corporate.landsurv.ai" target="_blank" rel="noopener noreferrer" className="text-cyan-400 hover:underline">A product of LSAI, Inc.</a></p>
           </div>
         </footer>
     </div>

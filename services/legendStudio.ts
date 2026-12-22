@@ -226,19 +226,17 @@ function normalizeSettings(raw: unknown): LegendSettings {
   };
 }
 
-function readSettings(): LegendSettings {
+function createInitialLegendSettings(): LegendSettings {
   try {
-    if (typeof localStorage === 'undefined') return { ...DEFAULT_LEGEND_SETTINGS };
-    const raw = localStorage.getItem(LEGEND_STORAGE_KEY);
-    if (!raw) return { ...DEFAULT_LEGEND_SETTINGS };
-    return normalizeSettings(JSON.parse(raw));
+    if (typeof localStorage !== 'undefined') localStorage.removeItem(LEGEND_STORAGE_KEY);
   } catch {
-    return { ...DEFAULT_LEGEND_SETTINGS };
+    /* ignore */
   }
+  return { ...DEFAULT_LEGEND_SETTINGS, entries: [] };
 }
 
 class LegendStore {
-  private settings: LegendSettings = readSettings();
+  private settings: LegendSettings = createInitialLegendSettings();
   private listeners = new Set<() => void>();
   private applyListeners = new Set<(patch: LegendApplyPatch) => void>();
 
@@ -498,9 +496,11 @@ class LegendStore {
   }
 
   private commit(): void {
+    // Legend state is strictly session-scoped so entries/overrides never leak
+    // across projects via shared localStorage.
     try {
       if (typeof localStorage !== 'undefined') {
-        localStorage.setItem(LEGEND_STORAGE_KEY, JSON.stringify(this.settings));
+        localStorage.removeItem(LEGEND_STORAGE_KEY);
       }
     } catch {
       /* quota / private mode — the session legend still works */

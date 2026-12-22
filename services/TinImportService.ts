@@ -1,20 +1,7 @@
 import { SessionFile, TinSurface, TinVertex } from '../types.ts';
-import { buildTinFromPoints } from './TinService.ts';
-
-function decodeBase64ToBytes(base64: string): Uint8Array {
-  const binary = atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-  return bytes;
-}
-
-function decodeTinBytesAsText(bytes: Uint8Array): string {
-  try {
-    return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
-  } catch {
-    return Array.from(bytes, b => String.fromCharCode(b)).join('');
-  }
-}
+import { isAitMeshContent, AIT_FILE_FORMAT, AIT_FILE_VERSION } from './TinService.ts';
+import { parseLandXmlDocument } from './landXml/parse.ts';
+import { landXmlSurfaceToTinSurface } from './landXml/surfaces.ts';
 
 function quantile(sorted: number[], q: number): number {
   if (sorted.length === 0) return NaN;
@@ -26,410 +13,6 @@ function quantile(sorted: number[], q: number): number {
   if (lo === hi) return sorted[lo];
   const t = idx - lo;
   return sorted[lo] * (1 - t) + sorted[hi] * t;
-}
-
-function filterByIqr(points: TinVertex[], fenceMultiplier = 3): TinVertex[] {
-  if (points.length < 8) return points;
-  const sortedE = points.map(v => v.easting).sort((a, b) => a - b);
-  const sortedN = points.map(v => v.northing).sort((a, b) => a - b);
-
-  const q1e = quantile(sortedE, 0.25);
-  const q3e = quantile(sortedE, 0.75);
-  const q1n = quantile(sortedN, 0.25);
-  const q3n = quantile(sortedN, 0.75);
-  const iqrE = Math.max(q3e - q1e, 1e-6);
-  const iqrN = Math.max(q3n - q1n, 1e-6);
-
-  const minE = q1e - iqrE * fenceMultiplier;
-  const maxE = q3e + iqrE * fenceMultiplier;
-  const minN = q1n - iqrN * fenceMultiplier;
-  const maxN = q3n + iqrN * fenceMultiplier;
-
-  return points.filter(v =>
-    v.easting >= minE && v.easting <= maxE &&
-    v.northing >= minN && v.northing <= maxN
-  );
-}
-
-function filterByLocalDensity(points: TinVertex[]): TinVertex[] {
-  if (points.length < 50) return points;
-
-  let minE = Infinity;
-  let maxE = -Infinity;
-  let minN = Infinity;
-  let maxN = -Infinity;
-  for (const p of points) {
-    if (p.easting < minE) minE = p.easting;
-    if (p.easting > maxE) maxE = p.easting;
-    if (p.northing < minN) minN = p.northing;
-    if (p.northing > maxN) maxN = p.northing;
-  }
-
-  const rangeE = Math.max(maxE - minE, 1);
-  const rangeN = Math.max(maxN - minN, 1);
-  const area = Math.max(rangeE * rangeN, 1);
-  const cellSize = Math.max(Math.sqrt(area / Math.max(points.length, 1)) * 0.75, 1);
-
-  const grid = new Map<string, number[]>();
-  const cellKey = (cx: number, cy: number) => `${cx}|${cy}`;
-
-  points.forEach((p, i) => {
-    const cx = Math.floor((p.easting - minE) / cellSize);
-    const cy = Math.floor((p.northing - minN) / cellSize);
-    const key = cellKey(cx, cy);
-    const list = grid.get(key);
-    if (list) list.push(i);
-    else grid.set(key, [i]);
-  });
-
-  const nearDist2 = (cellSize * 2.5) * (cellSize * 2.5);
-  const keep: TinVertex[] = [];
-
-  for (let i = 0; i < points.length; i++) {
-    const p = points[i];
-    const cx = Math.floor((p.easting - minE) / cellSize);
-    const cy = Math.floor((p.northing - minN) / cellSize);
-    let neighborCount = 0;
-
-    for (let dx = -1; dx <= 1; dx++) {
-      for (let dy = -1; dy <= 1; dy++) {
-        const bucket = grid.get(cellKey(cx + dx, cy + dy));
-        if (!bucket) continue;
-        for (const j of bucket) {
-          if (j === i) continue;
-          const q = points[j];
-          const dE = p.easting - q.easting;
-          const dN = p.northing - q.northing;
-          if (dE * dE + dN * dN <= nearDist2) {
-            neighborCount++;
-            if (neighborCount >= 1) break;
-          }
-        }
-        if (neighborCount >= 1) break;
-      }
-      if (neighborCount >= 1) break;
-    }
-
-    if (neighborCount >= 1) keep.push(p);
-  }
-
-  return keep.length >= 3 ? keep : points;
-}
-
-function planarityRatio(points: TinVertex[]): number {
-  if (points.length < 3) return 0;
-  let meanE = 0;
-  let meanN = 0;
-  for (const p of points) {
-    meanE += p.easting;
-    meanN += p.northing;
-  }
-  meanE /= points.length;
-  meanN /= points.length;
-
-  let varE = 0;
-  let varN = 0;
-  let cov = 0;
-  for (const p of points) {
-    const dE = p.easting - meanE;
-    const dN = p.northing - meanN;
-    varE += dE * dE;
-    varN += dN * dN;
-    cov += dE * dN;
-  }
-  varE /= points.length;
-  varN /= points.length;
-  cov /= points.length;
-
-  const trace = varE + varN;
-  if (trace <= 0) return 0;
-  const det = varE * varN - cov * cov;
-  const disc = Math.max(0, trace * trace - 4 * det);
-  const lambdaMin = (trace - Math.sqrt(disc)) / 2;
-  const lambdaMax = (trace + Math.sqrt(disc)) / 2;
-  if (lambdaMax <= 0) return 0;
-  return lambdaMin / lambdaMax;
-}
-
-function extractCandidates(view: DataView, start: number, stride: number, littleEndian: boolean): TinVertex[] {
-  const candidates: TinVertex[] = [];
-  const dedupe = new Set<string>();
-
-  for (let off = start; off + 24 <= view.byteLength; off += stride) {
-    const a = view.getFloat64(off, littleEndian);
-    const b = view.getFloat64(off + 8, littleEndian);
-    const c = view.getFloat64(off + 16, littleEndian);
-
-    if (!Number.isFinite(a) || !Number.isFinite(b) || !Number.isFinite(c)) continue;
-    if (a < 100 || a > 2e7 || b < 100 || b > 2e7) continue;
-    if (c < -2000 || c > 50000) continue;
-
-    const key = `${a.toFixed(3)}|${b.toFixed(3)}|${c.toFixed(3)}`;
-    if (dedupe.has(key)) continue;
-    dedupe.add(key);
-
-    candidates.push({ easting: a, northing: b, elevation: c });
-  }
-
-  return candidates;
-}
-
-function tryExtractCarlsonPoints(bytes: Uint8Array): TinVertex[] {
-  const header = decodeTinBytesAsText(bytes.slice(0, Math.min(bytes.length, 512))).toLowerCase();
-  if (!header.includes('carlson dtm')) return [];
-
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  let best: TinVertex[] = [];
-  let bestScore = -Infinity;
-
-  const strides = [24, 32, 40, 48, 56, 64];
-  const endianness = [true, false];
-  for (const littleEndian of endianness) {
-    for (const stride of strides) {
-      for (let start = 0; start < stride; start += 8) {
-        let candidates = extractCandidates(view, start, stride, littleEndian);
-        if (candidates.length < 20) continue;
-
-        candidates = filterByIqr(candidates, 3);
-        candidates = filterByLocalDensity(candidates);
-        if (candidates.length < 20) continue;
-
-        const ratio = planarityRatio(candidates);
-        if (ratio < 1e-5) continue;
-
-        let minE = Infinity;
-        let maxE = -Infinity;
-        let minN = Infinity;
-        let maxN = -Infinity;
-        for (const p of candidates) {
-          if (p.easting < minE) minE = p.easting;
-          if (p.easting > maxE) maxE = p.easting;
-          if (p.northing < minN) minN = p.northing;
-          if (p.northing > maxN) maxN = p.northing;
-        }
-        const rangeE = Math.max(maxE - minE, 1);
-        const rangeN = Math.max(maxN - minN, 1);
-        const aspectPenalty = Math.max(rangeE, rangeN) / Math.min(rangeE, rangeN);
-        const score = candidates.length * Math.min(Math.max(ratio * 2000, 0.25), 4) / Math.max(Math.sqrt(aspectPenalty), 1);
-
-        if (score > bestScore) {
-          bestScore = score;
-          best = candidates;
-        }
-      }
-    }
-  }
-
-  return best.length >= 3 ? best : [];
-}
-
-/* ===========================================================================
- * REAL Carlson DTM binary .tin parser.
- *
- * A Carlson binary .tin stores the FULL triangulation: an ordered array of
- * vertex records (x,y,z as IEEE-754 float64) followed by a triangle table of
- * integer indices into that vertex array. Reading the real triangle table is
- * the only way to reproduce the surface exactly — re-triangulating extracted
- * points with a convex hull invents "bridge" triangles across concave edges.
- *
- * The byte layout (header size, record stride, index width, endianness, index
- * base) is proprietary and varies by version, so rather than hard-coding
- * offsets we DISCOVER the layout and VALIDATE it:
- *   1. Find the longest contiguous run of plausible (x,y,z) float64 records —
- *      that block, in file order, is the native-indexed vertex array.
- *   2. After it, find a contiguous run of integer triples whose values are all
- *      valid vertex indices and form non-degenerate triangles — that is the
- *      real triangle table.
- *   3. Accept only if the triangle count and vertex-reference coverage look
- *      like a genuine triangulation (~2 triangles per vertex, Euler), else
- *      return null and let the caller fall back to the point rebuild.
- *
- * Because every candidate is validated against the vertex array, a wrong guess
- * is rejected rather than silently producing garbage.
- * ========================================================================= */
-interface ParsedCarlsonTin {
-  vertices: TinVertex[];
-  triangles: [number, number, number][];
-}
-
-function isPlausibleTinCoord(x: number, y: number, z: number): boolean {
-  if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return false;
-  // Eastings/northings: positive plan coordinates (local, state-plane, UTM).
-  if (x < 1 || x > 2e7) return false;
-  if (y < 1 || y > 2e7) return false;
-  if (z < -5000 || z > 60000) return false;
-  return true;
-}
-
-/** Read a maximal run of float64 (x,y,z) vertex records starting at `start`. */
-function readVertexRun(view: DataView, start: number, stride: number, le: boolean): TinVertex[] {
-  const verts: TinVertex[] = [];
-  for (let off = start; off + 24 <= view.byteLength; off += stride) {
-    const x = view.getFloat64(off, le);
-    const y = view.getFloat64(off + 8, le);
-    const z = view.getFloat64(off + 16, le);
-    if (!isPlausibleTinCoord(x, y, z)) break;
-    verts.push({ easting: x, northing: y, elevation: z });
-  }
-  return verts;
-}
-
-/**
- * Read the triangle index table.
- *
- * Carlson stores each triangle as a fixed-`stride` record consisting of a small
- * tag, three node indices (each int32, the first at `fieldOffset` within the
- * record), and trailing flag/neighbour bytes. Indices are `base`-relative
- * (1-based in the files observed). A handful of records may reference a phantom
- * index (count+1) or be otherwise corrupt, so we SKIP isolated invalid records
- * rather than terminating — but stop once we hit a sustained run of invalid
- * records, which marks the end of the table.
- */
-function readTriangleRun(
-  view: DataView,
-  start: number,
-  stride: number,
-  le: boolean,
-  vertexCount: number,
-  base: number,
-  fieldOffset: number,
-): [number, number, number][] {
-  const tris: [number, number, number][] = [];
-  const maxConsecutiveMiss = 4;
-  let miss = 0;
-  for (let off = start; off + fieldOffset + 12 <= view.byteLength; off += stride) {
-    const a = view.getInt32(off + fieldOffset, le) - base;
-    const b = view.getInt32(off + fieldOffset + 4, le) - base;
-    const c = view.getInt32(off + fieldOffset + 8, le) - base;
-    const valid =
-      a >= 0 && b >= 0 && c >= 0 &&
-      a < vertexCount && b < vertexCount && c < vertexCount &&
-      a !== b && b !== c && a !== c;
-    if (valid) {
-      tris.push([a, b, c]);
-      miss = 0;
-    } else {
-      miss += 1;
-      if (miss > maxConsecutiveMiss) break;
-    }
-  }
-  return tris;
-}
-
-function parseCarlsonTinBinary(bytes: Uint8Array): ParsedCarlsonTin | null {
-  try {
-    const header = decodeTinBytesAsText(bytes.slice(0, Math.min(bytes.length, 512))).toLowerCase();
-    if (!header.includes('carlson dtm')) return null;
-    if (bytes.byteLength < 64) return null;
-
-    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    // Carlson DTM node records are 30 bytes (x,y,z float64 + 6 bytes id/flags).
-    // The other strides are fall-backs for format variants. Carlson is little-endian.
-    const vertexStrides = [30, 24, 28, 32, 36, 40, 48, 60];
-    // Triangle records are 15 bytes (2-byte tag + 3*int32 index + 1 byte).
-    const triStrides = [15, 12, 16, 20, 24, 28, 32];
-    // First index sits at +2 (after the 2-byte tag); 0 covers tag-less variants.
-    const triFieldOffsets = [2, 0];
-    const headerScanLimit = Math.min(bytes.byteLength - 24, 8192);
-
-    let bestVerts: TinVertex[] = [];
-    let bestVertexStride = 30;
-    let bestVertexStart = 0;
-    let bestLe = true;
-
-    // --- 1. Locate the native-ordered vertex block (longest valid coord run).
-    // A genuine node table has thousands of records; once we find a long run we
-    // stop scanning further strides/endianness so the main thread isn't blocked.
-    outerVerts:
-    for (const le of [true, false]) {
-      for (const stride of vertexStrides) {
-        for (let start = 0; start <= headerScanLimit; start += 2) {
-          // Cheap precheck: the first record must be a plausible coordinate.
-          const x0 = view.getFloat64(start, le);
-          const y0 = view.getFloat64(start + 8, le);
-          const z0 = view.getFloat64(start + 16, le);
-          if (!isPlausibleTinCoord(x0, y0, z0)) continue;
-
-          const verts = readVertexRun(view, start, stride, le);
-          if (verts.length > bestVerts.length) {
-            bestVerts = verts;
-            bestVertexStride = stride;
-            bestVertexStart = start;
-            bestLe = le;
-          }
-          // Skip past this run to avoid rescanning every offset within it.
-          start += Math.max(0, (verts.length - 1)) * stride;
-        }
-        // A run of 64+ records is unambiguously the real node table — the
-        // first matching stride/endianness wins, no need to try the rest.
-        if (bestVerts.length >= 64) break outerVerts;
-      }
-    }
-
-    if (bestVerts.length < 3) return null;
-    const vertexCount = bestVerts.length;
-    const vertexEnd = bestVertexStart + vertexCount * bestVertexStride;
-
-    // --- 2. Locate the triangle index table after the vertex block. The table
-    // can sit far past the node block (an intermediate edge/winged-edge section
-    // may separate them), so we scan the remainder of the file and keep the
-    // longest valid run. Indices are validated against the node count.
-    //
-    // CRITICAL for responsiveness: the correct (stride 15 / field +2 / 1-based)
-    // layout is tried first, so as soon as a clearly-real table is found we
-    // accept it and stop. Without this the loop would re-scan the entire file
-    // for every remaining stride/offset/base combination (~25M iterations),
-    // blocking the main thread long enough to trigger the browser's
-    // "page unresponsive" dialog.
-    let bestTris: [number, number, number][] = [];
-
-    const triScanStart = Math.max(0, vertexEnd - 8);
-    const minRun = Math.max(8, Math.floor(vertexCount * 0.5));
-    // A real triangulation has ~2 triangles per node (Euler); anything close to
-    // the node count is unmistakably the table and ends the search.
-    const acceptThreshold = vertexCount;
-    outerTris:
-    for (const stride of triStrides) {
-      for (const fieldOffset of triFieldOffsets) {
-        for (const base of [1, 0]) {
-          for (let start = triScanStart; start + fieldOffset + 12 <= bytes.byteLength; start += 1) {
-            // Cheap precheck: the first record must be a valid triple.
-            const a0 = view.getInt32(start + fieldOffset, bestLe) - base;
-            const b0 = view.getInt32(start + fieldOffset + 4, bestLe) - base;
-            const c0 = view.getInt32(start + fieldOffset + 8, bestLe) - base;
-            if (
-              a0 < 0 || b0 < 0 || c0 < 0 ||
-              a0 >= vertexCount || b0 >= vertexCount || c0 >= vertexCount ||
-              a0 === b0 || b0 === c0 || a0 === c0
-            ) {
-              continue;
-            }
-
-            const tris = readTriangleRun(view, start, stride, bestLe, vertexCount, base, fieldOffset);
-            if (tris.length > bestTris.length) {
-              bestTris = tris;
-            }
-            // Skip past this run to avoid rescanning every offset within it.
-            if (tris.length > minRun) start += (tris.length - 1) * stride;
-          }
-          // Found the genuine table — stop before scanning the whole file again.
-          if (bestTris.length >= acceptThreshold) break outerTris;
-        }
-      }
-    }
-
-    // --- 3. Accept only a genuine-looking triangulation.
-    if (bestTris.length < Math.max(8, Math.floor(vertexCount * 0.8))) return null;
-    const used = new Uint8Array(vertexCount);
-    for (const t of bestTris) { used[t[0]] = 1; used[t[1]] = 1; used[t[2]] = 1; }
-    let refCount = 0;
-    for (let i = 0; i < vertexCount; i++) if (used[i]) refCount++;
-    if (refCount / vertexCount < 0.6) return null;
-
-    return { vertices: bestVerts, triangles: bestTris };
-  } catch {
-    return null;
-  }
 }
 
 /**
@@ -503,10 +86,9 @@ function filterTriangleOutliers(surface: TinSurface): TinSurface {
  *      real terrain perimeter (short edges). Enclosed interior voids (a pond, a
  *      building pad) are not reachable from the hull, so they stay FILLED.
  *
- * NOTE: This runs on the heuristic Carlson-binary REBUILD path (convex-hull
- * Delaunay over points scanned from the binary). With reconstructed points the
- * boundary is inferred, not authoritative — for exact topology, export the
- * surface from Carlson/C3D as LandXML with faces.
+ * NOTE: This runs on the LandXML and legacy-import paths, where the footprint
+ * is inferred from the mesh rather than drawn. Contour-built surfaces are
+ * clipped to an inclusion boundary or AOI instead.
  */
 function trimExteriorBridges(surface: TinSurface, edgeFactor = 2.4): TinSurface {
   if (!surface.triangles || surface.triangles.length < 24) return surface;
@@ -609,67 +191,35 @@ function trimExteriorBridges(surface: TinSurface, edgeFactor = 2.4): TinSurface 
   return { ...surface, triangles: kept };
 }
 
-interface LandXmlFace {
-  a: string;
-  b: string;
-  c: string;
-}
-
 function createTinId(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
 function parseLandXml(content: string, name: string): TinSurface {
-  const pointRegex = /<P\b[^>]*id="([^"]+)"[^>]*>([^<]+)<\/P>/gi;
-  const faceRegex = /<F\b[^>]*>([^<]+)<\/F>/gi;
-
-  const vertices: TinVertex[] = [];
-  const idToIndex = new Map<string, number>();
-
-  let pointMatch: RegExpExecArray | null;
-  while ((pointMatch = pointRegex.exec(content)) !== null) {
-    const pointId = pointMatch[1].trim();
-    const coords = pointMatch[2].trim().split(/\s+/).map(Number);
-    if (coords.length < 3 || coords.some(v => Number.isNaN(v))) continue;
-
-    const [northing, easting, elevation] = coords;
-    const index = vertices.length;
-    vertices.push({ easting, northing, elevation });
-    idToIndex.set(pointId, index);
+  const parsed = parseLandXmlDocument(content);
+  const surface = parsed.document.surfaces[0];
+  if (!surface) {
+    throw new Error(`LandXML parser found no usable TIN surface in ${name}.`);
   }
-
-  if (vertices.length < 3) {
+  const tin = landXmlSurfaceToTinSurface(surface, {
+    name,
+    id: createTinId('tin-import-xml'),
+    color: '#06b6d4',
+  });
+  if (tin.vertices.length < 3) {
     throw new Error(`LandXML parser found fewer than 3 points in ${name}.`);
   }
-
-  const triangles: [number, number, number][] = [];
-  let faceMatch: RegExpExecArray | null;
-  while ((faceMatch = faceRegex.exec(content)) !== null) {
-    const ids = faceMatch[1].trim().split(/\s+/);
-    if (ids.length < 3) continue;
-
-    const ia = idToIndex.get(ids[0]);
-    const ib = idToIndex.get(ids[1]);
-    const ic = idToIndex.get(ids[2]);
-    if (ia === undefined || ib === undefined || ic === undefined) continue;
-
-    triangles.push([ia, ib, ic]);
-  }
-
-  if (triangles.length === 0) {
+  if (tin.triangles.length === 0) {
     throw new Error(`LandXML parser found no triangle faces in ${name}.`);
   }
-
-  return {
-    id: createTinId('tin-import-xml'),
-    name,
-    createdAt: new Date().toISOString(),
-    vertices,
-    triangles,
-    color: '#06b6d4',
-  };
+  return tin;
 }
 
+/**
+ * Read the legacy app-local text `.tin` mesh (VERTICES / TRIANGLES). This is
+ * not a Carlson/Civil 3D binary file; it stays read-only so older LandSurv.ai
+ * exports still open. New surfaces use the proprietary `.ait` mesh.
+ */
 function parseNativeTin(content: string, name: string): TinSurface {
   const lines = content
     .split(/\r?\n/)
@@ -715,7 +265,7 @@ function parseNativeTin(content: string, name: string): TinSurface {
 
   if (vertices.length < 3 || triangles.length === 0) {
     throw new Error(
-      `Native .tin parser requires explicit VERTICES/TRIANGLES sections and could not parse ${name}.`,
+      `Legacy .tin import requires explicit VERTICES/TRIANGLES sections and could not parse ${name}.`,
     );
   }
 
@@ -729,11 +279,125 @@ function parseNativeTin(content: string, name: string): TinSurface {
   };
 }
 
+/**
+ * Parse the native `.ait` (Ai-TIN) mesh format. This is deliberately topology-exact:
+ * the vertex table and triangle table are restored verbatim after validation,
+ * with no exterior-bridge trimming or re-triangulation.
+ */
+function parseAitMesh(content: string, name: string): TinSurface {
+  let payload: unknown;
+  try {
+    payload = JSON.parse(content.trimStart());
+  } catch {
+    throw new Error(`Invalid .ait mesh ${name}: the file is not valid JSON.`);
+  }
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw new Error(`Invalid .ait mesh ${name}: expected a JSON object.`);
+  }
+
+  const record = payload as Record<string, unknown>;
+  if (record.format !== AIT_FILE_FORMAT) {
+    throw new Error(`Invalid .ait mesh ${name}: missing the "${AIT_FILE_FORMAT}" format marker.`);
+  }
+  if (record.version !== AIT_FILE_VERSION) {
+    throw new Error(
+      `Unsupported .ait mesh version ${String(record.version)} in ${name}; this app reads version ${AIT_FILE_VERSION}.`,
+    );
+  }
+  if (!Array.isArray(record.vertices) || !Array.isArray(record.triangles)) {
+    throw new Error(`Invalid .ait mesh ${name}: vertices and triangles must be arrays.`);
+  }
+
+  const vertices: TinVertex[] = record.vertices.map((raw, index) => {
+    if (!Array.isArray(raw) || raw.length < 3) {
+      throw new Error(
+        `Invalid .ait mesh ${name}: vertex ${index + 1} must be [easting, northing, elevation].`,
+      );
+    }
+    const [easting, northing, elevation] = raw;
+    if (
+      typeof easting !== 'number' || !Number.isFinite(easting) ||
+      typeof northing !== 'number' || !Number.isFinite(northing) ||
+      typeof elevation !== 'number' || !Number.isFinite(elevation)
+    ) {
+      throw new Error(`Invalid .ait mesh ${name}: vertex ${index + 1} has a non-numeric coordinate.`);
+    }
+    return { easting, northing, elevation };
+  });
+  if (vertices.length < 3) {
+    throw new Error(`Invalid .ait mesh ${name}: at least 3 vertices are required.`);
+  }
+
+  const triangles: [number, number, number][] = record.triangles.map((raw, index) => {
+    if (!Array.isArray(raw) || raw.length < 3) {
+      throw new Error(`Invalid .ait mesh ${name}: triangle ${index + 1} must be [a, b, c].`);
+    }
+    const indices = raw.slice(0, 3);
+    for (const value of indices) {
+      if (!Number.isInteger(value) || (value as number) < 0 || (value as number) >= vertices.length) {
+        throw new Error(
+          `Invalid .ait mesh ${name}: triangle ${index + 1} references a vertex index outside 0..${vertices.length - 1}.`,
+        );
+      }
+    }
+    const [a, b, c] = indices as [number, number, number];
+    if (a === b || b === c || a === c) {
+      throw new Error(`Invalid .ait mesh ${name}: triangle ${index + 1} repeats a vertex index.`);
+    }
+    return [a, b, c];
+  });
+  if (triangles.length === 0) {
+    throw new Error(`Invalid .ait mesh ${name}: at least one triangle is required.`);
+  }
+
+  const createdAt =
+    typeof record.createdAt === 'string' && !Number.isNaN(Date.parse(record.createdAt))
+      ? record.createdAt
+      : new Date().toISOString();
+  const displayName =
+    typeof record.name === 'string' && record.name.trim() ? record.name.trim() : name;
+  const boundaryRecord =
+    record.boundary && typeof record.boundary === 'object' && !Array.isArray(record.boundary)
+      ? (record.boundary as Record<string, unknown>)
+      : null;
+  const rawBoundaryId = boundaryRecord?.id;
+  const rawBoundaryName = boundaryRecord?.name;
+  const boundaryId =
+    typeof rawBoundaryId === 'string' && rawBoundaryId.trim() ? rawBoundaryId : undefined;
+  const boundaryName =
+    typeof rawBoundaryName === 'string' && rawBoundaryName.trim() ? rawBoundaryName : undefined;
+  const boundaryKind: 'aoi' | 'inclusion' | undefined =
+    boundaryRecord?.kind === 'aoi' || boundaryRecord?.kind === 'inclusion'
+      ? boundaryRecord.kind
+      : undefined;
+
+  return {
+    id: createTinId('tin-import-ait'),
+    name: displayName,
+    createdAt,
+    vertices,
+    triangles,
+    color: typeof record.color === 'string' && record.color.trim() ? record.color : '#06b6d4',
+    ...(boundaryId
+      ? {
+          boundaryId,
+          ...(boundaryName ? { boundaryName } : {}),
+          ...(boundaryKind ? { boundaryKind } : {}),
+        }
+      : {}),
+  };
+}
+
 export function importTinSurfaceFromSessionFile(file: SessionFile): TinSurface {
   const name = file.name || 'Imported TIN';
   const ext = name.toLowerCase();
   const content = file.content || '';
-  const bytes = file.fileData ? decodeBase64ToBytes(file.fileData) : null;
+
+  if (ext.endsWith('.ait') || isAitMeshContent(content)) {
+    // eslint-disable-next-line no-console
+    console.log('[TIN import] branch=.ait (exact topology)');
+    return parseAitMesh(content, name);
+  }
 
   if (ext.endsWith('.xml') || ext.endsWith('.landxml') || content.includes('<LandXML')) {
     // eslint-disable-next-line no-console
@@ -742,65 +406,22 @@ export function importTinSurfaceFromSessionFile(file: SessionFile): TinSurface {
   }
 
   if (ext.endsWith('.tin')) {
-    try {
-      const native = parseNativeTin(content, name);
-      // eslint-disable-next-line no-console
-      console.log(`[TIN import] branch=native .tin (explicit topology), ${native.triangles.length} source triangles`);
-      return trimExteriorBridges(native);
-    } catch (nativeErr) {
-      const rawBytes = bytes ?? (content ? new Uint8Array(content.split('').map(ch => ch.charCodeAt(0) & 0xff)) : null);
-      if (rawBytes) {
-        // FIRST: try to read the REAL triangulation (vertices + triangle table)
-        // straight out of the Carlson binary. When this succeeds the topology is
-        // authoritative — no convex-hull rebuild, no bridges, so NO trim needed.
-        const parsed = parseCarlsonTinBinary(rawBytes);
-        if (parsed && parsed.triangles.length > 0) {
-          // eslint-disable-next-line no-console
-          console.log(`[TIN import] branch=Carlson binary REAL topology, ${parsed.vertices.length} vertices, ${parsed.triangles.length} triangles`);
-          return {
-            id: createTinId('tin-import-carlson'),
-            name,
-            createdAt: new Date().toISOString(),
-            vertices: parsed.vertices,
-            triangles: parsed.triangles,
-            color: '#06b6d4',
-          };
-        }
-
-        // FALLBACK: structure not recognised — recover points heuristically and
-        // re-triangulate (convex-hull Delaunay), then trim exterior bridges.
-        const extracted = tryExtractCarlsonPoints(rawBytes);
-        if (extracted.length >= 3) {
-          const surveyPoints = extracted.map((v, i) => ({
-            pointNumber: `TIN-${i + 1}`,
-            easting: v.easting,
-            northing: v.northing,
-            elevation: v.elevation,
-            description: `TIN:${name}`,
-          }));
-          const rebuilt = buildTinFromPoints(surveyPoints, { name, color: '#06b6d4' });
-          if (rebuilt && rebuilt.triangles.length > 0) {
-            // eslint-disable-next-line no-console
-            console.log(`[TIN import] branch=Carlson binary REBUILD (convex-hull Delaunay), ${extracted.length} extracted points → ${rebuilt.triangles.length} triangles`);
-            // Erode only outward-reaching boundary bridges so no edge crosses
-            // the concave footprint, without punching interior holes.
-            return trimExteriorBridges(rebuilt);
-          }
-        }
-      }
-
-      const maybeCarlson = rawBytes
-        ? decodeTinBytesAsText(rawBytes.slice(0, Math.min(rawBytes.length, 512))).toLowerCase().includes('carlson dtm')
-        : false;
-      if (maybeCarlson) {
-        throw new Error(
-          `Detected Carlson DTM binary .tin (${name}), but fallback extraction failed. One-to-one fidelity requires explicit triangle topology; export this surface as LandXML (with faces) from Carlson/C3D and re-import.`
-        );
-      }
-
-      throw nativeErr;
+    // Legacy app-local text mesh only (VERTICES / TRIANGLES sections). This is
+    // not the Carlson/Civil 3D binary .tin container; that reverse-engineered
+    // reader was removed so LandSurv.ai never depends on a vendor byte layout.
+    const looksBinary = Boolean(file.fileData) || /carlson\s+dtm/i.test(content);
+    if (looksBinary) {
+      throw new Error(
+        'Binary Carlson/Civil 3D .tin files are not supported (' + name + '). ' +
+        'Export the surface as LandXML from that package and import the .xml/.landxml file; ' +
+        'LandSurv Ai-TIN (.ait) is the native format for surfaces created here.',
+      );
     }
+    const legacy = parseNativeTin(content, name);
+    // eslint-disable-next-line no-console
+    console.log('[TIN import] branch=legacy app-local text .tin, ' + legacy.triangles.length + ' triangles');
+    return legacy;
   }
 
-  throw new Error(`Unsupported TIN format for ${name}. Expected .tin, .xml, or .landxml.`);
+  throw new Error(`Unsupported TIN format for ${name}. Expected .ait, .xml, or .landxml.`);
 }

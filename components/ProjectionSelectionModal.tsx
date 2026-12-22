@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { type ProjectionSetting } from '../types.ts';
-import { projectionStates, projectionZones } from '../utils/projections.ts';
+import { projectionDisplayCode, projectionStates, projectionZones } from '../utils/projections.ts';
 import { XMarkIcon, GlobeAltIcon } from './icons.tsx';
 import GlobalCrsPicker from './GlobalCrsPicker.tsx';
 import { detectProjectionFromBrowser } from '../utils/autoProjection.ts';
@@ -150,7 +150,7 @@ const ProjectionSelectionModal: React.FC<ProjectionSelectionModalProps> = ({
                 <label htmlFor="zone-select-modal" className="block text-sm font-medium text-gray-400 mb-1 light-theme:text-gray-500">Zone</label>
                 <select id="zone-select-modal" value={zone ? String(zone) : ''} onChange={(e) => setZone(e.target.value ? parseInt(e.target.value, 10) : null)} disabled={!state} className="w-full bg-gray-700 border border-gray-600 rounded-md p-2 text-sm text-gray-200 focus:outline-none focus:ring-2 focus:ring-teal-500 disabled:opacity-50 light-theme:bg-white light-theme:border-gray-300 light-theme:text-gray-900">
                   <option value="">Select Zone...</option>
-                  {availableZones.map(z => <option key={z.epsg} value={z.epsg}>{z.name}</option>)}
+                  {availableZones.map(z => <option key={z.epsg} value={z.epsg}>{z.name} ({projectionDisplayCode(z.epsg)})</option>)}
                 </select>
               </div>
             </div>

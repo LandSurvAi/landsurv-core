@@ -94,7 +94,7 @@ const agentConfig: Partial<Record<AgentType, SidebarAgentEntry>> = {
     [AgentType.STRUCTURES_AGENT]: { icon: StructuresIcon, label: 'Structures', color: 'orange' },
     [AgentType.SOILS_AGENT]: { icon: SoilsIcon, label: 'Soils Agent', color: 'stone' },
     [AgentType.STORMWATER_AGENT]: { icon: StormwaterIcon, label: 'Stormwater Agent', color: 'sky' },
-    [AgentType.DIRT_VOLUME_AGENT]: { icon: DirtVolumeIcon, label: 'Dirt Volume Agent', color: 'amber' },
+    [AgentType.DIRT_VOLUME_AGENT]: { icon: DirtVolumeIcon, label: 'Earth Volume Agent', color: 'amber' },
     [AgentType.REDLINE_AGENT]: { icon: RedlineIcon, label: 'Redline Agent', color: 'red' },
     [AgentType.LSVZ_AGENT]: { icon: LsvzIcon, label: 'LSAI Agent', color: 'cyan' },
 };
@@ -172,6 +172,11 @@ export const getAgentRailHoverInfluence = (index: number, hoveredIndex: number |
     if (distance >= AGENT_RAIL_HOVER_RADIUS) return 0;
     return 0.5 * (1 + Math.cos((distance / AGENT_RAIL_HOVER_RADIUS) * Math.PI));
 };
+
+/** Measurements for one glyph name in the collapsed rail's hover readout. */
+type AgentRailHoverLabel = { agent: AgentType; index: number; top: number };
+
+type AgentRailHover = { index: number; left: number; labels: AgentRailHoverLabel[] };
 
 // These rows live at module scope on purpose. Declaring them inside Sidebar
 // gives them a new identity on every render, which remounts the whole agent
@@ -274,14 +279,22 @@ export const Sidebar = (props: SidebarProps): React.ReactElement => {
     const experimentalRoadingEnabled = useExperimentalAgentEnabled(AgentType.ROADING_AGENT);
     const experimentalStormwaterEnabled = useExperimentalAgentEnabled(AgentType.STORMWATER_AGENT);
     const experimentalRedlineEnabled = useExperimentalAgentEnabled(AgentType.REDLINE_AGENT);
+    const experimentalRinexEnabled = useExperimentalAgentEnabled(AgentType.GNSS_AGENT);
+    const experimentalDroneEnabled = useExperimentalAgentEnabled(AgentType.DRONE_AGENT);
+    const experimentalArEnabled = useExperimentalAgentEnabled(AgentType.AR_AGENT);
     const { activeVisualPanel, showSettings } = useUI();
 
+    const isExperimentalAgentOff = useCallback((agent: AgentType) => (
+        (agent === AgentType.ROADING_AGENT && !experimentalRoadingEnabled) ||
+        (agent === AgentType.STORMWATER_AGENT && !experimentalStormwaterEnabled) ||
+        (agent === AgentType.REDLINE_AGENT && !experimentalRedlineEnabled) ||
+        (agent === AgentType.GNSS_AGENT && !experimentalRinexEnabled) ||
+        (agent === AgentType.DRONE_AGENT && !experimentalDroneEnabled) ||
+        (agent === AgentType.AR_AGENT && !experimentalArEnabled)
+    ), [experimentalRoadingEnabled, experimentalStormwaterEnabled, experimentalRedlineEnabled, experimentalRinexEnabled, experimentalDroneEnabled, experimentalArEnabled]);
+
     const handleAgentSelect = (agent: AgentType) => {
-        if (
-            (agent === AgentType.ROADING_AGENT && !experimentalRoadingEnabled) ||
-            (agent === AgentType.STORMWATER_AGENT && !experimentalStormwaterEnabled) ||
-            (agent === AgentType.REDLINE_AGENT && !experimentalRedlineEnabled)
-        ) {
+        if (isExperimentalAgentOff(agent)) {
             if (props.onExperimentalAgentPrompt) props.onExperimentalAgentPrompt(agent);
             else showSettings();
             return;
@@ -302,9 +315,10 @@ export const Sidebar = (props: SidebarProps): React.ReactElement => {
     });
     const [isResizingSidebar, setIsResizingSidebar] = useState(false);
     // The collapsed rail's hover wave: which glyph the pointer is on, plus the
-    // measured anchor for the borderless name that sits out over the canvas.
-    const [railHover, setRailHover] = useState<{ index: number; left: number; top: number } | null>(null);
+    // measured anchors for the borderless names that sit out over the canvas.
+    const [railHover, setRailHover] = useState<AgentRailHover | null>(null);
     const sidebarRef = useRef<HTMLElement | null>(null);
+    const railScrollRef = useRef<HTMLDivElement | null>(null);
     const sidebarIntroPlayedRef = useRef(false);
     const sidebarIntroTimersRef = useRef<number[]>([]);
     const railSwapTimerRef = useRef<number | null>(null);
@@ -576,11 +590,7 @@ export const Sidebar = (props: SidebarProps): React.ReactElement => {
                                         isDesktop={props.isDesktop}
                                         isActive={agent === activeAgent}
                                         isThinking={agent === activeAgent && props.isLoading}
-                                        isExperimentalOff={
-                                            (agent === AgentType.ROADING_AGENT && !experimentalRoadingEnabled) ||
-                                            (agent === AgentType.STORMWATER_AGENT && !experimentalStormwaterEnabled) ||
-            (agent === AgentType.REDLINE_AGENT && !experimentalRedlineEnabled)
-                                        }
+                                        isExperimentalOff={isExperimentalAgentOff(agent)}
                                         onSelect={handleAgentSelect}
                                     />
                                 );
@@ -595,9 +605,6 @@ export const Sidebar = (props: SidebarProps): React.ReactElement => {
     // mounted through the width transition, then the rail swaps in.
     if (props.isDesktop) {
         const railOrder = getOrderedSidebarAgentKeys(agentOrderSidebar);
-        const hoveredRailAgent = railHover ? railOrder[railHover.index] : null;
-        const hoveredRailConfig = hoveredRailAgent ? agentConfig[hoveredRailAgent] : null;
-        const hoveredRailColor = hoveredRailAgent ? agentThemeColors[hoveredRailAgent] || '#94a3b8' : '#94a3b8';
 
         const collapsedRail = (
             <>
@@ -615,6 +622,7 @@ export const Sidebar = (props: SidebarProps): React.ReactElement => {
                     </button>
                 </div>
                 <div
+                    ref={railScrollRef}
                     className="flex min-h-0 flex-1 flex-col items-center gap-1 overflow-y-auto scrollbar-hide px-1.5 py-2"
                     onMouseLeave={() => setRailHover(null)}
                     onScroll={() => setRailHover(null)}
@@ -627,24 +635,41 @@ export const Sidebar = (props: SidebarProps): React.ReactElement => {
                         const hexColor = agentThemeColors[agentKey] || '#94a3b8';
                         const rgbColor = hexToRgb(hexColor);
                         const isActive = activeAgent === agentKey;
-                        const isExperimentalOff =
-                            (agentKey === AgentType.ROADING_AGENT && !experimentalRoadingEnabled) ||
-                            (agentKey === AgentType.STORMWATER_AGENT && !experimentalStormwaterEnabled) ||
-                            (agentKey === AgentType.REDLINE_AGENT && !experimentalRedlineEnabled);
+                        const isExperimentalOff = isExperimentalAgentOff(agentKey);
                         const railInfluence = getAgentRailHoverInfluence(index, railHover?.index ?? null);
                         return (
                             <button
                                 key={agentKey}
                                 type="button"
+                                data-agent-rail-key={agentKey}
                                 onClick={() => handleAgentSelect(agentKey)}
                                 title={isExperimentalOff ? `${config.label} — Experimental; click to enable in Settings` : config.label}
                                 aria-label={isExperimentalOff ? `${config.label} — Experimental; enable in Settings` : config.label}
                                 onMouseEnter={event => {
                                     const rect = event.currentTarget.getBoundingClientRect();
+                                    const container = railScrollRef.current;
+                                    const containerRect = container?.getBoundingClientRect();
+                                    const labels: AgentRailHoverLabel[] = [];
+                                    // Name every glyph that is visible in the rail, not
+                                    // just the hovered one; the influence falloff below
+                                    // makes the names read as one wave.
+                                    container?.querySelectorAll<HTMLElement>('[data-agent-rail-key]').forEach(element => {
+                                        const railKey = element.dataset.agentRailKey as AgentType | undefined;
+                                        if (!railKey) return;
+                                        const railIndex = railOrder.indexOf(railKey);
+                                        if (railIndex < 0) return;
+                                        const glyphRect = element.getBoundingClientRect();
+                                        const centerTop = glyphRect.top + glyphRect.height / 2;
+                                        if (containerRect && (centerTop < containerRect.top + 2 || centerTop > containerRect.bottom - 2)) return;
+                                        labels.push({ agent: railKey, index: railIndex, top: centerTop });
+                                    });
+                                    if (labels.length === 0) {
+                                        labels.push({ agent: agentKey, index, top: rect.top + rect.height / 2 });
+                                    }
                                     setRailHover({
                                         index,
                                         left: Math.max(rect.right + 10, 56),
-                                        top: rect.top + rect.height / 2,
+                                        labels,
                                     });
                                 }}
                                 className={`group relative flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-md transition-colors ${
@@ -657,7 +682,7 @@ export const Sidebar = (props: SidebarProps): React.ReactElement => {
                             >
                                 <span
                                     className="agent-rail-glyph relative flex h-[18px] w-[18px] items-center justify-center"
-                                    style={{ transform: `scale(${1 + railInfluence * 0.15})` }}
+                                    style={{ transform: `scale(${1 + railInfluence * 0.28})` }}
                                 >
                                     <Icon
                                         className="agent-glyph-pulse h-[18px] w-[18px]"
@@ -737,20 +762,43 @@ export const Sidebar = (props: SidebarProps): React.ReactElement => {
                     </div>
                 )}
             </aside>
-            {isCollapsed && railHover && hoveredRailConfig && typeof document !== 'undefined' && createPortal(
-                <div
-                    data-testid="agent-rail-hover-name"
-                    aria-hidden="true"
-                    className="agent-rail-name pointer-events-none fixed z-[45] whitespace-nowrap text-[12px] font-semibold tracking-tight"
-                    style={{
-                        left: railHover.left,
-                        top: railHover.top,
-                        color: hoveredRailColor,
-                        transform: 'translateY(-50%)',
-                        textShadow: '0 1px 3px rgba(0,0,0,0.9), 0 0 14px rgba(0,0,0,0.55)',
-                    }}
-                >
-                    {hoveredRailConfig.label}
+            {isCollapsed && railHover && typeof document !== 'undefined' && createPortal(
+                <div aria-hidden="true" className="pointer-events-none fixed inset-0 z-[45]">
+                    {railHover.labels.map(entry => {
+                        const config = agentConfig[entry.agent];
+                        if (!config) return null;
+                        const hexColor = agentThemeColors[entry.agent] || '#94a3b8';
+                        const influence = getAgentRailHoverInfluence(entry.index, railHover.index);
+                        const isHovered = entry.index === railHover.index;
+                        return (
+                            <div
+                                key={entry.agent}
+                                data-testid={isHovered ? 'agent-rail-hover-name' : undefined}
+                                className="agent-rail-name pointer-events-none absolute whitespace-nowrap font-semibold tracking-tight"
+                                style={{
+                                    left: railHover.left,
+                                    top: entry.top,
+                                    transform: 'translateY(-50%)',
+                                    textShadow: '0 1px 3px rgba(0,0,0,0.9), 0 0 14px rgba(0,0,0,0.55)',
+                                }}
+                            >
+                                <span
+                                    className="agent-rail-name-glyph inline-block"
+                                    style={{
+                                        color: hexColor,
+                                        // Every name stays legible; the hovered one is
+                                        // fully lit and its neighbours fade with distance.
+                                        opacity: 0.45 + influence * 0.55,
+                                        fontSize: `${11.5 + influence * 1.5}px`,
+                                        transform: `translateX(${(1 - influence) * -3}px) scale(${0.9 + influence * 0.16})`,
+                                        transformOrigin: 'left center',
+                                    }}
+                                >
+                                    {config.label}
+                                </span>
+                            </div>
+                        );
+                    })}
                 </div>,
                 document.body,
             )}

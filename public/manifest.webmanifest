@@ -75,7 +75,14 @@
       "action": "/?source=file-launch",
       "accept": {
         "application/octet-stream": [
-          ".tin"
+          ".tin",
+          ".ait"
+        ],
+        "application/json": [
+          ".ait"
+        ],
+        "application/vnd.landsurv.ait+json": [
+          ".ait"
         ],
         "application/xml": [
           ".xml",

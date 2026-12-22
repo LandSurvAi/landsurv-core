@@ -65,7 +65,13 @@ export const C3DExportPanel: React.FC<C3DExportPanelProps> = ({
   const [loading, setLoading] = useState(false);
   const [success, setSuccess] = useState(false);
   const [connectionStatus, setConnectionStatus] = useState<'checking' | 'connected' | 'disconnected' | null>(null);
+  const [error, setError] = useState<string | null>(null);
   const { addNotification } = useAppState();
+
+  const notifyError = useCallback((message: string) => {
+    setError(message);
+    addNotification({ kind: 'c3d-export', severity: 'error', title: 'Civil 3D Export', message });
+  }, [addNotification]);
 
   // Count available data
   const pointCount = sessionState.pointLists.reduce((sum, list) => sum + list.points.length, 0);
@@ -243,6 +249,7 @@ export const C3DExportPanel: React.FC<C3DExportPanelProps> = ({
       }
 
       const result = await response.json();
+      setError(null);
       setSuccess(true);
       
       // Show helpful next steps

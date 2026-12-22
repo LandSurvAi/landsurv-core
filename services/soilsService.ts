@@ -1,5 +1,6 @@
 import { SurveyLine, SoilMapUnit, MapAreaFeature } from '../types.ts';
-import { buildAreaLoops, areaCentroid, areaSquareUnits, wrapAreaLabelText } from '../utils/areaGeometry.ts';
+import { buildAreaLoops, areaCentroid, areaSquareUnits } from '../utils/areaGeometry.ts';
+import { makePointConverter, queryEsriFeatures } from './esriRestClient.ts';
 import type { SoilReportRow } from './femaReportPdf.ts';
 
 export type { SoilReportRow } from './femaReportPdf.ts';
@@ -20,6 +21,12 @@ export type { SoilReportRow } from './femaReportPdf.ts';
  */
 
 const SDA_URL = 'https://sdmdataaccess.nrcs.usda.gov/Tabular/post.rest';
+
+// Public USDA FPAC SSURGO map-unit polygons. Used when SDA (the primary
+// tabular/geometry endpoint) is unavailable or returns no rows — the SDA host
+// has had multi-day 502 outages that produce a bare browser `Failed to fetch`.
+const FPAC_SSURGO_URL =
+  'https://apps.geo.fpac.usda.gov/nrcs-geodata/rest/services/soils/cg_soils/MapServer/0';
 
 // Retained for backward-compat references elsewhere in the codebase.
 export const SSURGO_MAP_UNITS_URL = SDA_URL;
@@ -130,66 +137,31 @@ async function sdaPost(query: string): Promise<Response> {
   throw lastErr ?? new Error('SDA request failed');
 }
 
-/**
- * Fetch SSURGO soil map unit polygons within a WGS84 bbox via SDA SQL.
- *
- * `bboxWgs84` is [xmin, ymin, xmax, ymax] in WGS84 longitude/latitude.
- * `targetEpsg` is the project coordinate system. When undefined or 4326, raw
- * geographic coordinates are returned untransformed.
- */
-export async function fetchSsurgoSoils(
-  bboxWgs84: [number, number, number, number],
-  targetEpsg?: number,
+interface SoilPolygonRow {
+  mukey: string;
+  musym: string;
+  muname: string;
+  farmlndcl?: string;
+  acres?: number;
+  rings: number[][][];
+}
+
+/** Shared geometry/attribute builder for SDA WKT rows and FPAC features. */
+async function buildSoilsResult(
+  rows: SoilPolygonRow[],
+  sourceWkid: number,
+  targetEpsg: number | undefined,
+  queryUrl: string,
+  exceededTransferLimit: boolean,
 ): Promise<SoilsFetchResult> {
-  const [xmin, ymin, xmax, ymax] = bboxWgs84;
-
-  if (![xmin, ymin, xmax, ymax].every(v => Number.isFinite(v))) {
-    throw new Error(`Invalid bbox (non-finite values): [${xmin}, ${ymin}, ${xmax}, ${ymax}]`);
-  }
-  if (xmin >= xmax || ymin >= ymax) {
-    throw new Error(`Degenerate bbox (min ≥ max): [${xmin}, ${ymin}, ${xmax}, ${ymax}]`);
-  }
-
-  // Build a closed CCW polygon WKT in WGS84 lon/lat for the bbox.
-  const bboxWkt =
-    `POLYGON((${xmin} ${ymin}, ${xmax} ${ymin}, ${xmax} ${ymax}, ${xmin} ${ymax}, ${xmin} ${ymin}))`;
-
-  // SDA SQL — use the spatial-index-optimized stored procedure
-  // `SDA_Get_Mupolygonkey_from_intersection_with_WktWgs84` to pre-filter
-  // candidate polygons by intersection (orders of magnitude faster than a
-  // raw `STIntersects` scan), then join to `mupolygon` + `mapunit` to pull
-  // geometry and attributes. Capped at 5000 rows.
-  const sql = `
-SELECT TOP 5000
-  mu.mukey,
-  mu.musym,
-  mu.muname,
-  mu.farmlndcl,
-  mu.muacres,
-  mp.mupolygongeo.STAsText() AS wkt
-FROM mupolygon mp
-INNER JOIN mapunit mu ON mu.mukey = mp.mukey
-INNER JOIN SDA_Get_Mupolygonkey_from_intersection_with_WktWgs84('${bboxWkt}') AS k
-  ON k.mupolygonkey = mp.mupolygonkey
-`.trim();
-
-  const resp = await sdaPost(sql);
-  if (!resp.ok) {
-    const text = await resp.text().catch(() => '');
-    throw new Error(`SDA request failed: ${resp.status} ${resp.statusText}${text ? ` — ${text.slice(0, 200)}` : ''}`);
-  }
-  const data = await resp.json().catch(() => null);
-  if (!data) throw new Error('SDA returned empty / non-JSON response.');
-
-  const rows: unknown[][] = data?.Table ?? [];
-
-  // Reproject WGS84 → targetEpsg per vertex if a project CRS is supplied.
   let ptConvert: ((xy: [number, number]) => [number, number]) | null = null;
-  if (targetEpsg && targetEpsg !== 4326) {
-    try {
-      const proj4mod = (await import('proj4')).default;
-      ptConvert = (xy) => proj4mod('EPSG:4326', `EPSG:${targetEpsg}`, xy) as [number, number];
-    } catch { /* keep WGS84 coords */ }
+  if (targetEpsg && targetEpsg !== sourceWkid) {
+    ptConvert = await makePointConverter(sourceWkid, targetEpsg);
+    if (!ptConvert) {
+      throw new Error(
+        `Soil polygons are EPSG:${sourceWkid}; no converter to project EPSG:${targetEpsg} is registered.`,
+      );
+    }
   }
 
   const lines: SurveyLine[] = [];
@@ -199,14 +171,7 @@ INNER JOIN SDA_Get_Mupolygonkey_from_intersection_with_WktWgs84('${bboxWkt}') AS
 
   for (let rowIndex = 0; rowIndex < rows.length; rowIndex++) {
     const row = rows[rowIndex];
-    const [mukeyRaw, musymRaw, munameRaw, farmlndclRaw, muacresRaw, wktRaw] = row as [
-      string | number, string, string, string | null, string | number | null, string,
-    ];
-    const mukey = String(mukeyRaw ?? '');
-    const musym = (musymRaw ?? 'UNKNOWN').toString().toUpperCase();
-    const muname = munameRaw ?? '';
-    const farmlndcl = farmlndclRaw ?? undefined;
-    const acres = muacresRaw == null ? undefined : Number(muacresRaw);
+    const { mukey, musym, muname, farmlndcl, acres, rings } = row;
 
     zoneCounts[musym] = (zoneCounts[musym] || 0) + 1;
 
@@ -222,7 +187,6 @@ INNER JOIN SDA_Get_Mupolygonkey_from_intersection_with_WktWgs84('${bboxWkt}') AS
       });
     }
 
-    const rings = parseWktPolygon(wktRaw || '');
     const layerName = `SOILS-${musym}`;
 
     // One MapAreaFeature per SSURGO row so each polygon gets its own hatch
@@ -230,7 +194,8 @@ INNER JOIN SDA_Get_Mupolygonkey_from_intersection_with_WktWgs84('${bboxWkt}') AS
     const loops = buildAreaLoops(rings, ptConvert);
     const centroid = areaCentroid(loops);
     if (loops.length > 0 && centroid) {
-      const labelLines = [`SOIL ${musym}`, ...wrapAreaLabelText(muname, 34, 2)];
+      // Map-unit symbol only (e.g. BaB, Cy); the series name lives in attributes.
+      const labelLines = [musym];
       areas.push({
         id: `ssurgo-${rowIndex}-${mukey || musym}`.replace(/[^A-Za-z0-9_-]+/g, '-'),
         source: 'ssurgo-soils',
@@ -276,9 +241,136 @@ INNER JOIN SDA_Get_Mupolygonkey_from_intersection_with_WktWgs84('${bboxWkt}') AS
     mapUnits: Array.from(mapUnitMap.values()),
     featureCount: rows.length,
     zoneCounts,
-    exceededTransferLimit: rows.length >= 5000,
-    queryUrl: SDA_URL,
+    exceededTransferLimit,
+    queryUrl,
   };
+}
+
+/** Fallback source: public USDA FPAC SSURGO map-unit polygons (EPSG:4326). */
+async function fetchFpacSoils(
+  bboxWgs84: [number, number, number, number],
+  targetEpsg?: number,
+): Promise<SoilsFetchResult> {
+  const result = await queryEsriFeatures<Record<string, unknown>>({
+    url: FPAC_SSURGO_URL,
+    bboxWgs84,
+    outFields: 'musym,muname,mukey,farmlndcl,areasymbol',
+    autoGeneralizePxBudget: 6000,
+    timeoutMs: 25_000,
+    retries: 1,
+    maxPages: 2,
+  });
+
+  const rows: SoilPolygonRow[] = [];
+  for (const feature of result.features) {
+    const rings = feature.geometry?.rings;
+    if (!rings || rings.length === 0) continue;
+    const attrs = feature.attributes ?? {};
+    const read = (name: string): string => {
+      const key = Object.keys(attrs).find(k => k.toLowerCase() === name);
+      const value = key ? attrs[key] : undefined;
+      return value == null ? '' : String(value);
+    };
+    rows.push({
+      mukey: read('mukey'),
+      musym: (read('musym') || 'UNKNOWN').toUpperCase(),
+      muname: read('muname'),
+      farmlndcl: read('farmlndcl') || undefined,
+      rings,
+    });
+  }
+
+  return buildSoilsResult(rows, result.outWkid, targetEpsg, FPAC_SSURGO_URL, result.truncated);
+}
+
+/**
+ * Fetch SSURGO soil map unit polygons within a WGS84 bbox. Tries SDA SQL
+ * first, then the public FPAC map-unit service when SDA is down or empty.
+ *
+ * `bboxWgs84` is [xmin, ymin, xmax, ymax] in WGS84 longitude/latitude.
+ * `targetEpsg` is the project coordinate system. When undefined or 4326, raw
+ * geographic coordinates are returned untransformed.
+ */
+export async function fetchSsurgoSoils(
+  bboxWgs84: [number, number, number, number],
+  targetEpsg?: number,
+): Promise<SoilsFetchResult> {
+  const [xmin, ymin, xmax, ymax] = bboxWgs84;
+
+  if (![xmin, ymin, xmax, ymax].every(v => Number.isFinite(v))) {
+    throw new Error(`Invalid bbox (non-finite values): [${xmin}, ${ymin}, ${xmax}, ${ymax}]`);
+  }
+  if (xmin >= xmax || ymin >= ymax) {
+    throw new Error(`Degenerate bbox (min ≥ max): [${xmin}, ${ymin}, ${xmax}, ${ymax}]`);
+  }
+
+  // Build a closed CCW polygon WKT in WGS84 lon/lat for the bbox.
+  const bboxWkt =
+    `POLYGON((${xmin} ${ymin}, ${xmax} ${ymin}, ${xmax} ${ymax}, ${xmin} ${ymax}, ${xmin} ${ymin}))`;
+
+  // SDA SQL — use the spatial-index-optimized stored procedure
+  // `SDA_Get_Mupolygonkey_from_intersection_with_WktWgs84` to pre-filter
+  // candidate polygons by intersection (orders of magnitude faster than a
+  // raw `STIntersects` scan), then join to `mupolygon` + `mapunit` to pull
+  // geometry and attributes. Capped at 5000 rows.
+  const sql = `
+SELECT TOP 5000
+  mu.mukey,
+  mu.musym,
+  mu.muname,
+  mu.farmlndcl,
+  mu.muacres,
+  mp.mupolygongeo.STAsText() AS wkt
+FROM mupolygon mp
+INNER JOIN mapunit mu ON mu.mukey = mp.mukey
+INNER JOIN SDA_Get_Mupolygonkey_from_intersection_with_WktWgs84('${bboxWkt}') AS k
+  ON k.mupolygonkey = mp.mupolygonkey
+`.trim();
+
+  let sdaFailure = '';
+  try {
+    const resp = await sdaPost(sql);
+    if (!resp.ok) {
+      const text = await resp.text().catch(() => '');
+      const detail = text.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 160);
+      sdaFailure = `USDA Soil Data Access returned ${resp.status} ${resp.statusText}` +
+        (detail ? ` (${detail})` : '');
+    } else {
+      const data = await resp.json().catch(() => null);
+      if (!data) {
+        sdaFailure = 'USDA Soil Data Access returned an empty / non-JSON response';
+      } else {
+        const rows: unknown[][] = data?.Table ?? [];
+        if (rows.length > 0) {
+          const polygons: SoilPolygonRow[] = rows.map(row => {
+            const [mukeyRaw, musymRaw, munameRaw, farmlndclRaw, muacresRaw, wktRaw] = row as [
+              string | number, string, string, string | null, string | number | null, string,
+            ];
+            const acres = muacresRaw == null ? undefined : Number(muacresRaw);
+            return {
+              mukey: String(mukeyRaw ?? ''),
+              musym: (musymRaw ?? 'UNKNOWN').toString().toUpperCase(),
+              muname: munameRaw ?? '',
+              farmlndcl: farmlndclRaw ?? undefined,
+              acres: Number.isFinite(acres) ? acres : undefined,
+              rings: parseWktPolygon(wktRaw || ''),
+            };
+          });
+          return buildSoilsResult(polygons, 4326, targetEpsg, SDA_URL, rows.length >= 5000);
+        }
+        sdaFailure = 'USDA Soil Data Access returned no map units for this area';
+      }
+    }
+  } catch (err) {
+    sdaFailure = `USDA Soil Data Access request failed: ${err instanceof Error ? err.message : String(err)}`;
+  }
+
+  try {
+    return await fetchFpacSoils(bboxWgs84, targetEpsg);
+  } catch (err) {
+    const fpacFailure = err instanceof Error ? err.message : String(err);
+    throw new Error(`${sdaFailure}. USDA FPAC SSURGO fallback also failed: ${fpacFailure}`);
+  }
 }
 
 /**
@@ -286,8 +378,8 @@ INNER JOIN SDA_Get_Mupolygonkey_from_intersection_with_WktWgs84('${bboxWkt}') AS
  * Returns a map of mukey → tabular record with hydrologic group, drainage class,
  * taxonomy, and farmland classification.
  *
- * CORS: SDA supports cross-origin from the browser. Falls back to an empty
- * record per MUKEY if the request fails (network or CORS restriction).
+ * Falls back to an empty record per MUKEY if SDA is unreachable. Geometry
+ * loading has its own FPAC fallback in fetchSsurgoSoils.
  */
 export async function fetchSoilReport(
   mukeys: string[],

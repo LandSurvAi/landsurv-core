@@ -42,9 +42,15 @@ export function isVegetationPixel(r: number, g: number, b: number): boolean {
   const maxC = Math.max(r, g, b);
   const minC = Math.min(r, g, b);
   const sat = maxC === 0 ? 0 : (maxC - minC) / maxC;
-  // Canopy in NAIP/satellite is usually dark green with green dominant over
-  // both red and blue; grass is brighter with the same green dominance.
-  return (g > r + 8 && g > b + 4) || (g > 95 && sat > 0.20 && g > r);
+  const lum = r * 0.299 + g * 0.587 + b * 0.114;
+  const excessGreen = 2 * g - r - b;
+
+  // A green cast is not enough: weathered asphalt, concrete, and green-tinted
+  // shadows can all have g > r. Require a real excess-green signal plus enough
+  // chroma, with a darker-canopy exception for shaded leaves.
+  if (g < 38 || excessGreen < 18) return false;
+  if (sat >= 0.14) return true;
+  return lum < 105 && excessGreen >= 24 && sat >= 0.10;
 }
 
 export function isPavementPixel(r: number, g: number, b: number): boolean {

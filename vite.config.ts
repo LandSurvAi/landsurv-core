@@ -2,6 +2,7 @@
 import react from '@vitejs/plugin-react';
 import * as fs from 'fs';
 import * as path from 'path';
+import { generateSeoArtifacts } from './seo/generate';
 
 /**
  * PDF.js loads its worker, WASM decoders, CMaps, standard fonts and ICC
@@ -21,23 +22,8 @@ const copyPdfjsAssets = () => {
 };
 
 export default defineConfig(({ mode }) => {
-    // Try to get GEMINI_API_KEY from multiple sources:
-    // 1. Environment variable (set during Docker build or manually)
-    // 2. .env file in root (for local development)
-    let geminiKey = process.env.GEMINI_API_KEY || '';
-    
-    if (!geminiKey) {
-        try {
-            const envContent = fs.readFileSync('.env', 'utf-8');
-            const match = envContent.match(/GEMINI_API_KEY\s*=\s*(.+)/);
-            if (match) {
-                geminiKey = match[1].trim();
-            }
-        } catch (e) {
-            console.warn('Could not read .env file');
-        }
-    }
-    
+    // API keys are never injected into the client bundle. Browser requests
+    // go through the backend proxy or use a user-provided key at runtime.
     const env = loadEnv(mode, '.', '');
     
     // Generate version string from timestamp for cache busting
@@ -124,12 +110,30 @@ export default defineConfig(({ mode }) => {
             return html
               .replaceAll('__LANDSURV_META_TITLE__', localMetadata.title)
               .replaceAll('__LANDSURV_META_DESCRIPTION__', localMetadata.description)
-              .replaceAll('__LANDSURV_META_URL__', localMetadata.url);
+              .replaceAll('__LANDSURV_META_URL__', localMetadata.url)
+              .replaceAll('__LANDSURV_META_ROBOTS__', 'index, follow');
+          },
+        },
+        {
+          // Emit per-host pre-rendered HTML shells, per-host sitemaps, and the
+          // sitemap index after Vite has written dist/index.html. nginx serves
+          // the shell for "/" and the sitemap for "/sitemap.xml" by Host.
+          name: 'landsurv-seo-artifacts',
+          apply: 'build',
+          closeBundle() {
+            const summary = generateSeoArtifacts({ distDir: path.resolve('dist') });
+            console.log(
+              `[SEO] Generated ${summary.shellCount} host shells and ${summary.sitemapCount} sitemaps`,
+            );
           },
         },
       ],
       build: {
-        sourcemap: true, // Generate source maps for production debugging
+        // Sourcemap generation for the ~14 MB App chunk costs several GB of peak
+        // memory during chunk rendering. Cloud Build workers are 8 GB (the
+        // project cannot get a larger machine type in us-west1), so the Docker
+        // build sets LANDSURV_SOURCEMAP=false. Local builds keep their maps.
+        sourcemap: process.env.LANDSURV_SOURCEMAP !== 'false',
         modulePreload: {
           polyfill: false, // Disable preload polyfill to avoid crossorigin warnings
         },
@@ -161,8 +165,11 @@ export default defineConfig(({ mode }) => {
         },
       },
       define: {
-        'process.env.API_KEY': JSON.stringify(geminiKey),
-        'process.env.GEMINI_API_KEY': JSON.stringify(geminiKey),
+        // The browser has no `process`. Production builds already replace
+        // `process.env` with an empty object, but dev left it untouched and
+        // crashed at module load (for example gnssProcessingService.ts),
+        // so the app never mounted and the static SEO shell stayed on screen.
+        'process.env': '{}',
         'import.meta.env.VITE_APP_VERSION': JSON.stringify(buildVersion)
       }
     };

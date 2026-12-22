@@ -1,14 +1,32 @@
 import { useState, useEffect, useCallback } from 'react';
 import { PROVIDER_KEY_STORAGE, resolveKeyProvider, hasAnyProviderKey } from '../services/providerKeys.ts';
-const USAGE_START_STORAGE = 'landsurv_usage_start';
+import {
+  clearSuperUserSession,
+  hasStoredSuperUserSession,
+  requestSuperUserSession,
+  verifyStoredSuperUserSession,
+} from '../utils/superUserAccess.ts';
+
+/**
+ * Usage-credentials hook.
+ *
+ * The historical 4h-on / 4h-off free cycle is gone: Free CAD keeps its lifetime
+ * prompt allowance and every CAD tool, and paid plans (BYOK / Business CAD) replace
+ * the pause. The public shape stays the same so existing callers keep working,
+ * but `isLocked` is always false and `timeUntilAvailable` is always 0.
+ *
+ * What still lives here: provider/service key state, cached service access,
+ * superuser mode, and compute credits. These feed the key-status UI and the
+ * remaining legacy `lsa_` entitlements.
+ */
+
 const API_KEY_STORAGE = 'landsurv_user_api_key';
 const SERVICE_KEY_STORAGE = 'landsurv_service_key';
 const SERVICE_EXPIRY_STORAGE = 'landsurv_service_access_expires_at';
 const SERVICE_TIMER_OVERRIDE_STORAGE = 'landsurv_service_disable_free_cycle_timer';
 const CREDITS_STORAGE = 'landsurv_compute_credits';
 const SUPERUSER_STORAGE = 'landsurv_superuser';
-const SECRET_PASSWORD = 's3cur3s3cur3';
-const DEFAULT_CYCLE_DURATION_SECONDS = 4 * 60 * 60;
+const NOMINAL_CYCLE_SECONDS = 4 * 60 * 60;
 
 interface UseUsageTimerReturn {
   elapsedTime: number;
@@ -23,12 +41,14 @@ interface UseUsageTimerReturn {
   isLocked: boolean;
   isInitialized: boolean;
   unlockWithApiKey: (apiKey: string) => boolean;
-  unlockWithServiceKey: (serviceKey: string) => Promise<'active' | 'expired' | 'invalid'>;
+  unlockWithSuperUserPassword: (password: string) => Promise<boolean>;
+  unlockWithServiceKey: (serviceKey: string) => Promise<'active' | 'expired' | 'invalid' | 'claim_required'>;
   resetTimer: () => void;
   addCredits: (amount: number) => void;
 }
 
 interface ServiceKeyVerification {
+  requiresRecipientEmail?: boolean;
   user?: {
     keyPurpose?: string;
     serviceAccessExpiresAt?: string;
@@ -38,14 +58,8 @@ interface ServiceKeyVerification {
 }
 
 export const useUsageTimer = (
-  cycleDurationSeconds = DEFAULT_CYCLE_DURATION_SECONDS
+  _cycleDurationSeconds = NOMINAL_CYCLE_SECONDS
 ): UseUsageTimerReturn => {
-  const safeCycleDuration = Math.max(1, Math.floor(cycleDurationSeconds));
-  const totalCycleSeconds = safeCycleDuration * 2;
-  const [elapsedTime, setElapsedTime] = useState(0);
-  const [cycleLocked, setCycleLocked] = useState(false);
-  const [remainingTime, setRemainingTime] = useState(safeCycleDuration);
-  const [timeUntilAvailable, setTimeUntilAvailable] = useState(0);
   const [hasApiKey, setHasApiKey] = useState(false);
   const [hasLandSurvKey, setHasLandSurvKey] = useState(false);
   const [hasServiceAccess, setHasServiceAccess] = useState(false);
@@ -53,29 +67,6 @@ export const useUsageTimer = (
   const [isSuperUser, setIsSuperUser] = useState(false);
   const [computeCredits, setComputeCredits] = useState(0);
   const [isInitialized, setIsInitialized] = useState(false);
-
-  const updateCycle = useCallback(() => {
-    const disableTimer = Boolean(
-      localStorage.getItem(SERVICE_TIMER_OVERRIDE_STORAGE) === 'true' ||
-      localStorage.getItem(SERVICE_KEY_STORAGE)?.startsWith('lsa_') ||
-      localStorage.getItem(API_KEY_STORAGE)?.startsWith('lsa_')
-    );
-
-    let startTimestamp = Number(localStorage.getItem(USAGE_START_STORAGE));
-    if (!Number.isFinite(startTimestamp) || startTimestamp <= 0 || startTimestamp > Date.now()) {
-      startTimestamp = Date.now();
-      localStorage.setItem(USAGE_START_STORAGE, String(startTimestamp));
-    }
-
-    const elapsedSeconds = Math.max(0, Math.floor((Date.now() - startTimestamp) / 1000));
-    const positionInCycle = elapsedSeconds % totalCycleSeconds;
-    const locked = disableTimer ? false : positionInCycle >= safeCycleDuration;
-
-    setElapsedTime(elapsedSeconds);
-    setCycleLocked(locked);
-    setRemainingTime(disableTimer ? safeCycleDuration : (locked ? 0 : safeCycleDuration - positionInCycle));
-    setTimeUntilAvailable(disableTimer ? 0 : (locked ? totalCycleSeconds - positionInCycle : 0));
-  }, [safeCycleDuration, totalCycleSeconds]);
 
   const applyCachedServiceAccess = useCallback(() => {
     const expiresAt = localStorage.getItem(SERVICE_EXPIRY_STORAGE);
@@ -93,7 +84,7 @@ export const useUsageTimer = (
     }
   }, []);
 
-  const verifyServiceKey = useCallback(async (serviceKey: string): Promise<'active' | 'expired' | 'invalid'> => {
+  const verifyServiceKey = useCallback(async (serviceKey: string): Promise<'active' | 'expired' | 'invalid' | 'claim_required'> => {
     try {
       const response = await fetch('/api/auth/verify', {
         headers: { Authorization: `Bearer ${serviceKey}` },
@@ -114,6 +105,12 @@ export const useUsageTimer = (
         return 'invalid';
       }
       const verification = await response.json() as ServiceKeyVerification;
+      if (verification.requiresRecipientEmail) {
+        setHasLandSurvKey(true);
+        setHasServiceAccess(false);
+        setHasApiKey(true);
+        return 'claim_required';
+      }
       const user = verification.user;
       const disableFreeCycleTimer = user?.disableFreeCycleTimer === true;
 
@@ -160,19 +157,29 @@ export const useUsageTimer = (
   useEffect(() => {
     const loadState = () => {
       const storedApiKey = localStorage.getItem(API_KEY_STORAGE);
-      const storedSuperUser = localStorage.getItem(SUPERUSER_STORAGE);
+      const storedSuperUser = hasStoredSuperUserSession();
       const storedCredits = Number(localStorage.getItem(CREDITS_STORAGE) || 0);
       const storedServiceKey = localStorage.getItem(SERVICE_KEY_STORAGE) || (storedApiKey?.startsWith('lsa_') ? storedApiKey : null);
       const hasLsa = Boolean(storedServiceKey?.startsWith('lsa_') || storedApiKey?.startsWith('lsa_'));
       setComputeCredits(Number.isFinite(storedCredits) ? storedCredits : 0);
-      setIsSuperUser(storedSuperUser === 'true');
-      setHasApiKey(storedSuperUser === 'true' || Boolean(storedApiKey?.trim()) || Boolean(storedServiceKey?.trim()) || hasLsa || hasAnyProviderKey());
+      setIsSuperUser(storedSuperUser);
+      setHasApiKey(storedSuperUser || Boolean(storedApiKey?.trim()) || Boolean(storedServiceKey?.trim()) || hasLsa || hasAnyProviderKey());
       applyCachedServiceAccess();
-      updateCycle();
       setIsInitialized(true);
 
       setHasLandSurvKey(Boolean(storedServiceKey || storedApiKey?.startsWith('lsa_')));
       if (storedServiceKey) void verifyServiceKey(storedServiceKey);
+
+      // A stored session is only a cache: confirm it with the server and drop it
+      // when the server rejects it.
+      if (storedSuperUser) {
+        void verifyStoredSuperUserSession().then(ok => {
+          if (!ok) {
+            setIsSuperUser(false);
+            localStorage.removeItem(SUPERUSER_STORAGE);
+          }
+        });
+      }
     };
 
     loadState();
@@ -187,27 +194,10 @@ export const useUsageTimer = (
       window.removeEventListener('storage', handleStorageChange);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [applyCachedServiceAccess, updateCycle, verifyServiceKey]);
-
-  useEffect(() => {
-    updateCycle();
-    const interval = window.setInterval(() => {
-      updateCycle();
-      applyCachedServiceAccess();
-    }, 1000);
-    return () => window.clearInterval(interval);
-  }, [applyCachedServiceAccess, updateCycle]);
+  }, [applyCachedServiceAccess, verifyServiceKey]);
 
   const unlockWithApiKey = useCallback((apiKey: string): boolean => {
     const trimmedKey = apiKey.trim();
-
-    if (trimmedKey === SECRET_PASSWORD) {
-      setHasApiKey(true);
-      setIsSuperUser(true);
-      localStorage.setItem(SUPERUSER_STORAGE, 'true');
-      localStorage.removeItem(API_KEY_STORAGE);
-      return true;
-    }
 
     if (trimmedKey.length < 20) {
       return false;
@@ -219,7 +209,7 @@ export const useUsageTimer = (
     const provider = resolveKeyProvider(trimmedKey);
     const slot = provider === 'landsurv' ? API_KEY_STORAGE : PROVIDER_KEY_STORAGE[provider];
     localStorage.setItem(slot, trimmedKey);
-    localStorage.removeItem(SUPERUSER_STORAGE);
+    clearSuperUserSession();
     setHasApiKey(true);
     setIsSuperUser(false);
     if (trimmedKey.startsWith('lsa_')) {
@@ -229,14 +219,22 @@ export const useUsageTimer = (
     return true;
   }, [verifyServiceKey]);
 
-  const unlockWithServiceKey = useCallback(async (serviceKey: string): Promise<'active' | 'expired' | 'invalid'> => {
+  const unlockWithSuperUserPassword = useCallback(async (password: string): Promise<boolean> => {
+    const session = await requestSuperUserSession(password);
+    if (!session) return false;
+    localStorage.removeItem(API_KEY_STORAGE);
+    setHasApiKey(true);
+    setIsSuperUser(true);
+    return true;
+  }, []);
+
+  const unlockWithServiceKey = useCallback(async (serviceKey: string): Promise<'active' | 'expired' | 'invalid' | 'claim_required'> => {
     const trimmedKey = serviceKey.trim();
     if (!trimmedKey.startsWith('lsa_') || trimmedKey.length < 20) return 'invalid';
     return verifyServiceKey(trimmedKey);
   }, [verifyServiceKey]);
 
   const resetTimer = useCallback(() => {
-    localStorage.setItem(USAGE_START_STORAGE, String(Date.now()));
     localStorage.removeItem(API_KEY_STORAGE);
     localStorage.removeItem(PROVIDER_KEY_STORAGE.openai);
     localStorage.removeItem(PROVIDER_KEY_STORAGE.xai);
@@ -244,34 +242,19 @@ export const useUsageTimer = (
     localStorage.removeItem(SERVICE_KEY_STORAGE);
     localStorage.removeItem(SERVICE_EXPIRY_STORAGE);
     localStorage.removeItem(SERVICE_TIMER_OVERRIDE_STORAGE);
-    localStorage.removeItem(SUPERUSER_STORAGE);
-    setElapsedTime(0);
-    setCycleLocked(false);
-    setRemainingTime(safeCycleDuration);
-    setTimeUntilAvailable(0);
+    clearSuperUserSession();
     setHasApiKey(false);
     setHasLandSurvKey(false);
     setHasServiceAccess(false);
     setServiceAccessExpiresAt(null);
     setIsSuperUser(false);
-  }, [safeCycleDuration]);
+  }, []);
 
   const addCredits = useCallback((amount: number) => {
     const newTotal = computeCredits + amount;
     setComputeCredits(newTotal);
     localStorage.setItem(CREDITS_STORAGE, newTotal.toString());
   }, [computeCredits]);
-
-  const isTimerDisabled = Boolean(
-    isSuperUser ||
-    hasServiceAccess ||
-    hasLandSurvKey ||
-    (typeof localStorage !== 'undefined' && (
-      localStorage.getItem(SERVICE_TIMER_OVERRIDE_STORAGE) === 'true' ||
-      Boolean(localStorage.getItem(SERVICE_KEY_STORAGE)?.startsWith('lsa_')) ||
-      Boolean(localStorage.getItem(API_KEY_STORAGE)?.startsWith('lsa_'))
-    ))
-  );
 
   return {
     hasApiKey,
@@ -280,12 +263,13 @@ export const useUsageTimer = (
     serviceAccessExpiresAt,
     isSuperUser,
     computeCredits,
-    elapsedTime,
-    remainingTime: isTimerDisabled ? safeCycleDuration : remainingTime,
-    timeUntilAvailable: isTimerDisabled ? 0 : timeUntilAvailable,
+    elapsedTime: 0,
+    remainingTime: NOMINAL_CYCLE_SECONDS,
+    timeUntilAvailable: 0,
     isInitialized,
-    isLocked: isTimerDisabled ? false : cycleLocked,
+    isLocked: false,
     unlockWithApiKey,
+    unlockWithSuperUserPassword,
     unlockWithServiceKey,
     resetTimer,
     addCredits,

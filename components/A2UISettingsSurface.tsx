@@ -11,9 +11,13 @@ import {
 } from '../types.ts';
 import { DEFAULT_SETTINGS } from '../utils/sessionDefaults.ts';
 import { LINEAR_UNIT_OPTIONS, type LinearUnit } from '../utils/linearUnits.ts';
-import { projectionStates, projectionZones } from '../utils/projections.ts';
+import { projectionDisplayCode, projectionStates, projectionZones } from '../utils/projections.ts';
 import { detectProjectionFromBrowser } from '../utils/autoProjection.ts';
+import { projectionCodeLabel } from '../utils/projectionHealth.ts';
+import { DEFAULT_PASDA_SOURCE } from '../utils/pasdaImagery.ts';
+import { MapBasemapProviderSelect } from './MapBasemapProviderSelect.tsx';
 import GlobalCrsPicker from './GlobalCrsPicker.tsx';
+import ProjectionHealthPanel from './ProjectionHealthPanel.tsx';
 import {
   WebGpuBasemap,
   getGpuPowerPreference,
@@ -73,7 +77,7 @@ const SECTION_META: Record<
   imagery: {
     label: 'Map Imagery',
     title: 'Map Imagery Overlay',
-    subtitle: 'Enable NAIP or Google Static Maps imagery overlay, map type, resolution, and opacity.',
+    subtitle: 'Enable NAIP, PASDA, any US State GIS clearinghouse, USGS Topo/3DEP Hillshade, or Google Static Maps.',
   },
   'command-bar': {
     label: 'Command Bar',
@@ -141,10 +145,10 @@ export const A2UISettingsSurface: React.FC<A2UISettingsSurfaceProps> = ({
   settingsSummary,
   onOpenFullscreen,
   activeModel,
-  availableModels = ['auto', 'gemini-4-carbon', 'gemini-4-hydrogen', 'gemini-4-argon', 'gemini-3.8-flash', 'gemini-3.7-flash', 'claude-sonnet-5', 'claude-opus-5'],
+  availableModels = ['auto', 'gemini-4-neon', 'gemini-helium', 'gemini-4-carbon', 'gemini-4-argon', 'gemini-3.8-flash', 'gemini-3.7-flash', 'claude-sonnet-5', 'claude-opus-5'],
   onModelChange,
   autoHighThinkingModel,
-  autoHighThinkingOptions = ['gemini-4-carbon', 'gemini-4-argon', 'gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.7-flash', 'claude-sonnet-5', 'claude-opus-5'],
+      autoHighThinkingOptions = ['gemini-4-neon', 'gemini-helium', 'gemini-4-carbon', 'gemini-4-argon', 'gemini-3.8-flash', 'gemini-3.7-flash', 'claude-sonnet-5', 'claude-opus-5'],
   onAutoHighThinkingModelChange,
   onApplyClusterProjection,
   projectBboxWgs84,
@@ -199,7 +203,7 @@ export const A2UISettingsSurface: React.FC<A2UISettingsSurfaceProps> = ({
       updateSetting('projection', detected.projection);
       onGpsFixDetected?.({ latitude: detected.latitude, longitude: detected.longitude });
       setProjectionStatus(
-        `Applied ${detected.projection.zoneName ?? 'the local CRS'} (EPSG:${detected.projection.epsg ?? '—'}) from your GPS location.`,
+        `Applied ${detected.projection.zoneName ?? 'the local CRS'} (${projectionDisplayCode(detected.projection.epsg)}) from your GPS location.`,
       );
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -288,9 +292,11 @@ export const A2UISettingsSurface: React.FC<A2UISettingsSurfaceProps> = ({
         enabled: false,
         apiKey: '',
         mapType: 'naip',
+        pasdaSource: DEFAULT_PASDA_SOURCE,
         opacity: 1.0,
         scale: 2,
         showLabels: true,
+        tileRadiusFt: 250,
         ...(prev.googleMaps ?? {}),
         ...patch,
       },
@@ -550,7 +556,7 @@ export const A2UISettingsSurface: React.FC<A2UISettingsSurfaceProps> = ({
               className="h-4 w-4 accent-cyan-400"
             />
             <span className="text-[11px] font-medium text-slate-200">
-              Point Efficiency Mode — on by default; compress crowded points into tiny pink X markers and skip labels until zoomed in
+              Point Efficiency Mode — off by default; compress crowded points into tiny pink X markers and skip labels until zoomed in. Large imports offer to switch it on.
             </span>
           </label>
         </div>
@@ -640,7 +646,7 @@ export const A2UISettingsSurface: React.FC<A2UISettingsSurfaceProps> = ({
               <option value="">Select Zone…</option>
               {availableZones.map(z => (
                 <option key={z.epsg} value={z.epsg}>
-                  {z.name} (EPSG:{z.epsg})
+                  {z.name} ({projectionCodeLabel(z.epsg)})
                 </option>
               ))}
             </select>
@@ -650,10 +656,21 @@ export const A2UISettingsSurface: React.FC<A2UISettingsSurfaceProps> = ({
             Active CRS:{' '}
             <strong className="font-mono text-sky-200">
               {settings.projection?.epsg
-                ? `${settings.projection.zoneName || 'Custom'} (EPSG:${settings.projection.epsg})`
+                ? `${settings.projection.zoneName || 'Custom'} (${projectionCodeLabel(settings.projection.epsg)})`
                 : 'None selected'}
             </strong>
           </div>
+
+          <ProjectionHealthPanel
+            projection={settings.projection}
+            bbox={projectBboxWgs84 ?? null}
+            gpsPosition={gpsPosition ?? null}
+            onApplyZone={(epsg, zoneName) => {
+              updateSetting('projection', { ...settings.projection, zoneName, epsg });
+              setProjectionError(null);
+              setProjectionStatus(`Applied ${zoneName} (zone ${epsg}) from the distortion comparison.`);
+            }}
+          />
 
           <div className="border-t border-white/[0.07] pt-3 sm:col-span-2">
             <GlobalCrsPicker
@@ -664,7 +681,7 @@ export const A2UISettingsSurface: React.FC<A2UISettingsSurfaceProps> = ({
                 updateSetting('projection', projection);
                 setProjectionError(null);
                 setProjectionStatus(
-                  `Applied ${projection.zoneName ?? 'custom CRS'} (EPSG:${projection.epsg ?? '—'}).`,
+                  `Applied ${projection.zoneName ?? 'custom CRS'} (${projectionDisplayCode(projection.epsg)}).`,
                 );
               }}
             />
@@ -687,22 +704,43 @@ export const A2UISettingsSurface: React.FC<A2UISettingsSurfaceProps> = ({
             </span>
           </label>
 
-          <div>
+          <label className="flex cursor-pointer items-center gap-2 sm:col-span-2">
+            <input
+              type="checkbox"
+              checked={settings.googleMaps?.tileDownloadsEnabled ?? true}
+              onChange={e => updateGoogleMaps({ tileDownloadsEnabled: e.target.checked })}
+              aria-label="Fetch new map tiles on pan and zoom"
+              className="h-4 w-4 accent-cyan-400"
+            />
+            <span className="text-[11px] text-slate-200">
+              Fetch new map tiles on pan/zoom (drawn tiles stay visible)
+            </span>
+          </label>
+
+          <label className="flex cursor-pointer items-center gap-2 sm:col-span-2">
+            <input
+              type="checkbox"
+              checked={settings.googleMaps?.showDownloadOverlay ?? true}
+              onChange={e => updateGoogleMaps({ showDownloadOverlay: e.target.checked })}
+              aria-label="Show download percentage overlay on canvas"
+              className="h-4 w-4 accent-cyan-400"
+            />
+            <span className="text-[11px] text-slate-200">
+              Show map progress halos &amp; percentage overlay on canvas
+            </span>
+          </label>
+
+          <div className="sm:col-span-2">
             <label htmlFor="a2ui-imagery-type" className="mb-1 block text-[9.5px] font-semibold uppercase tracking-wider text-slate-400">
-              Map Type
+              Map Provider &amp; State Clearinghouse
             </label>
-            <select
-              id="a2ui-imagery-type"
-              value={settings.googleMaps?.mapType ?? 'naip'}
-              onChange={e => updateGoogleMaps({ mapType: e.target.value as any })}
-              className={inputClass}
-            >
-              <option value="naip">NAIP (USDA Aerial) — default</option>
-              <option value="satellite">Satellite (Google)</option>
-              <option value="hybrid">Hybrid (Satellite + Labels)</option>
-              <option value="roadmap">Roadmap</option>
-              <option value="terrain">Terrain</option>
-            </select>
+            <MapBasemapProviderSelect
+              variant="compact"
+              selectId="a2ui-imagery-type"
+              collectionSelectId="a2ui-pasda-source"
+              googleMaps={settings.googleMaps}
+              onChange={patch => updateGoogleMaps(patch)}
+            />
           </div>
 
           <div>
@@ -718,6 +756,21 @@ export const A2UISettingsSurface: React.FC<A2UISettingsSurfaceProps> = ({
               value={settings.googleMaps?.opacity ?? 1.0}
               onChange={e => updateGoogleMaps({ opacity: parseFloat(e.target.value) })}
               className="w-full"
+            />
+          </div>
+
+          <div>
+            <label htmlFor="a2ui-imagery-radius" className="mb-1 block text-[9.5px] font-semibold uppercase tracking-wider text-slate-400">
+              Tile radius around points (ft)
+            </label>
+            <input
+              id="a2ui-imagery-radius"
+              type="number"
+              min={0}
+              step={25}
+              value={settings.googleMaps?.tileRadiusFt ?? 250}
+              onChange={e => updateGoogleMaps({ tileRadiusFt: Math.max(0, Number(e.target.value) || 0) })}
+              className={inputClass}
             />
           </div>
         </div>
@@ -839,7 +892,7 @@ export const A2UISettingsSurface: React.FC<A2UISettingsSurfaceProps> = ({
               </label>
               <select
                 id="a2ui-high-thinking"
-                value={autoHighThinkingModel || 'gemini-4-carbon'}
+                value={autoHighThinkingModel || 'gemini-4-neon'}
                 onChange={e => onAutoHighThinkingModelChange(e.target.value)}
                 className={inputClass}
               >

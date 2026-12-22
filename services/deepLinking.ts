@@ -7,6 +7,8 @@
  * - Query parameters (?agent=raw, ?agent=deed, ?agent=plans)
  */
 
+import { trackEvent } from '../utils/analytics.ts';
+
 export interface WorkflowRoute {
   id: string;
   path: string;
@@ -129,13 +131,10 @@ export const handleDeepLinkNavigation = (
  * Track deep link usage for analytics.
  */
 export const trackDeepLinkUsage = (agent: string, source: string): void => {
-  if (typeof window.gtag !== 'function') return;
-
-  window.gtag('event', 'pwa_deeplink_navigation', {
+  trackEvent('pwa_deeplink_navigation', {
     agent_id: agent,
-    source: source,
-    timestamp: new Date().toISOString(),
-  });
+    source,
+  }, 'pwa');
 };
 
 /**

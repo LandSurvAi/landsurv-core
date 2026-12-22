@@ -18,6 +18,16 @@
 import { useEffect, useState } from 'react';
 import type { AgentType } from '../types';
 import { isOssBuild } from './ossMode';
+import type { CivilDrafterContextConfig } from '../services/civilDrafterContextConfig.ts';
+import type { HolidaySchedule } from './holidaySchedule';
+
+/**
+ * World-wide tuning for the drafting agents. These are defaults only: a
+ * browser-local override (Settings → Developer / Testing) wins.
+ */
+export interface AgentTuningSettings {
+  civilDrafter?: Partial<CivilDrafterContextConfig>;
+}
 
 export interface GlobalSettings {
   /** AgentType values that are hidden from the public UI globally. */
@@ -52,6 +62,14 @@ export interface GlobalSettings {
   agentReleaseStages?: Record<string, 'pre-alpha' | 'alpha' | 'beta' | 'rc' | 'ga'>;
   /** Manual control for how many compute units represent one day of normal use. */
   creditRunwayUnitsPerDay?: number | null;
+  /** World-wide default tuning for Civil Drafter and Visual QA. */
+  agentTuning?: AgentTuningSettings;
+  /**
+   * Seasonal theme windows published from DevOps → Holiday calendar.
+   * Null/absent uses the built-in dates (Oct 25–Nov 1, Nov 2–30,
+   * Dec 1–25, Dec 26–Jan 1).
+   */
+  holidaySchedule?: HolidaySchedule | null;
 }
 
 export interface GlobalSettingsEnvelope {
@@ -76,6 +94,8 @@ const DEFAULTS: GlobalSettings = {
   agentOrderSidebar: null,
   agentReleaseStages: {},
   creditRunwayUnitsPerDay: 75,
+  agentTuning: {},
+  holidaySchedule: null,
 };
 
 const LOCAL_CACHE_KEY = 'landsurv-global-settings-cache';

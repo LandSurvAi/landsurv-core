@@ -9,6 +9,8 @@ import { AgentType } from '../types.ts';
 
 export interface AgentMessage {
   id: string;
+  /** Set on replies so the requester can correlate a response with its request. */
+  requestId?: string;
   from: AgentType;
   to: AgentType | 'broadcast'; // 'broadcast' sends to all agents
   command: string;
@@ -240,9 +242,8 @@ export class InterAgentCommunicationService {
   private cooperativeYieldMs = 1;
 
   constructor() {
-    this.restoreLog();
+    this.clearLegacySessionStorage();
     this.restorePolicyMode();
-    this.restoreCache();
     // Heavy geometry operations often exceed 5s; establish safer defaults.
     this.commandTimeoutMs.set('cogo_shrinkwrap', 20_000);
     this.commandTimeoutMs.set('cogo_traverse_adjust', 15_000);
@@ -250,28 +251,19 @@ export class InterAgentCommunicationService {
     this.commandTimeoutMs.set('cogo_subdivide_swing', 15_000);
   }
 
-  private restoreLog(): void {
+  private clearLegacySessionStorage(): void {
     if (typeof window === 'undefined') return;
     try {
-      const raw = window.localStorage?.getItem(LOG_STORAGE_KEY);
-      if (!raw) return;
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) {
-        this.log = parsed.slice(-LOG_MAX);
-        this.logSeq = this.log.reduce((max, e) => Math.max(max, e.seq || 0), 0);
-      }
+      window.localStorage?.removeItem(LOG_STORAGE_KEY);
+      window.localStorage?.removeItem(CACHE_STORAGE_KEY);
     } catch {
-      /* ignore corrupt storage */
+      /* ignore unavailable storage */
     }
   }
 
   private persistLog(): void {
-    if (typeof window === 'undefined') return;
-    try {
-      window.localStorage?.setItem(LOG_STORAGE_KEY, JSON.stringify(this.log));
-    } catch {
-      /* storage may be full or disabled — non-fatal */
-    }
+    // CACP logs are per-session only; never persist project payloads across sessions.
+    this.clearLegacySessionStorage();
   }
 
   private restorePolicyMode(): void {
@@ -295,37 +287,9 @@ export class InterAgentCommunicationService {
     }
   }
 
-  private restoreCache(): void {
-    if (typeof window === 'undefined') return;
-    try {
-      const raw = window.localStorage?.getItem(CACHE_STORAGE_KEY);
-      if (!raw) return;
-      const parsed = JSON.parse(raw) as CacpCachedResult[];
-      if (!Array.isArray(parsed)) return;
-      const now = Date.now();
-      this.resultCache.clear();
-      for (const entry of parsed.slice(-CACHE_MAX)) {
-        if (!entry || typeof entry !== 'object') continue;
-        if (entry.expiresAt <= now) continue;
-        this.resultCache.set(entry.cacheKey, entry);
-      }
-    } catch {
-      /* ignore corrupt storage */
-    }
-  }
-
   private persistCache(): void {
-    if (typeof window === 'undefined') return;
-    try {
-      const now = Date.now();
-      const entries = Array.from(this.resultCache.values())
-        .filter(e => e.expiresAt > now)
-        .sort((a, b) => b.cachedAt - a.cachedAt)
-        .slice(0, CACHE_MAX);
-      window.localStorage?.setItem(CACHE_STORAGE_KEY, JSON.stringify(entries));
-    } catch {
-      /* ignore storage write failure */
-    }
+    // Skill result caches are per-session only; never persist across sessions.
+    this.clearLegacySessionStorage();
   }
 
   private pushLog(entry: Omit<CacpLogEntry, 'seq'>): CacpLogEntry {
@@ -581,6 +545,12 @@ export class InterAgentCommunicationService {
     fromAgent: AgentType,
     requestText: string,
     context?: Record<string, unknown>,
+    precomputedRoute?: {
+      primary: { agent: AgentType; displayName: string; score: number; matchedOn: string[] } | null;
+      alternates: Array<{ agent: AgentType; displayName: string; score: number; matchedOn: string[] }>;
+      isMismatched: boolean;
+      explanation: string;
+    },
   ): Promise<{
     messageId: string;
     handledBy: AgentType;
@@ -589,8 +559,7 @@ export class InterAgentCommunicationService {
     isMismatched: boolean;
     explanation: string;
   }> {
-    const { routeIntent } = await import('./cacpIntentRouter.ts');
-    const route = routeIntent(requestText, fromAgent);
+    const route = precomputedRoute ?? (await import('./cacpIntentRouter.ts')).routeIntent(requestText, fromAgent);
 
     // Broadcast the offer so peers can claim it (ask-around). This is a soft
     // signal; peers with a matching intent handler may respond.
@@ -667,6 +636,17 @@ export class InterAgentCommunicationService {
     for (const fn of this.logListeners) {
       try { fn(this.log); } catch { /* swallow */ }
     }
+  }
+
+  /** Reset all per-session CACP caches, logs, queued broadcasts, and focus frames. */
+  public resetSession(): void {
+    this.clearCachedResults();
+    this.clearLog();
+    this.messageQueue = [];
+    this.pendingBroadcasts.clear();
+    this.sendStartTimes.clear();
+    this.commandWindow.clear();
+    this.resetAgentFocus(null);
   }
 
   /** Subscribe to log changes (returns unsubscribe). */

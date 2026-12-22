@@ -631,7 +631,7 @@ agentRegistry.register({
       id: 'lsvz_delegate_agent',
       name: 'Delegate to Specialist Agent',
       description:
-        'Hands off a domain-specific or multimodal request (e.g. Civil Drafter Surveyors Eye linework, Boundary Agent deed parsing, Zoning ordinance web research) to the owning specialist agent while keeping results unified in the command bar.',
+        'Hands off a domain-specific or multimodal request (e.g. Civil Drafter Visual QA linework, Boundary Agent deed parsing, Zoning ordinance web research) to the owning specialist agent while keeping results unified in the command bar.',
       inputs: {
         targetAgent: { type: 'string', required: true, description: 'Target AgentType (e.g. CIVIL_DRAFTER, DEED_READER, ZONING_AGENT, CIVIL_PLAN_EXPERT).' },
         query:       { type: 'string', required: true, description: 'The prompt or instruction to send to the specialist agent.' },
@@ -767,6 +767,78 @@ agentRegistry.register({
       ],
     },
     {
+      id: 'lsvz_query_parcels',
+      name: 'Query Parcel Records',
+      type: 'query' as const,
+      description:
+        'Returns the full Parcel records fetched from county GIS and enriched through Scout/CAMA/assessor layers: owners, mailing addresses, legal descriptions, acreage, assessed/market/taxable values, taxes, sale history, deed references, boundary summary, raw attributes, and source provenance. Use this for landowner lists, portfolio summaries, valuations, tax rolls, and any parcel question instead of saying only boundary linework exists.',
+      inputs: {
+        owner:      { type: 'string', description: 'Case-insensitive owner-name filter.' },
+        parcelId:   { type: 'string', description: 'Case-insensitive parcel/PIN filter.' },
+        query:      { type: 'string', description: 'Free-text search across owner, parcel id, legal description, address, and values.' },
+        limit:      { type: 'integer', default: 250, description: 'Maximum records to return (1-500).' },
+        includeZeroOwner: { type: 'boolean', description: 'Include parcels with no owner name (default false).' },
+      },
+      outputs: {
+        count:       { type: 'integer', required: true, description: 'Total matching parcels before the return cap.' },
+        returned:    { type: 'integer', required: true },
+        owners:      { type: 'array', items: { type: 'string' }, required: true, description: 'Unique owner names across all matches.' },
+        parcels:     { type: 'array', items: { type: 'object' }, required: true, description: 'Compact parcel rows (id, owner, address, legal, acreage, values, taxes, sale, deed reference).' },
+        dataCoverage:{ type: 'object', required: true, description: 'Counts with owner/legal/value/tax/sale/history data.' },
+        summary:     { type: 'string', required: true },
+      },
+      examples: [
+        'User: "Summarize the landowners" → lsvz_query_parcels({}) and group by owner.',
+        'User: "What did we pay in taxes for parcel 160013876004?" → lsvz_query_parcels({parcelId:"160013876004"}).',
+        'User: "Which parcels have no owner?" → lsvz_query_parcels({includeZeroOwner:true}).',
+      ],
+    },
+    {
+      id: 'lsvz_open_parcel_data',
+      name: 'Open Parcel Data Dialog',
+      type: 'action' as const,
+      description:
+        'Opens the dedicated A2UI parcel-record dialog for the loaded parcel records. Use this for every parcel display, edit, or export request; never build a spreadsheet for parcel data unless the user explicitly asks for a spreadsheet. The dialog searches, reviews, edits, and exports CSV/GeoJSON/JSON in place.',
+      inputs: {
+        parcelId: { type: 'string', description: 'Optional parcel/PIN to select when the dialog opens.' },
+        mode:     { type: 'string', description: '"view" (default) or "edit" to open the record editor directly.' },
+        query:    { type: 'string', description: 'Optional initial filter across owner, ID, address, legal, and values.' },
+      },
+      outputs: {
+        opened:      { type: 'boolean', required: true },
+        parcelCount: { type: 'integer', required: true },
+        parcelId:    { type: 'string' },
+        message:     { type: 'string', required: true },
+      },
+      examples: [
+        'User: "Show me the parcel data" → lsvz_open_parcel_data({}).',
+        'User: "Let me correct the owner on parcel 12-345-67" → lsvz_open_parcel_data({parcelId:"12-345-67", mode:"edit"}).',
+        'User: "I need to hand this tax roll to the office" → lsvz_open_parcel_data({}) and tell them to use Export CSV.',
+      ],
+    },
+    {
+      id: 'lsvz_research_parcels',
+      name: 'Research Additional Parcel Data with Scout',
+      type: 'action' as const,
+      description:
+        'Runs a Scout-led discovery pass for public parcel ownership, CAMA/assessor, legal, value, tax, and sale-history layers, joins every returned attribute onto the existing Parcel records, and persists the result in the session. Use when parcel records exist but legal/value/tax/history fields are missing or the user asks for the maximum available parcel data.',
+      inputs: {
+        clusterIndex: { type: 'integer', description: 'Optional project cluster to use for the AOI; defaults to the first cluster.' },
+      },
+      outputs: {
+        researched:   { type: 'boolean', required: true },
+        parcelCount:  { type: 'integer', required: true },
+        matched:      { type: 'integer', required: true },
+        sources:      { type: 'array', items: { type: 'object' } },
+        dataCoverage: { type: 'object' },
+        message:      { type: 'string', required: true },
+      },
+      examples: [
+        'User: "Find all the tax and legal data you can for these parcels" → lsvz_research_parcels({}).',
+        'Parcel fetch returned owners but no assessed values → lsvz_research_parcels({}).',
+      ],
+    },
+    {
       id: 'lsvz_get_projection',
       name: 'Get Project Projection',
       type: 'query' as const,
@@ -860,7 +932,7 @@ agentRegistry.register({
       name: 'Open A2UI Spreadsheet',
       type: 'action' as const,
       description:
-        'Opens the shared lightweight A2UI spreadsheet with agent-supplied columns and rows. Use it for point lists, comparison tables, cut sheets, and any tabular answer instead of dumping rows into chat text.',
+        'Opens the shared lightweight A2UI spreadsheet with agent-supplied columns and rows. Use it for point lists, comparison tables, cut sheets, and any tabular answer instead of dumping rows into chat text. Never use it for parcel records — use lsvz_open_parcel_data.',
       inputs: {
         title:       { type: 'string', description: 'Spreadsheet title shown in the A2UI header.' },
         description: { type: 'string', description: 'Optional subtitle or data provenance.' },
@@ -878,6 +950,7 @@ agentRegistry.register({
         },
         editable: { type: 'boolean', description: 'Allow local cell edits and row add/delete. Default true.' },
         pageSize: { type: 'integer', description: 'Rows per page (10-1000). Default 100.' },
+        explicit: { type: 'boolean', description: 'Set true only when the user explicitly asked for a spreadsheet. Parcel records otherwise redirect to the parcel-data dialog.' },
       },
       outputs: {
         opened:      { type: 'boolean', required: true },
@@ -1471,7 +1544,7 @@ agentRegistry.register({
       type: 'action' as const,
       description:
         'Extracts contour polylines directly from a loaded TIN surface already in the session. ' +
-        'Use this when the user wants contours from an imported .tin or LandXML surface rather than from survey points.',
+        'Use this when the user wants contours from an imported .ait (Ai-TIN, proprietary) or LandXML surface rather than from survey points.',
       inputs: {
         contourInterval: {
           type: 'number',
@@ -1506,7 +1579,7 @@ agentRegistry.register({
         sourceTinId: { type: 'string', description: 'TIN surface id used for the generation.' },
       },
       examples: [
-        'Generate 1ft contours from the loaded .tin surface with 5ft major contours',
+        'Generate 1ft contours from the loaded .ait surface with 5ft major contours',
         'Create 2-foot index contours from tin-import-123 with labels turned off',
       ],
     },
@@ -1515,12 +1588,16 @@ agentRegistry.register({
       name: 'Create TIN from Contours',
       type: 'action' as const,
       description:
-        'Builds a TIN surface from the contour vertices of a contour generation and saves it to the session and File Manager. ' +
+        'Builds a TIN surface from the contour vertices of a contour generation, contained to a closed inclusion boundary or AOI, and saves the proprietary Ai-TIN (.ait) to the session and File Manager. ' +
         'Use this when the user asks to create, build, or save a surface from existing contours.',
       inputs: {
         generationId: {
           type: 'string',
           description: 'Optional contour generation id. Defaults to the most recent generation.',
+        },
+        boundaryId: {
+          type: 'string',
+          description: 'Inclusion boundary or AOI id that must contain the surface. Required when the drawing has more than one closed boundary.',
         },
         name: { type: 'string', description: 'Optional surface name.' },
       },
@@ -1529,7 +1606,7 @@ agentRegistry.register({
         name: { type: 'string', required: true },
         vertexCount: { type: 'integer', required: true },
         triangleCount: { type: 'integer', required: true },
-        fileName: { type: 'string', description: 'Native .tin file saved to File Manager.' },
+        fileName: { type: 'string', description: 'Proprietary Ai-TIN (.ait) file saved to File Manager.' },
       },
       examples: [
         'Create a TIN from the latest contours',
@@ -1541,12 +1618,11 @@ agentRegistry.register({
       name: 'Import TIN Surface',
       type: 'action' as const,
       description:
-        'Imports a .tin, .xml, or .landxml surface payload into the session. The caller supplies the file content and name; ' +
-        'the host parses it, registers the surface, and saves the source file to File Manager.',
+        'Imports a proprietary Ai-TIN (.ait) or LandXML (.xml/.landxml) surface payload into the session. The caller supplies the file content and name; ' +
+        'the host parses it, registers the surface, and saves the source file to File Manager. Binary Carlson/Civil 3D .tin files are not supported.',
       inputs: {
-        content: { type: 'string', required: true, description: 'Raw file content (text LandXML/.tin) or base64 in fileData.' },
-        name: { type: 'string', required: true, description: 'File name including extension (.tin/.xml/.landxml).' },
-        fileData: { type: 'string', description: 'Optional base64 bytes for binary Carlson .tin files.' },
+        content: { type: 'string', required: true, description: 'Raw file content: LandXML text or .ait JSON.' },
+        name: { type: 'string', required: true, description: 'File name including extension (.ait/.xml/.landxml).' },
       },
       outputs: {
         tinId: { type: 'string', required: true },
@@ -1561,14 +1637,14 @@ agentRegistry.register({
       name: 'Export TIN Surface',
       type: 'action' as const,
       description:
-        'Exports a loaded TIN surface as LandXML or native .tin. The file is saved to File Manager and a browser download is triggered.',
+        'Exports a loaded TIN surface as LandXML or as the proprietary Ai-TIN (.ait) mesh. The file is saved to File Manager and a browser download is triggered.',
       inputs: {
         sourceTinId: { type: 'string', description: 'Optional TIN surface id. Defaults to the most recent loaded surface.' },
         format: {
           type: 'string',
-          enum: ['landxml', 'native'],
+          enum: ['landxml', 'ait'],
           default: 'landxml',
-          description: 'landxml (.xml) or native text (.tin).',
+          description: 'landxml (.xml) or the proprietary LandSurv Ai-TIN mesh (.ait).',
         },
       },
       outputs: {
@@ -1577,7 +1653,7 @@ agentRegistry.register({
         vertexCount: { type: 'integer', required: true },
         triangleCount: { type: 'integer', required: true },
       },
-      examples: ['Export the loaded TIN as LandXML', 'Save the surface as a .tin file'],
+      examples: ['Export the loaded TIN as LandXML', 'Save the surface as a .ait mesh'],
     },
     {
       id: 'set_tin_surface_display',
@@ -1627,15 +1703,19 @@ agentRegistry.register({
         'Fetches georeferenced contour polyline or elevation data from a provided ESRI REST Feature ' +
         'Service or Map Service URL (e.g. PASDA, county GIS portals, state DEP services). ' +
         'The agent queries the service for contour features within an optional bounding box and ' +
-        'converts the results into project-space survey lines.',
+        'converts the results into project-space survey lines. When the source also publishes ' +
+        'breaklines alongside its contours (PASDA does), the host imports them by default onto ' +
+        'their own dedicated layer and reports the count in the result, so the reply can say so ' +
+        'and surface work has the publisher\'s hard edges available.',
       inputs: {
         serviceUrl: {
           type: 'string',
-          required: true,
+          required: false,
           description:
-            'Base URL of the ESRI REST Feature Service or Map Service layer chosen by the user ' +
+            'Optional pinned ESRI REST Feature Service or Map Service layer URL ' +
             '(e.g. https://services.pasda.psu.edu/arcgis/rest/services/PAMAP_Contour_Mosaic_South/MapServer/0). ' +
-            'Never omit it or pick a provider on the user\'s behalf. Ask which source they want first.',
+            'Omit it to let the host auto-resolve: PASDA in Pennsylvania, curated state services, ' +
+            'then USGS 3DEP nationwide. Do not ask the user to pick a provider just to start a fetch.',
         },
         mode: {
           type: 'string',
@@ -1681,6 +1761,16 @@ agentRegistry.register({
         },
         sr: { type: 'object', description: 'Spatial reference of returned geometry.' },
         layerName: { type: 'string', description: 'Name of the service layer fetched.' },
+        breaklineCount: {
+          type: 'integer',
+          description:
+            'Number of breakline segments imported by default from the clearinghouse that publishes ' +
+            'them with its contours (0 when none cover the area).',
+        },
+        breaklineLayer: {
+          type: 'string',
+          description: 'Dedicated CAD layer holding those breaklines (e.g. PASDA-BREAKLINE).',
+        },
       },
       examples: [
         'Fetch 2ft contours from PASDA Pennsylvania service within current map extent',
@@ -1911,17 +2001,19 @@ agentRegistry.register({
       name: 'Fetch FEMA NFHL Flood Map',
       type: 'action' as const,
       description:
-        'Fetches the complete FEMA National Flood Hazard Layer (NFHL) map for a project area, not ' +
-        'just flood-zone rings: flood-hazard polygons and floodway (FEMA-FLOOD-<ZONE>), Base Flood ' +
-        'Elevation lines (FEMA-BFE), cross-sections, FIRM panels, political jurisdictions, LOMRs, ' +
-        'LOMAs, water lines/areas, levees, structures, dunes, LiMWA, profile baselines, flood ' +
-        'boundaries and the remaining NFHL map layers. Every layer lands on its own ' +
-        'FEMA-NFHL-* CAD layer with labels where FEMA publishes a name/number. includeAllLayers ' +
-        'defaults to true; includeBfe defaults to true. The result also returns the FIRM panel ' +
-        'numbers/effective dates, community CIDs, cross-section WSELs, LOMR/LOMA cases and a ' +
-        'per-layer feature inventory for reports. The area is specified by drawn inclusion ' +
-        'polygon (mode=\'inclusion\') or free-text description geocoded via Nominatim ' +
-        '(mode=\'description\'). Reprojects WGS84 → project EPSG client-side.',
+        'Fetches the FEMA National Flood Hazard Layer (NFHL) map for a project area. By default it ' +
+        'plots only the standard flood data: flood-hazard polygons and floodway ' +
+        '(FEMA-FLOOD-<ZONE>) plus Base Flood Elevation lines (FEMA-BFE). Set ' +
+        'includeAllLayers=true to add the complete reference stack: cross-sections, FIRM panels, ' +
+        'political jurisdictions, LOMRs, LOMAs, water lines/areas, levees, structures, dunes, ' +
+        'LiMWA, profile baselines, flood boundaries and the remaining NFHL map layers. Every ' +
+        'reference layer lands on its own FEMA-NFHL-* CAD layer with labels where FEMA publishes ' +
+        'a name/number. includeAllLayers defaults to false; includeBfe defaults to true. The ' +
+        'result also returns the FIRM panel numbers/effective dates, community CIDs, ' +
+        'cross-section WSELs, LOMR/LOMA cases and a per-layer feature inventory for reports. ' +
+        'The area is specified by drawn inclusion polygon (mode=\'inclusion\') or free-text ' +
+        'description geocoded via Nominatim (mode=\'description\'). Reprojects WGS84 → project ' +
+        'EPSG client-side.',
       inputs: {
         includeBfe: {
           type: 'boolean',
@@ -1933,9 +2025,10 @@ agentRegistry.register({
         includeAllLayers: {
           type: 'boolean',
           description:
-            'Fetch the complete NFHL map stack (FIRM panels, cross-sections, political ' +
-            'jurisdictions, LOMRs/LOMAs, water, levees, structures and all remaining ' +
-            'map layers). Default true. Set false for a fast zone/BFE-only fetch.',
+            'Fetch the complete NFHL reference stack (cross-sections, FIRM panels, political ' +
+            'jurisdictions, LOMRs/LOMAs, water, levees, structures and all remaining map ' +
+            'layers) in addition to flood zones and BFEs. Default false: the standard fetch ' +
+            'plots only flood zones and BFEs. Set true when the user asks for the full FEMA map.',
         },
         mode: {
           type: 'string',
@@ -2157,7 +2250,7 @@ agentRegistry.register({
 // ---------------------------------------------------------------------------
 agentRegistry.register({
   agent: AgentType.DIRT_VOLUME_AGENT,
-  displayName: 'Dirt Volume Agent',
+  displayName: 'Earth Volume Agent',
   cacpEnabled: true,
   version: '1.0.0',
   skills: [...DIRT_VOLUME_SKILLS],
@@ -2681,6 +2774,73 @@ agentRegistry.register({
         activeWmsCount: { type: 'integer', required: true },
         summary:        { type: 'string',  required: true },
       },
+    },
+    {
+      id: 'set_map_basemap',
+      name: 'Set Map Basemap / State Clearinghouse Imagery',
+      type: 'action' as const,
+      description:
+        'Switches the 2D and 3D background map imagery overlay to any named state clearinghouse ' +
+        '(PASDA, KyFromAbove, NJGIN, MassGIS, IndianaMap, MD iMAP, TxGIO/TNRIS, VCGI, VGIN, UGRC, etc.), ' +
+        'USGS National Map (NAIP, USGS Topo, 3DEP LiDAR Hillshade), or Google Static Maps (Satellite, Hybrid, Roadmap, Terrain), ' +
+        'or toggles the map overlay on/off.',
+      inputs: {
+        provider: {
+          type: 'string',
+          description: 'Portal name, state name/abbreviation, source ID, or map mode (e.g. "PASDA", "KyFromAbove", "NJGIN", "state aerial", "USGS topo", "3DEP hillshade", "NAIP", "hybrid").',
+        },
+        enabled: {
+          type: 'boolean',
+          description: 'Whether the map overlay should be enabled (defaults to true when provider is given).',
+        },
+      },
+      outputs: {
+        ok:       { type: 'boolean', required: true },
+        enabled:  { type: 'boolean', required: true },
+        mapType:  { type: 'string', required: true },
+        label:    { type: 'string', required: true },
+        message:  { type: 'string', required: true },
+      },
+      examples: [
+        'Change the map to PASDA',
+        'Switch map to KyFromAbove',
+        'Use NJGIN leaf-off orthoimagery',
+        'Set basemap to 3DEP LiDAR hillshade',
+      ],
+    },
+    {
+      id: 'fetch_plss_cadnsdi',
+      name: 'Fetch PLSS / GCDB Sections, Townships & Corners',
+      type: 'action' as const,
+      description:
+        'Fetches Public Land Survey System (PLSS) Townships, Sections, Aliquots/Quarter-Sections, ' +
+        'and survey-grade GCDB monument corners (or Original Texas Land Survey Abstracts) for the ' +
+        'project footprint from BLM CadNSDI and state clearinghouses (UGRC, Montana Cadastral, IndianaMap, GeoStor, OR GEOHub, TxGIO).',
+      inputs: {
+        subKind: {
+          type: 'string',
+          enum: ['section', 'township', 'intersected', 'corners'],
+          description: 'PLSS division level to fetch (defaults to "section").',
+        },
+        state: {
+          type: 'string',
+          description: 'Optional 2-letter state code override.',
+        },
+      },
+      outputs: {
+        ok:           { type: 'boolean', required: true },
+        featureCount: { type: 'integer', required: true },
+        segmentCount: { type: 'integer', required: true },
+        cornerCount:  { type: 'integer', required: true },
+        layerName:    { type: 'string', required: true },
+        sourceLabel:  { type: 'string', required: true },
+        labels:       { type: 'array', items: { type: 'string' } },
+      },
+      examples: [
+        'Show the PLSS section lines for this site',
+        'Fetch GCDB section corners from UGRC',
+        'Draw BLM township and range boundaries',
+      ],
     },
   ],
 });

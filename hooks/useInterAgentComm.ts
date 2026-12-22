@@ -6,7 +6,7 @@
 
 import { useEffect, useCallback } from 'react';
 import { AgentType } from '../types.ts';
-import { interAgentComm, AgentMessage, AgentResponse } from './InterAgentCommunication.ts';
+import { interAgentComm, AgentMessage, AgentResponse } from '../services/InterAgentCommunication.ts';
 
 export interface UseInterAgentCommOptions {
   agent: AgentType;
@@ -54,7 +54,7 @@ export function useInterAgentComm(options: UseInterAgentCommOptions) {
       const unsubscribe = onCommand(cmd, async (message) => {
         console.log(`[${agent}] Received command: ${cmd}`, message.data);
         // Subclass components will override these with actual handlers
-        return { requestId: message.id, from: agent, success: true };
+        return { requestId: message.id, from: agent, success: true, timestamp: Date.now() };
       });
       unsubscribers.push(unsubscribe);
     });

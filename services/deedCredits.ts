@@ -67,6 +67,11 @@ export interface ConsumeDeedCreditOutcome {
   reason?: 'exhausted' | 'unverified-offline' | 'error';
 }
 
+export interface DeveloperClaimSubmission {
+  claimed: boolean;
+  status: 'pending' | 'approved' | 'rejected' | null;
+}
+
 interface ServerStatusResponse {
   limit?: number;
   used?: number;
@@ -481,6 +486,30 @@ export async function trackDeedProcessing(
   });
 
   return ok && data?.tracked === true;
+}
+
+/**
+ * File the "it's me" developer claim for this device. The claim stays pending
+ * until DevOps confirms it in the Audience tab; it grants nothing by itself.
+ */
+export async function submitDeveloperClaim(): Promise<DeveloperClaimSubmission> {
+  const fingerprintId = await resolveFingerprintId();
+  if (!fingerprintId) return { claimed: false, status: null };
+
+  const identity = resolveDeedIdentity();
+  const { ok, data } = await postJson<{
+    claimed?: boolean;
+    status?: 'pending' | 'approved' | 'rejected';
+  }>('/api/deeds/developer-claim', {
+    fingerprintId,
+    ...(identity.email ? { email: identity.email } : {}),
+    ...(identity.userId ? { userId: identity.userId } : {}),
+  });
+
+  return {
+    claimed: ok && data?.claimed === true,
+    status: data?.status ?? null,
+  };
 }
 
 /** Short label used in the badge and welcome card. */

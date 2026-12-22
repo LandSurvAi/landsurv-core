@@ -1,4 +1,5 @@
 import { rawReplayUnitLabel } from './parser';
+import { analyzeStackedShots } from './stackedShots';
 import type { RawSurvey } from './types';
 
 export interface RawSummaryRow {
@@ -80,6 +81,7 @@ export const buildRawSummary = (survey: RawSurvey): RawSummary => {
   const units = rawReplayUnitLabel(survey.job.units);
   const stats = survey.stats;
   const quality = qualityFor(stats.qualityScore);
+  const stackedShots = analyzeStackedShots(survey.observations, survey.job.units, survey.setups);
   const formatLabel = formatFormat(survey.format);
   const title = survey.job.name?.trim() || survey.fileName.replace(/\.[^.]+$/, '');
   const equipment = survey.stats.equipmentKinds;
@@ -140,6 +142,15 @@ export const buildRawSummary = (survey: RawSurvey): RawSummary => {
       : `Quality control is ${quality.label.toLowerCase()} at ${stats.qualityScore}/100. The file is still fully replayable, but the listed gaps should be resolved before the data is treated as complete.`,
   );
 
+  if (stackedShots.clusters.length > 0) {
+    const firstCluster = stackedShots.clusters[0];
+    narrative.push(
+      `${formatNumber(stackedShots.totalShots, 0)} shot${stackedShots.totalShots === 1 ? '' : 's'} are stacked within a ${stackedShots.threshold.toFixed(2)} ${stackedShots.unitLabel} radius of the first shot in their run ` +
+      `(first cluster: ${formatNumber(firstCluster.count, 0)} shots from setup ${firstCluster.setupLabel}). ` +
+      `This usually means the instrument locked onto a reflective sign or mirror and did not move; verify the setup and re-shoot those points before relying on them.`,
+    );
+  }
+
   const jobRows: RawSummaryRow[] = [
     { label: 'Job', value: title },
     { label: 'Source file', value: survey.fileName },
@@ -175,6 +186,7 @@ export const buildRawSummary = (survey: RawSurvey): RawSummary => {
     { label: 'Missing elevation', value: formatNumber(stats.missingElevationCount, 0), note: stats.missingElevationCount ? 'Held at ground plane' : 'Complete' },
     { label: 'Duplicate point numbers', value: formatNumber(stats.duplicatePointCount, 0), note: stats.duplicatePointCount ? 'Sequence preserved' : 'None' },
     { label: 'Zero-length shots', value: formatNumber(stats.zeroLengthShotCount, 0) },
+    { label: 'Stacked shots', value: formatNumber(stackedShots.totalShots, 0), note: stackedShots.clusters.length ? `${stackedShots.clusters.length} cluster${stackedShots.clusters.length === 1 ? '' : 's'} · check instrument lock` : 'None' },
     { label: 'Ignored records', value: formatNumber(survey.skipped.length, 0), note: survey.skipped.length ? 'Non-geometry only' : 'None' },
     { label: 'Clock', value: timeSourceLabel },
   ];

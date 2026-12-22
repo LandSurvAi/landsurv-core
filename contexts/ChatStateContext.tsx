@@ -254,11 +254,20 @@ export const ChatStateProvider: React.FC<ChatStateProviderProps> = ({ children }
       'steepSlope': setSteepSlopeChatHistory,
       'profile': setProfileChatHistory,
       'cogo': setCogoChatHistory,
+      'rinex': setRinexChatHistory,
       'drone': setDroneChatHistory,
       'ar': setArChatHistory,
+      'zoning': setZoningChatHistory,
+      'titleSearch': setTitleSearchChatHistory,
       'civilDrafter': setCivilDrafterChatHistory,
+      'cadManager': setCadManagerChatHistory,
       'standardsCompliance': setStandardsComplianceChatHistory,
+      'structures': setStructuresChatHistory,
+      'soils': setSoilsChatHistory,
       'roading': setRoadingChatHistory,
+      'stormwater': setStormwaterChatHistory,
+      'dirtVolume': setDirtVolumeChatHistory,
+      'redline': setRedlineChatHistory,
     };
     
     const setter = setterMap[agentType];
@@ -284,11 +293,20 @@ export const ChatStateProvider: React.FC<ChatStateProviderProps> = ({ children }
       'steepSlope': setSteepSlopeChatHistory,
       'profile': setProfileChatHistory,
       'cogo': setCogoChatHistory,
+      'rinex': setRinexChatHistory,
       'drone': setDroneChatHistory,
       'ar': setArChatHistory,
+      'zoning': setZoningChatHistory,
+      'titleSearch': setTitleSearchChatHistory,
       'civilDrafter': setCivilDrafterChatHistory,
+      'cadManager': setCadManagerChatHistory,
       'standardsCompliance': setStandardsComplianceChatHistory,
+      'structures': setStructuresChatHistory,
+      'soils': setSoilsChatHistory,
       'roading': setRoadingChatHistory,
+      'stormwater': setStormwaterChatHistory,
+      'dirtVolume': setDirtVolumeChatHistory,
+      'redline': setRedlineChatHistory,
     };
     
     const setter = setterMap[agentType];
@@ -298,7 +316,7 @@ export const ChatStateProvider: React.FC<ChatStateProviderProps> = ({ children }
   }, []);
 
   const resetAllChats = useCallback(() => {
-    // Reset chat instances
+    // Reset ALL 28 chat instances
     setRawChat(null);
     setDeedChat(null);
     setDxfChat(null);
@@ -313,15 +331,22 @@ export const ChatStateProvider: React.FC<ChatStateProviderProps> = ({ children }
     setSteepSlopeChat(null);
     setProfileChat(null);
     setCogoChat(null);
+    setRinexChat(null);
+    setDroneChat(null);
     setArChat(null);
+    setZoningChat(null);
+    setTitleSearchChat(null);
     setCivilDrafterChat(null);
+    setCadManagerChat(null);
     setStandardsComplianceChat(null);
+    setStructuresChat(null);
+    setSoilsChat(null);
     setRoadingChat(null);
     setStormwaterChat(null);
     setDirtVolumeChat(null);
     setRedlineChat(null);
     
-    // Reset chat histories
+    // Reset ALL 29 chat histories
     setRawChatHistory([]);
     setDeedChatHistory([]);
     setDxfChatHistory([]);
@@ -337,9 +362,16 @@ export const ChatStateProvider: React.FC<ChatStateProviderProps> = ({ children }
     setSteepSlopeChatHistory([]);
     setProfileChatHistory([]);
     setCogoChatHistory([]);
+    setRinexChatHistory([]);
+    setDroneChatHistory([]);
     setArChatHistory([]);
+    setZoningChatHistory([]);
+    setTitleSearchChatHistory([]);
     setCivilDrafterChatHistory([]);
+    setCadManagerChatHistory([]);
     setStandardsComplianceChatHistory([]);
+    setStructuresChatHistory([]);
+    setSoilsChatHistory([]);
     setRoadingChatHistory([]);
     setStormwaterChatHistory([]);
     setDirtVolumeChatHistory([]);

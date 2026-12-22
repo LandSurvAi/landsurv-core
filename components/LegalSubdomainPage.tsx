@@ -118,7 +118,7 @@ export function LegalSubdomainPage() {
           <p className="text-xs font-bold uppercase tracking-[0.18em] text-amber-300">Statutory &amp; International Notice</p>
           <h2 className="mt-2 text-xl font-bold text-white">No output is a certified plat, sealed drawing, or RICS valuation.</h2>
           <p className="mt-3 max-w-4xl text-sm leading-7 text-gray-300">
-            LandSurv.ai complies with Pennsylvania&apos;s Engineer, Land Surveyor and Geologist Registration Law (63 Pa. C.S. &sect; 501 et seq.)
+            LandSurv.ai is a product of LSAI, Inc., a Delaware corporation, and is designed to support compliance with Pennsylvania&apos;s Engineer, Land Surveyor and Geologist Registration Law (63 Pa. C.S. &sect; 501 et seq.)
             and analogous state statutes nationwide. Furthermore, LandSurv.ai is not a RICS-regulated entity, and no output constitutes a
             RICS-compliant professional opinion, Red Book valuation, or certified survey report. Consult a qualified licensed professional
             or attorney when professional certification or legal advice is required.
@@ -146,7 +146,8 @@ export function LegalSubdomainPage() {
           <p>
             This page is an informational overview and does not constitute legal advice. The{' '}
             <a href="https://tos.landsurv.ai" className="text-cyan-400 hover:underline">Terms of Service</a> and other linked
-            policies control in the event of any conflict between this summary and a binding agreement.
+            policies control in the event of any conflict between this summary and a binding agreement. LandSurv.ai™ is a product of LSAI, Inc., a Delaware corporation (File No. 10855447). Formation facts are published at{' '}
+            <a href="https://corporate.landsurv.ai" className="text-cyan-400 hover:underline">corporate.landsurv.ai</a>.
           </p>
         </section>
       </main>

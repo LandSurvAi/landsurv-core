@@ -48,6 +48,8 @@ export interface SkyState {
   /** Sun azimuth from north, clockwise, for the current file time and place. */
   sunAzimuthDeg: number;
   moonAltitudeDeg: number;
+  /** Moon azimuth from north, clockwise, for the current file time and place. */
+  moonAzimuthDeg: number;
   moonIllumination: number;
   visiblePlanets: string[];
   approximateLocation: boolean;
@@ -55,6 +57,10 @@ export interface SkyState {
   starCount: number;
   sunVisible: boolean;
   moonVisible: boolean;
+  /** Effective cloud cover used by the procedural deck (0..1). */
+  cloudCover: number;
+  /** Whether the cloud deck is actually drawn. */
+  cloudsVisible: boolean;
 }
 
 export interface CelestialSkyRig {
@@ -72,6 +78,8 @@ export interface CelestialSkyRig {
   /** Centers the infinite-distance sky on the camera at every zoom level. */
   syncCamera: (cameraPosition: Vector3) => void;
   setEnabled: (enabled: boolean) => void;
+  /** Show or hide the procedural cloud deck and its weather particles. */
+  setCloudsEnabled: (enabled: boolean) => void;
 }
 
 const DEG = Math.PI / 180;
@@ -159,6 +167,42 @@ export const skyPaletteForSunAltitude = (altitudeDeg: number): SkyPalette => {
   };
 };
 
+export interface CloudDeckTuning {
+  cloudCover: number;
+  coverage: number;
+  opacity: number;
+  visible: boolean;
+}
+
+/**
+ * Map the recorded cloud cover onto the procedural decks. Clear weather really
+ * renders no clouds; when the historical lookup has not answered yet, a fair-
+ * weather deck keeps the sky alive instead of looking synthetic and empty.
+ */
+export const cloudDeckTuning = (
+  weather: Pick<HistoricalWeather, 'cloudCover' | 'precipitationIntensity'> | null | undefined,
+  cloudsEnabled = true,
+): CloudDeckTuning => {
+  const cloudCover = cloudsEnabled
+    ? clamp(weather ? weather.cloudCover : 0.34, 0, 1)
+    : 0;
+  const precipitation = cloudsEnabled
+    ? clamp(weather?.precipitationIntensity ?? 0, 0, 1)
+    : 0;
+  const visible = cloudCover > 0.015 || precipitation > 0.02;
+  return {
+    cloudCover,
+    // Lower threshold = more sky filled. The old mapping left a 34% deck at
+    // roughly 60% coverage but only a fifth of the opacity, which read as an
+    // empty sky at normal survey framing.
+    coverage: 0.84 - cloudCover * 0.64,
+    opacity: visible
+      ? clamp(0.34 + cloudCover * 0.62 + precipitation * 0.08, 0, 0.98)
+      : 0,
+    visible,
+  };
+};
+
 const CLOUD_VERTEX_SHADER = `precision highp float;
 attribute vec3 position;
 uniform mat4 world;
@@ -176,7 +220,7 @@ uniform vec3 cameraPosition;
 uniform vec3 sunDirection;
 uniform vec3 sunColor;
 uniform vec3 skyTint;
-uniform float time;
+uniform float cloudTime;
 uniform float coverage;
 uniform float opacity;
 uniform float daylight;
@@ -212,11 +256,24 @@ float fbm(vec2 p) {
 void main() {
   vec3 dir = normalize(vPositionW - cameraPosition);
   float above = dir.y;
-  if (above <= 0.012) discard;
+  if (above <= 0.002) discard;
+
+  // The old deck vanished below ~7 degrees of elevation, which is exactly the
+  // band a normally framed survey shows. Keep it visible near the horizon and
+  // blend it into the horizon tint instead of discarding it outright.
+  float horizonFade = smoothstep(0.002, 0.075, above);
+  float detailFade = mix(0.4, 1.0, smoothstep(0.015, 0.12, above));
+  if (horizonFade <= 0.001) discard;
+  float deckScale = 1.0 / max(above, 0.06);
 
   vec3 sun = normalize(sunDirection);
   float sunAmount = max(dot(dir, sun), 0.0);
-  float horizonFade = smoothstep(0.012, 0.17, above);
+  float sunWarmth = pow(sunAmount, 3.0);
+  float silver = pow(sunAmount, 12.0);
+
+  vec3 shadowColor = mix(vec3(0.30, 0.36, 0.46), vec3(0.40, 0.46, 0.56), daylight);
+  vec3 litColor = mix(vec3(0.55, 0.62, 0.76), sunColor, 0.4 + sunWarmth * 0.42);
+  litColor *= 0.82 + sunWarmth * 0.35;
 
   float totalAlpha = 0.0;
   vec3 totalColor = vec3(0.0);
@@ -224,22 +281,21 @@ void main() {
   // Two projected decks: low cumulus and a thinner high layer. Intersecting
   // the view ray with each deck gives natural perspective at the horizon.
   for (int i = 0; i < 2; i++) {
-    float deckHeight = i == 0 ? 900.0 : 1900.0;
-    vec2 plane = dir.xz * (deckHeight / max(above, 0.02));
-    vec2 uv = plane * 0.00042 + vec2(time * 0.0022, time * 0.0011) * (i == 0 ? 1.0 : 0.62);
+    float deckHeight = i == 0 ? 850.0 : 1900.0;
+    vec2 plane = dir.xz * (deckHeight * deckScale);
+    vec2 uv = plane * 0.00042 + vec2(cloudTime * 0.0016, cloudTime * 0.0008) * (i == 0 ? 1.0 : 0.6);
     float n = fbm(uv + float(i) * 37.0);
-    float mask = smoothstep(coverage, coverage + 0.18, n);
-    float alpha = mask * horizonFade * (i == 0 ? 0.72 : 0.4);
-
-    float sunWarmth = pow(sunAmount, 3.0);
-    vec3 cloud = mix(vec3(0.56, 0.62, 0.73), sunColor, 0.18 + sunWarmth * 0.48);
-    cloud *= (0.7 + sunWarmth * 0.38) * (0.88 + (1.0 - mask) * 0.12);
-    cloud = mix(cloud, skyTint * 0.84, 0.14);
+    float mask = smoothstep(coverage, coverage + 0.16, n);
+    float body = smoothstep(coverage + 0.06, coverage + 0.34, n);
+    float alpha = mask * horizonFade * mix(0.45, 1.0, detailFade) * (i == 0 ? 0.8 : 0.45);
+    vec3 cloud = mix(shadowColor, litColor, 0.26 + body * 0.74);
+    cloud += sunColor * silver * (1.0 - body) * 0.3;
+    cloud = mix(cloud, skyTint * 0.9, (1.0 - detailFade) * 0.45);
     totalColor += cloud * alpha;
     totalAlpha += alpha;
   }
 
-  float alpha = min(0.94, totalAlpha * opacity * (0.26 + daylight * 0.9));
+  float alpha = min(0.96, totalAlpha * opacity * (0.5 + daylight * 0.62));
   if (alpha < 0.004) discard;
   gl_FragColor = vec4(totalColor / max(totalAlpha, 0.0001), alpha);
 }`;
@@ -274,16 +330,17 @@ const createParticleTexture = (
   paint: (context: CanvasRenderingContext2D) => void,
 ): DynamicTexture => {
   const texture = new DynamicTexture(name, { width, height }, scene, false);
+  texture.hasAlpha = true;
   try {
     const context = texture.getContext() as unknown as CanvasRenderingContext2D | null;
     if (context && typeof context.createRadialGradient === 'function') {
+      context.clearRect(0, 0, width, height);
       paint(context);
       texture.update();
     }
   } catch {
     // Headless test engines have no 2D canvas; the particle texture stays empty.
   }
-  texture.hasAlpha = true;
   return texture;
 };
 
@@ -349,6 +406,9 @@ export const createCelestialSky = (
   starMaterial.emissiveColor = new Color3(1, 1, 1);
   starMaterial.specularColor = Color3.Black();
   starMaterial.disableLighting = true;
+  // The scene fog is tuned for terrain; at sky distance it would blend every
+  // star into the horizon colour and erase the night sky entirely.
+  starMaterial.fogEnabled = false;
   starMaterial.pointsCloud = true;
   starMaterial.pointSize = 2.4;
   starMaterial.alphaMode = Constants.ALPHA_ADD;
@@ -373,6 +433,7 @@ export const createCelestialSky = (
   horizonMaterial.emissiveColor = new Color3(0.008, 0.02, 0.035);
   horizonMaterial.specularColor = Color3.Black();
   horizonMaterial.disableLighting = true;
+  horizonMaterial.fogEnabled = false;
   horizonMaterial.backFaceCulling = false;
   horizon.material = horizonMaterial;
 
@@ -451,7 +512,7 @@ export const createCelestialSky = (
       'sunDirection',
       'sunColor',
       'skyTint',
-      'time',
+      'cloudTime',
       'coverage',
       'opacity',
       'daylight',
@@ -464,6 +525,12 @@ export const createCelestialSky = (
   cloudMaterial.disableDepthWrite = true;
   cloudMaterial.fogEnabled = false;
   cloudDome.material = cloudMaterial;
+
+  // Both domes are centered on the eye, so their transparent-sort distance is
+  // identical. Pin the order so the cloud deck and the additive twilight veil
+  // can never swap between frames and pulse the sky while the camera pans.
+  twilightDome.alphaIndex = 1;
+  cloudDome.alphaIndex = 2;
 
   const weatherEmitter = MeshBuilder.CreateSphere('raw-replay-weather-emitter', {
     diameter: 0.02,
@@ -581,21 +648,81 @@ export const createCelestialSky = (
     body.parent = skyRoot;
     body.isPickable = false;
     body.renderingGroupId = 0;
+    // The body is repositioned on every sky update; never let a stale bounding
+    // box cull the sun or moon as the recorded clock sweeps across the sky.
+    body.alwaysSelectAsActiveMesh = true;
     const material = new StandardMaterial(`raw-replay-celestial-${id}-mat`, scene);
     material.diffuseColor = Color3.FromHexString(color);
     material.emissiveColor = Color3.FromHexString(color).scale(emissive);
     material.specularColor = Color3.Black();
     material.disableLighting = true;
+    // The bodies sit far beyond the fog's useful range. Opting out keeps the
+    // sun and moon from dissolving into the horizon colour when haze rises.
+    material.fogEnabled = false;
+    // Draw after the twilight veil (alphaIndex 1) and cloud deck (2) so a thin
+    // deck cannot swallow the disc; opaque terrain still depth-occludes it.
+    material.alpha = 0.999;
+    body.alphaIndex = 3;
     body.material = material;
     return body;
   };
 
-  const sunMesh = makeBody('sun', '#fff3cf', radius * 0.015, 1.4);
-  const moonMesh = makeBody('moon', '#e8edf4', radius * 0.0135, 0.9);
+  /** Soft additive halo so the sun and moon read against the scattering dome. */
+  const makeGlow = (
+    id: string,
+    rgb: [number, number, number],
+    size: number,
+    alpha: number,
+  ): Mesh => {
+    const texture = createParticleTexture(scene, `raw-replay-celestial-${id}-glow-texture`, 256, 256, context => {
+      const gradient = context.createRadialGradient(128, 128, 0, 128, 128, 126);
+      gradient.addColorStop(0, `rgba(${rgb[0]},${rgb[1]},${rgb[2]},0.95)`);
+      gradient.addColorStop(0.14, `rgba(${rgb[0]},${rgb[1]},${rgb[2]},0.52)`);
+      gradient.addColorStop(0.38, `rgba(${rgb[0]},${rgb[1]},${rgb[2]},0.16)`);
+      gradient.addColorStop(0.72, `rgba(${rgb[0]},${rgb[1]},${rgb[2]},0.03)`);
+      gradient.addColorStop(1, 'rgba(0,0,0,0)');
+      context.fillStyle = gradient;
+      context.fillRect(0, 0, 256, 256);
+    });
+    texture.wrapU = Constants.TEXTURE_CLAMP_ADDRESSMODE;
+    texture.wrapV = Constants.TEXTURE_CLAMP_ADDRESSMODE;
+    const glow = MeshBuilder.CreatePlane(`raw-replay-celestial-${id}-glow`, {
+      size,
+      sideOrientation: Mesh.DOUBLESIDE,
+    }, scene);
+    glow.parent = skyRoot;
+    glow.billboardMode = Mesh.BILLBOARDMODE_ALL;
+    glow.isPickable = false;
+    glow.renderingGroupId = 0;
+    glow.alphaIndex = 3;
+    glow.alwaysSelectAsActiveMesh = true;
+    const material = new StandardMaterial(`raw-replay-celestial-${id}-glow-mat`, scene);
+    material.diffuseTexture = texture;
+    material.useAlphaFromDiffuseTexture = true;
+    material.emissiveTexture = texture;
+    material.emissiveColor = Color3.White();
+    material.diffuseColor = Color3.Black();
+    material.specularColor = Color3.Black();
+    material.disableLighting = true;
+    material.disableDepthWrite = true;
+    material.fogEnabled = false;
+    material.alphaMode = Constants.ALPHA_ADD;
+    material.backFaceCulling = false;
+    material.alpha = alpha;
+    glow.material = material;
+    return glow;
+  };
+
+  const sunMesh = makeBody('sun', '#fff3cf', radius * 0.022, 1.4);
+  const moonMesh = makeBody('moon', '#e8edf4', radius * 0.019, 0.9);
+  const sunGlow = makeGlow('sun', [255, 243, 207], radius * 0.15, 0.7);
+  const moonGlow = makeGlow('moon', [214, 226, 246], radius * 0.10, 0.5);
   const planetMeshes = PLANET_META.map(planet => ({
     ...planet,
     mesh: makeBody(planet.id, planet.color, radius * 0.008 * planet.displaySize * 2.2, 1.1),
   }));
+
+  let cloudsEnabled = true;
 
   const update = (
     dateMs: number,
@@ -619,16 +746,18 @@ export const createCelestialSky = (
 
     const sun = sunEquatorial(dateMs);
     const sunHorizontal = equatorialToHorizontal(sun.raDeg, sun.decDeg, latitudeDeg, lst);
-    sunMesh.position.copyFrom(
-      directionFromHorizontal(sunHorizontal.altitudeDeg, sunHorizontal.azimuthDeg).scale(radius * 0.985),
-    );
-    sunMesh.setEnabled(sunHorizontal.altitudeDeg > -1.2);
+    const sunDirection = directionFromHorizontal(sunHorizontal.altitudeDeg, sunHorizontal.azimuthDeg);
+    const sunVisible = sunHorizontal.altitudeDeg > -1.2;
+    sunMesh.position.copyFrom(sunDirection.scale(radius * 0.985));
+    sunMesh.setEnabled(sunVisible);
+    sunGlow.position.copyFrom(sunDirection.scale(radius * 0.978));
+    sunGlow.setEnabled(sunVisible);
 
     const palette = skyPaletteForSunAltitude(sunHorizontal.altitudeDeg);
-    const sunDirection = directionFromHorizontal(sunHorizontal.altitudeDeg, sunHorizontal.azimuthDeg);
     const daylight = clamp((sunHorizontal.altitudeDeg + 5) / 15, 0, 1);
     const overcast = clamp(weather?.overcast ?? 0, 0, 1);
-    const cloudCover = clamp(weather ? weather.cloudCover : 0.18, 0, 1);
+    const cloudTuning = cloudDeckTuning(weather, cloudsEnabled);
+    const cloudCover = cloudTuning.cloudCover;
     const precipitationIntensity = clamp(weather?.precipitationIntensity ?? 0, 0, 1);
     const haze = clamp(weather?.haze ?? 0, 0, 1);
 
@@ -648,10 +777,10 @@ export const createCelestialSky = (
     cloudMaterial.setVector3('sunDirection', sunDirection);
     cloudMaterial.setColor3('sunColor', palette.glow);
     cloudMaterial.setColor3('skyTint', palette.horizon);
-    cloudMaterial.setFloat('coverage', 0.8 - cloudCover * 0.55);
-    cloudMaterial.setFloat('opacity', clamp(0.2 + cloudCover * 0.62 + precipitationIntensity * 0.16, 0, 0.96));
+    cloudMaterial.setFloat('coverage', cloudTuning.coverage);
+    cloudMaterial.setFloat('opacity', cloudTuning.opacity);
     cloudMaterial.setFloat('daylight', daylight);
-    cloudMaterial.setFloat('time', (performance.now() / 1000) % 3600);
+    cloudMaterial.setFloat('cloudTime', (performance.now() / 1000) % 3600);
 
     const twilightStrength = clamp(1 - Math.abs(sunHorizontal.altitudeDeg + 2) / 12, 0, 1);
     twilightMaterial.setVector3('sunDirection', sunDirection);
@@ -665,30 +794,39 @@ export const createCelestialSky = (
     );
     twilightMaterial.setFloat('intensity', twilightStrength * 0.5);
 
-    // Dim the sun disc under an overcast deck.
+    // Dim the sun disc and halo under an overcast deck.
     const sunMaterial = sunMesh.material as StandardMaterial;
     sunMaterial.emissiveColor = Color3.FromHexString('#fff3cf').scale(1.4 * (1 - overcast * 0.7));
+    (sunGlow.material as StandardMaterial).alpha = 0.75 * (1 - overcast * 0.7);
 
     horizonMaterial.diffuseColor.copyFrom(palette.ground);
     horizonMaterial.emissiveColor.copyFrom(palette.ground.scale(0.85));
 
     // Airborne dust and reported precipitation share the camera-following emitter.
-    const isRain = (weather?.precipitation === 'rain' || weather?.precipitation === 'mixed')
+    const isRain = cloudsEnabled
+      && (weather?.precipitation === 'rain' || weather?.precipitation === 'mixed')
       && precipitationIntensity > 0.02;
-    const isSnow = (weather?.precipitation === 'snow' || weather?.precipitation === 'mixed')
+    const isSnow = cloudsEnabled
+      && (weather?.precipitation === 'snow' || weather?.precipitation === 'mixed')
       && precipitationIntensity > 0.02;
     rain.emitRate = isRain ? 90 + precipitationIntensity * 720 : 0;
     snow.emitRate = isSnow ? 55 + precipitationIntensity * 320 : 0;
-    dust.emitRate = weather?.precipitation === 'none' ? 8 + daylight * 26 : 4;
+    // Airborne dust is weather too; it disappears with the weather layer.
+    dust.emitRate = cloudsEnabled
+      ? (weather?.precipitation === 'none' ? 8 + daylight * 26 : 4)
+      : 0;
     dust.color1.a = 0.03 + daylight * 0.17;
     dust.color2.a = 0.02 + daylight * 0.1;
 
     const moon = moonPosition(dateMs);
     const moonHorizontal = equatorialToHorizontal(moon.raDeg, moon.decDeg, latitudeDeg, lst);
-    moonMesh.position.copyFrom(
-      directionFromHorizontal(moonHorizontal.altitudeDeg, moonHorizontal.azimuthDeg).scale(radius * 0.98),
-    );
-    moonMesh.setEnabled(moonHorizontal.altitudeDeg > -1.2);
+    const moonDirection = directionFromHorizontal(moonHorizontal.altitudeDeg, moonHorizontal.azimuthDeg);
+    const moonVisible = moonHorizontal.altitudeDeg > -1.2;
+    moonMesh.position.copyFrom(moonDirection.scale(radius * 0.98));
+    moonMesh.setEnabled(moonVisible);
+    moonGlow.position.copyFrom(moonDirection.scale(radius * 0.972));
+    moonGlow.setEnabled(moonVisible);
+    (moonGlow.material as StandardMaterial).alpha = 0.28 + (1 - daylight) * 0.32;
 
     const visiblePlanets: string[] = [];
     planetMeshes.forEach(planet => {
@@ -733,6 +871,7 @@ export const createCelestialSky = (
       sunAltitudeDeg: sunHorizontal.altitudeDeg,
       sunAzimuthDeg: sunHorizontal.azimuthDeg,
       moonAltitudeDeg: moonHorizontal.altitudeDeg,
+      moonAzimuthDeg: moonHorizontal.azimuthDeg,
       moonIllumination: moon.illumination,
       visiblePlanets,
       approximateLocation: false,
@@ -740,6 +879,8 @@ export const createCelestialSky = (
       starCount: stars.length,
       sunVisible: sunHorizontal.altitudeDeg > -1.2,
       moonVisible: moonHorizontal.altitudeDeg > -1.2,
+      cloudCover,
+      cloudsVisible: cloudTuning.visible,
     };
   };
 
@@ -751,10 +892,28 @@ export const createCelestialSky = (
     // left the camera outside it in Follow mode and put it inside the terrain.
     syncCamera: cameraPosition => {
       skyRoot.position.copyFrom(cameraPosition);
+      // The below-horizon half of the scattering dome is bright, so keep the
+      // opaque horizon disc under the eye as well. Otherwise a pan offsets the
+      // disc far enough for its rim to cross the view and show a pale dome
+      // wedge through the gap.
+      horizon.position.x = cameraPosition.x;
+      horizon.position.z = cameraPosition.z;
       cloudMaterial.setVector3('cameraPosition', cameraPosition);
       twilightMaterial.setVector3('cameraPosition', cameraPosition);
+      // Sync camera runs every frame; drive the deck here so clouds keep
+      // drifting even while the replay is paused.
+      cloudMaterial.setFloat('cloudTime', (performance.now() / 1000) % 3600);
     },
     setEnabled: enabled => root.setEnabled(enabled),
+    setCloudsEnabled: enabled => {
+      cloudsEnabled = enabled;
+      cloudDome.setEnabled(enabled);
+      if (!enabled) {
+        rain.emitRate = 0;
+        snow.emitRate = 0;
+        dust.emitRate = 0;
+      }
+    },
   };
 };
 

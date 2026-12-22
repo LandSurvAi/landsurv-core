@@ -22,7 +22,7 @@ export function PrivacyPolicySubdomainPage() {
       contentClassName="max-w-5xl"
     >
         <div className="mb-5 rounded-2xl border border-cyan-400/20 bg-cyan-950/25 p-6 text-sm text-cyan-100/90">
-          This Privacy Policy explains how LandSurv.ai collects, uses, discloses, and protects personal data.
+          LandSurv.ai™ is a product of LSAI, Inc., a Delaware corporation. This Privacy Policy explains how LandSurv.ai collects, uses, discloses, and protects personal data.
           It supports GDPR-aligned transparency commitments and is intended to be read together with the Terms
           and Legal disclosures.
         </div>

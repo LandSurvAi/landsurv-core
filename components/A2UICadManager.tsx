@@ -62,10 +62,12 @@ export const A2UICadManager: React.FC<A2UICadManagerProps> = ({
     if (!standard && typeof dispatch === 'function') {
       const starter: StandardDefinition = {
         name: 'Custom CAD Standard',
+        version: '1.0',
         description: 'Created in CAD Standards Spreadsheet Editor',
         codes: [],
         layers: [],
         linetypes: [],
+        lastUpdated: new Date().toISOString(),
       };
       dispatch({ type: 'SET_STANDARD', payload: starter });
     }
@@ -157,10 +159,12 @@ export const A2UICadManager: React.FC<A2UICadManagerProps> = ({
           standard={
             standard ?? {
               name: 'Custom CAD Standard',
+              version: '1.0',
               description: 'Created in CAD Standards Spreadsheet Editor',
               codes: [],
               layers: [],
               linetypes: [],
+              lastUpdated: new Date().toISOString(),
             }
           }
           onSave={updated => {

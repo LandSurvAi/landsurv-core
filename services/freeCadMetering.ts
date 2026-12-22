@@ -7,18 +7,18 @@ import { isDemoApiKey } from './proxyGenAI.ts';
  * Kept apart from App.tsx so the entitlement rules that decide whether a turn
  * spends one of the 20 lifetime prompts are directly testable.
  *
- * A verified LandSurv enabling key, active service access, or superuser is a
- * paid entitlement and never spends the trial allowance (FREE-CAD-TRIAL spec
- * §13.4). A BYOK key saved while the device is still Free CAD does NOT exempt
- * the trial: inference stays on the trial allowance until the TOS gate moves
- * the device to Business CAD (§11.5). The saved key is still surfaced so the
- * cutoff UI can offer the signature instead of asking for a key again.
+ * Anyone using an active LandSurv enabling key, active service access, compute
+ * credits, superuser access, OR their own BYOK provider key (Google, OpenAI,
+ * xAI, Anthropic) is paying for or supplying their own inference and never
+ * spends the non-keyholder Free CAD trial allowance or sees trial warnings.
  */
 
 export interface TrialEntitlementInput {
   isSuperUser?: boolean;
   hasLandSurvKey?: boolean;
+  hasLsaiEnablingKey?: boolean;
   hasServiceAccess?: boolean;
+  computeCredits?: number;
 }
 
 export interface StoredKeyInput {
@@ -47,9 +47,15 @@ function nonEmpty(value: string | null | undefined): boolean {
   return Boolean(value?.trim());
 }
 
-/** Paid entitlements bypass the Free CAD prompt meter entirely. */
+/** Paid / LSAI entitlements bypass the Free CAD prompt meter entirely. */
 export function isTrialMeterExempt(input: TrialEntitlementInput): boolean {
-  return Boolean(input.isSuperUser || input.hasLandSurvKey || input.hasServiceAccess);
+  return Boolean(
+    input.isSuperUser
+    || input.hasLandSurvKey
+    || input.hasLsaiEnablingKey
+    || input.hasServiceAccess
+    || (typeof input.computeCredits === 'number' && input.computeCredits > 0),
+  );
 }
 
 /**
@@ -76,11 +82,22 @@ function isByokValue(value: string | null | undefined): boolean {
   return key.length > 0 && !isDemoApiKey(key) && !key.startsWith('lsa_');
 }
 
+/**
+ * True when the user holds either an LSAI entitlement/key or their own BYOK
+ * provider key — used to suppress all non-keyholder trial/reminder notices.
+ */
+export function hasActiveKeyOrEntitlement(
+  input: TrialEntitlementInput & StoredKeyInput,
+  lookupProviderKey: ProviderKeyLookup = getProviderApiKey,
+): boolean {
+  return isTrialMeterExempt(input) || hasStoredByokKey(input, lookupProviderKey);
+}
+
 /** Resolve the trial gate once per user prompt. */
 export function resolveFreeCadTrialGate(input: FreeCadTrialGateInput): FreeCadTrialGate {
   const hasStoredKey = hasStoredByokKey(input, input.lookupProviderKey ?? getProviderApiKey);
   return {
-    metered: Boolean(input.isFreeCadActive) && !isTrialMeterExempt(input),
+    metered: Boolean(input.isFreeCadActive) && !isTrialMeterExempt(input) && !hasStoredKey,
     hasStoredByokKey: hasStoredKey,
   };
 }

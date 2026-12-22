@@ -311,6 +311,7 @@ export default function Project3DView({
           showContours={showContours}
           showEquipment={false}
           showPoints={showPoints}
+          showWildlife={false}
           showBasemap={showBasemap}
           basemapType={basemapType}
           basemapOpacity={basemapOpacity}

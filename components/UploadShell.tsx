@@ -298,10 +298,19 @@ export const UploadDropzone: React.FC<UploadDropzoneProps> = ({
           accept={accept}
           multiple={multiple}
           onClick={(e) => {
+            // Do not clear the value here: resetting a file input while its
+            // picker is opening cancels the selection in some browsers, which
+            // made choosing a file look like a no-op. Reset after the change.
             e.stopPropagation();
-            (e.currentTarget as HTMLInputElement).value = '';
           }}
-          onChange={(e) => onFiles(e.target.files)}
+          onChange={(e) => {
+            const input = e.currentTarget as HTMLInputElement;
+            const files = input.files;
+            onFiles(files);
+            // Clear after the selection is handed to the caller so picking the
+            // same file again still fires a change event (failed retries).
+            input.value = '';
+          }}
         />
       )}
       <span

@@ -1,3 +1,5 @@
+import { projectionProj4Key } from '../utils/projections.ts';
+
 /**
  * streetNameService (v26.05.19.4)
  *
@@ -133,8 +135,10 @@ export async function fetchStreetWays(
   const params = new URLSearchParams({ bbox: `${xmin},${ymin},${xmax},${ymax}` });
   const resp = await fetch(`/api/streets?${params.toString()}`, {
     headers: { 'Accept': 'application/json' },
-    // Keep road drafting prompt when the proxy is slow or offline.
-    signal: AbortSignal.timeout(4000),
+    // Overpass routinely takes 8–15 s for a full boundary, so do not abort
+    // before the backend has a chance to answer. The old 4 s timeout made
+    // street names appear to "stop working" on slower networks.
+    signal: AbortSignal.timeout(20000),
   });
 
   if (!resp.ok) {
@@ -164,7 +168,7 @@ export async function fetchStreetLabels(
     try {
       const proj4mod = (await import('proj4')).default;
       project = (lon, lat) => {
-        const [ex, ny] = proj4mod('EPSG:4326', `EPSG:${targetEpsg}`, [lon, lat]) as [number, number];
+        const [ex, ny] = proj4mod('EPSG:4326', projectionProj4Key(targetEpsg), [lon, lat]) as [number, number];
         return { x: ex, y: ny };
       };
     } catch {
@@ -240,7 +244,7 @@ export async function fetchRoadLabelsAlongAlignment(
       let lon0 = Infinity, lat0 = Infinity, lon1 = -Infinity, lat1 = -Infinity;
       for (const corner of corners) {
         const [lon, lat] = proj4mod(
-          `EPSG:${targetEpsg}`, 'EPSG:4326', corner,
+          projectionProj4Key(targetEpsg), 'EPSG:4326', corner,
         ) as [number, number];
         if (!Number.isFinite(lon) || !Number.isFinite(lat)) return [];
         lon0 = Math.min(lon0, lon); lat0 = Math.min(lat0, lat);
@@ -261,7 +265,7 @@ export async function fetchRoadLabelsAlongAlignment(
       const proj4mod = (await import('proj4')).default;
       project = (lon, lat) => {
         const [x, y] = proj4mod(
-          'EPSG:4326', `EPSG:${targetEpsg}`, [lon, lat],
+          'EPSG:4326', projectionProj4Key(targetEpsg), [lon, lat],
         ) as [number, number];
         return { x, y };
       };
