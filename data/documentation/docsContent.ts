@@ -730,7 +730,7 @@ export const DOC_ARTICLES: DocArticle[] = [
           language: 'json',
           caption: 'Manifest identity and provenance',
           code: `{
-  "version": "26.12.18.01",
+  "version": "26.12.24.02",
   "savedAt": "2026-11-12T15:30:00.000Z",
   "sessionMetadata": {
     "author": "Jane Doe",

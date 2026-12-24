@@ -160,6 +160,12 @@ namespace LandsurvConnector
             [JsonProperty("autoStartOnLoad")]
             public bool AutoStartOnLoad { get; set; } = false;
 
+            // Start the Firestore MCP bridge when the connector loads and the
+            // MCP settings are complete. Set false to keep the bridge manual
+            // (use the LandsurvMcp command instead).
+            [JsonProperty("autoStartMcpBridge")]
+            public bool AutoStartMcpBridge { get; set; } = true;
+
             [JsonProperty("logLevel")]
             public string LogLevel { get; set; } = "Info"; // Debug, Info, Warning, Error
 
@@ -183,6 +189,42 @@ namespace LandsurvConnector
 
             [JsonProperty("lastModified")]
             public DateTime LastModified { get; set; } = DateTime.Now;
+
+            // MCP Firestore connector bridge (MCP-MODERNIZATION-spec Phase 1).
+            [JsonProperty("firestoreProjectId")]
+            public string FirestoreProjectId { get; set; } = "";
+
+            [JsonProperty("firestoreDatabaseId")]
+            public string FirestoreDatabaseId { get; set; } = "";
+
+            // Local/test only: use gcloud Application Default Credentials instead
+            // of a Firebase custom token. Do not use for a shipped pairing flow.
+            [JsonProperty("useApplicationDefaultCredentials")]
+            public bool UseApplicationDefaultCredentials { get; set; } = false;
+
+            [JsonProperty("firebaseApiKey")]
+            public string FirebaseApiKey { get; set; } = "";
+
+            [JsonProperty("connectorSessionId")]
+            public string ConnectorSessionId { get; set; } = "";
+
+            [JsonProperty("connectorUserId")]
+            public string ConnectorUserId { get; set; } = "";
+
+            [JsonProperty("connectorCustomToken")]
+            public string ConnectorCustomToken { get; set; } = "";
+
+            [JsonProperty("firestoreEmulatorHost")]
+            public string FirestoreEmulatorHost { get; set; } = "";
+
+            [JsonProperty("payloadDir")]
+            public string PayloadDir { get; set; } = "";
+
+            [JsonProperty("payloadBucket")]
+            public string PayloadBucket { get; set; } = "";
+
+            [JsonProperty("payloadPrefix")]
+            public string PayloadPrefix { get; set; } = "";
         }
     }
 }

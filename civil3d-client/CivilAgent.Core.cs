@@ -111,6 +111,17 @@ namespace LandsurvConnector
                     
                     // Show chat window
                     ShowChatWindow();
+
+                    // Start the Firestore MCP connector bridge when configured.
+                    try
+                    {
+                        if (!string.IsNullOrWhiteSpace(config.Get("FirestoreProjectId", "")))
+                            StartMcpBridge();
+                    }
+                    catch (System.Exception mcpEx)
+                    {
+                        this.PrintMessage($"MCP bridge start error: {mcpEx.Message}");
+                    }
                 }
                 else
                 {

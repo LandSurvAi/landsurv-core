@@ -26,8 +26,8 @@ namespace LandsurvConnector.UI
     /// </summary>
     public class ChatForm : Form
     {
-        private const string WindowTitle = "LandSurv.ai Chat (v26.09.07.09)";
-        private const string SubtitleText = "Agent Chat (beta) v26.09.07.09";
+        private const string WindowTitle = "LandSurv.ai Chat (v26.12.24.02)";
+        private const string SubtitleText = "Agent Chat (beta) v26.12.24.02";
 
         private readonly RichTextBox transcript;
         private TextBox messageInput;

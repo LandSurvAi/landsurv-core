@@ -26,7 +26,7 @@ https://landsurv-backend-y55gmt77ga-uw.a.run.app/api/downloads/LandsurvConnector
 **Installation Steps:**
 1. Double-click `LandsurvConnector.msi`
 2. Accept the license agreement
-3. Choose installation directory (default: `C:\Program Files\LandSurv.ai`)
+3. The MSI installs per machine to `C:\Program Files\Autodesk\ApplicationPlugins\LandsurvConnector.bundle`
 4. Click **Install**
 5. **Do not close** the installer yet
 
@@ -46,22 +46,16 @@ C:\Program Files\LandSurv.ai\configure.ps1
 4. **Paste your API key** when prompted
 5. Configuration saved to: `%APPDATA%\LandsurvConnector\config.json`
 
-### Step 4: Load Plugin in Civil 3D
+### Step 4: Open Civil 3D (auto-load)
 
 1. **Open Civil 3D 2026**
 2. **Open a drawing file** (or create new)
-3. In the **Command Line** at the bottom, type:
+3. The Autoloader loads the bundle from `C:\Program Files\Autodesk\ApplicationPlugins\LandsurvConnector.bundle`. **No `NETLOAD` is needed.**
+4. You should see:
    ```
-   NETLOAD
+   ✓ LandSurv.ai Connector v<version> loaded. Type LANDSURVAI to connect.
    ```
-4. **Select the DLL file:**
-   ```
-   C:\Program Files\LandSurv.ai\LandsurvConnector.dll
-   ```
-5. Press **Enter** - you should see:
-   ```
-   LandsurvConnector loaded successfully
-   ```
+5. Manual fallback only: type `NETLOAD` and select `LandsurvConnector.dll` from the extracted DLL zip.
 
 ### Step 5: Activate the Connector
 
@@ -80,8 +74,8 @@ C:\Program Files\LandSurv.ai\configure.ps1
 ## Troubleshooting
 
 ### "Unknown command LandsurvAI"
-- DLL not loaded with NETLOAD
-- **Solution**: Follow Step 4 above
+- The bundle did not load, or `APPAUTOLOAD` is off
+- **Solution**: Confirm the bundle folder exists under `C:\Program Files\Autodesk\ApplicationPlugins\`, run `APPAUTOLOADER`, and restart Civil 3D
 
 ### "No API key configured"
 - Configuration file not created

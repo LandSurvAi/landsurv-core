@@ -1,46 +1,43 @@
 # LandsurvConnector Quick Install Guide
 
-## Installation Steps
+## Installation (MSI, auto-load)
 
-### Step 1: Download
-Download `LandsurvConnector.zip` from the website
+1. Download `LandsurvConnector-v<version>.msi`.
+2. Run the MSI and approve the administrator prompt.
+3. Open Civil 3D 2025 or 2026.
+4. The connector loads automatically at startup (no `NETLOAD`). Look for:
+   `✓ LandSurv.ai Connector v<version> loaded.`
+5. Type `LANDSURVAI` at the Civil 3D command line to connect.
 
-### Step 2: Extract
-Extract the ZIP file to a temporary folder
+The MSI installs to:
+`C:\Program Files\Autodesk\ApplicationPlugins\LandsurvConnector.bundle\`
 
-### Step 3: Load in Civil 3D
-1. Open Civil 3D 2026
-2. At the command line, type: `NETLOAD`
-3. Browse to and select `LandsurvConnector.dll`
-4. Click "Open"
+## Manual fallback (DLL zip)
 
-### Step 4: Activate
-1. Type: `LANDSURVAI` at the Civil 3D command line
-2. A dialog should appear with the LandsurvConnector logo
-3. You're ready to use LandsurvConnector!
+1. Download `LandsurvConnector-v<version>-dll.zip`, unblock it, and extract it.
+2. In Civil 3D, type `NETLOAD` and select `LandsurvConnector.dll`.
+3. Type `LANDSURVAI`.
 
-### Troubleshooting
+## Troubleshooting
 
-**"NETLOAD command not found"**
-- Make sure you're in Civil 3D (not regular AutoCAD)
-- If using AutoCAD instead, you need Civil 3D
+**Commands are missing after MSI install**
+- Confirm the `.bundle` folder exists under `C:\Program Files\Autodesk\ApplicationPlugins\`.
+- Run `APPAUTOLOADER` in Civil 3D, or restart Civil 3D.
+- Confirm you use Civil 3D 2025 or 2026.
 
-**"Error loading assembly"**
-- Make sure you extracted the ZIP file completely
-- Ensure the path to the DLL has no special characters
-
-**"LANDSURVAI command not found"**
-- The NETLOAD may not have succeeded
-- Try NETLOAD again and check for error messages
+**"LANDSURVAI command not found" (manual zip)**
+- `NETLOAD` did not succeed. Try `NETLOAD` again and read the command line errors.
+- Make sure all files from the zip are in the same folder.
 
 ## Uninstall
 
-Simply delete the `LandsurvConnector.dll` file. No registry entries are created.
+Windows Settings → Apps → Installed apps → **LandsurvConnector for Civil 3D** → Uninstall.
+For the manual zip, delete the extracted folder.
 
 ## System Requirements
 
-- Civil 3D 2026 (also compatible with 2024, 2025 with minor changes)
-- Windows 10 or Windows 11
+- Civil 3D 2025 or 2026
+- Windows 10 or Windows 11 (x64)
 - .NET 8.0 Runtime (included with Civil 3D)
 
 ## Support

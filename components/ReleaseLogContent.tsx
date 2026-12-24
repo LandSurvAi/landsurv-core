@@ -2,6 +2,17 @@
 
 export const RELEASE_LOG = [
     {
+        version: "26.12.24.02",
+        date: "December 24, 2026",
+        highlights: [
+            "🚀 The Civil 3D connector now loads by itself. MSI version `26.12.24.02` installs an Autodesk Autoloader bundle at `C:\Program Files\Autodesk\ApplicationPlugins\LandsurvConnector.bundle\` for Civil 3D 2025–2026. Start Civil 3D and the connector is available with no `NETLOAD` step, and the five commands (`LandsurvAI`, `LandsurvConfig`, `LandsurvStatus`, `LandsurvMcp`, `LandsurvDisconnect`) are registered in `PackageContents.xml`.",
+            "🔌 The MCP bridge now starts by itself when the connector loads and the config is complete: `FirestoreProjectId` and `ConnectorUserId` are set, with either Application Default Credentials or both `FirebaseApiKey` and `ConnectorCustomToken`. The new `autoStartMcpBridge` setting defaults to `true`, `LandsurvMcp` remains the manual toggle, and the bridge stops when the connector shuts down.",
+            "📥 The Civil 3D download page and install guides now say to install the MSI and open Civil 3D, with no `NETLOAD` step. The manual DLL bundle (ZIP) stays as the fallback for `NETLOAD`. The MSI is listed at 1,724 KB and requires Civil 3D 2025–2026.",
+            "🛠️ Build and CI checks now cover the bundle: `build.ps1` stages the bundle tree, stamps and verifies `PackageContents.xml` against the package version, and fails on a mismatch. The connector version check and CI size and manifest checks are updated for the bundle layout.",
+            "🧾 Release Metadata Agrees Everywhere: The app version, package and lockfile, DevOps console readout, documentation manifest example, `.lsvz` schema example and deployment guide all read 26.12.24.02.",
+        ],
+    },
+    {
         version: "26.12.18.01",
         date: "December 18, 2026",
         highlights: [

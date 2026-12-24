@@ -1,7 +1,7 @@
 # Civil 3D Cloud Connector (LandsurvConnector)
 
 ## Overview
-A .NET Framework 4.8 Civil 3D plugin that connects to the Landsurv AI cloud server via WebSocket and executes AI-driven commands in Civil 3D.
+A .NET 8 Civil 3D connector that connects to the Landsurv AI cloud server via WebSocket and executes AI-driven commands in Civil 3D. The MSI installs it as an Autodesk Autoloader bundle, so Civil 3D loads it automatically at startup.
 
 ## Architecture
 
@@ -13,7 +13,9 @@ A .NET Framework 4.8 Civil 3D plugin that connects to the Landsurv AI cloud serv
 
 ### Communication Flow
 ```
-User: "NETLOAD LandsurvConnector.dll"
+Civil 3D starts
+    ↓
+[Autoloader loads LandsurvConnector.bundle; ConnectorExtension.Initialize() runs]
     ↓
 [CivilAgent.ActivateLandsurvAI command executes]
     ↓
@@ -28,12 +30,10 @@ User: "NETLOAD LandsurvConnector.dll"
 
 ## Prerequisites
 
-1. **Visual Studio 2022**
-   - Install C# development tools
-   - Install .NET Framework 4.8 targeting pack
+1. **.NET 8 SDK** (Visual Studio 2022 or the `dotnet` CLI)
 
-2. **Civil 3D 2020-2025**
-   - Installation with SDK/Developer Tools
+2. **Civil 3D 2025-2026**
+   - The connector targets `net8.0-windows` and references the R25 host assemblies.
    - Access to:
      - `AcMgd.dll`
      - `AcDbMgd.dll`
@@ -42,6 +42,7 @@ User: "NETLOAD LandsurvConnector.dll"
 3. **NuGet Packages** (auto-installed via .csproj)
    - `WebSocketSharp` - WebSocket client
    - `Newtonsoft.Json` - JSON parsing
+   - `Google.Cloud.Firestore` / `Google.Cloud.Storage.V1` - MCP bridge
 
 ## Building
 
@@ -57,22 +58,33 @@ msbuild LandsurvConnector.sln /p:Configuration=Release
 
 ## Installation
 
-### Option 1: NETLOAD (For Testing)
-1. Open Civil 3D
-2. Type `NETLOAD` at command line
-3. Select `LandsurvConnector.dll`
-4. Type `LandsurvAI` to activate
+### Option 1: MSI installer (recommended, auto-load)
+1. Run `LandsurvConnector-v<version>.msi` (needs administrator rights).
+2. Open Civil 3D 2025 or 2026.
+3. The installer puts the connector in the Autodesk Autoloader folder:
+   ```
+   C:\Program Files\Autodesk\ApplicationPlugins\LandsurvConnector.bundle\
+   ├── PackageContents.xml
+   └── Contents\
+       ├── LandsurvConnector.dll
+       ├── LandsurvConnector.dll.config
+       ├── LandsurvConnector.deps.json
+       └── <runtime dependency DLLs>
+   ```
+4. Civil 3D loads the bundle at startup. You should see:
+   `✓ LandSurv.ai Connector v<version> loaded.`
+5. No `NETLOAD` is needed. Type `LandsurvAI` to connect, or `LandsurvMcp` to toggle the MCP bridge.
 
-### Option 2: APPLOAD (For Production)
-1. In Civil 3D: Tools → Load Application
-2. Select `LandsurvConnector.dll`
-3. Ensure it loads on startup (check "Retain in Future Sessions")
+If the commands are missing, run `APPAUTOLOADER` in Civil 3D to reload bundles, or use the manual fallback below.
 
-### Option 3: .NET Plugin Startup
-Edit `Civil3D.pln` (Civil 3D startup file):
-```
-/M=LandsurvConnector.CivilAgent,LandsurvConnector,LandsurvAI
-```
+### Option 2: Manual DLL zip (fallback)
+1. Download `LandsurvConnector-v<version>-dll.zip` and unblock it.
+2. Extract all files to a folder.
+3. In Civil 3D, type `NETLOAD` and select `LandsurvConnector.dll`.
+4. Type `LandsurvAI` to activate.
+
+### Uninstall
+The MSI can be removed from Windows Settings → Apps. This removes the whole `LandsurvConnector.bundle` folder. The manual zip needs no uninstall: delete the extracted folder.
 
 ## Configuration
 
@@ -87,6 +99,32 @@ Keep default:
 ```csharp
 private const string SERVER_URL = "wss://c3dmcp.landsurv.ai/ws";
 ```
+
+## MCP Firestore bridge
+
+The Phase 1 MCP service (`landsurv-mcp/`) reaches the plugin through Firestore
+inbox/outbox documents. Set these keys in `%APPDATA%\LandsurvConnector\config.json`:
+
+| Key | Meaning |
+| --- | --- |
+| `autoStartMcpBridge` | Start the bridge automatically when the connector loads and the config is complete (default `true`; set `false` to keep it manual) |
+| `firestoreProjectId` | Firebase/GCP project id |
+| `firestoreDatabaseId` | Firestore database id (empty = `(default)`; staging uses `billing-rehearsal`) |
+| `firebaseApiKey` | Firebase Web API key for the custom-token exchange |
+| `useApplicationDefaultCredentials` | Local test only: use gcloud Application Default Credentials instead of a Firebase custom token. Fastest way to test against the staging Firestore database. Do not ship this mode. |
+| `connectorSessionId` | Session id (`cn_...`); generated and saved when empty |
+| `connectorUserId` | Google subject of the paired user (presence `userId`) |
+| `connectorCustomToken` | Firebase custom token for `connector:<sessionId>` |
+| `firestoreEmulatorHost` | Optional, for the Firestore emulator |
+| `payloadDir` / `payloadBucket` / `payloadPrefix` | Large payload store, matching the server |
+
+When `autoStartMcpBridge` is true and the MCP settings are complete, the bridge
+starts during `ConnectorExtension.Initialize()` at Civil 3D startup. Run
+`LandsurvMcp` to start or stop it manually. `LandsurvAI` also starts it when
+`firestoreProjectId` is set. The bridge polls `mcpConnectorInbox`, writes
+`connectorPresence` every 10 s, writes `mcpConnectorOutbox`, and returns
+before/after fingerprints for live rollback checks. `tin_generate` and
+`drawing_save` return `unsupported_capability` from this connector build.
 
 ## Usage
 
@@ -223,6 +261,6 @@ For issues or feature requests, contact: support@landsurv.ai
 
 ---
 
-**Version:** 1.0.0  
-**Last Updated:** 2025-12-09  
-**Status:** Phase 2 - Core Implementation
+**Version:** 26.12.24.02  
+**Last Updated:** 2026-12-24  
+**Status:** Autoloader bundle (Phase 1)

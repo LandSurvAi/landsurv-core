@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ApplicationPackage SchemaVersion="1.0"
+    Name="LandSurv Connector"
+    AppVersion="26.12.24.02"
+    Description="LandSurv.ai connector for Civil 3D"
+    Author="LandSurv.ai"
+    ProductCode="e5790cc0-5f79-41f3-a3d7-933ddc0c5b6b"
+    UpgradeCode="12345678-1234-1234-1234-123456789abc">
+  <CompanyDetails Name="LandSurv.ai"
+      URL="https://landsurv.ai"
+      Email="support@landsurv.ai" />
+  <Components>
+    <ComponentEntry AppName="LandsurvConnector"
+        AppDescription="LandSurv.ai Civil 3D connector"
+        AppType=".Net"
+        ModuleName="./Contents/LandsurvConnector.dll"
+        LoadOnAutoCADStartup="True">
+      <!-- The connector targets .NET 8, so it only loads in R25.0 (Civil 3D 2025)
+           and R25.1 (Civil 3D 2026). Keep SeriesMax pinned until a newer host is tested. -->
+      <RuntimeRequirements OS="Win64" SeriesMin="R25.0" SeriesMax="R25.1" />
+      <Commands GroupName="Landsurv">
+        <Command Global="LandsurvAI" Local="LandsurvAI" />
+        <Command Global="LandsurvConfig" Local="LandsurvConfig" />
+        <Command Global="LandsurvStatus" Local="LandsurvStatus" />
+        <Command Global="LandsurvMcp" Local="LandsurvMcp" />
+        <Command Global="LandsurvDisconnect" Local="LandsurvDisconnect" />
+      </Commands>
+    </ComponentEntry>
+  </Components>
+</ApplicationPackage>

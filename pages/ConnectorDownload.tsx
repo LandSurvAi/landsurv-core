@@ -11,13 +11,13 @@ export const ConnectorDownload: React.FC<ConnectorDownloadProps> = ({ onClose })
 
   const handleDownload = () => {
     // Direct download from Cloud Storage via our backend endpoint
-    window.location.href = '/api/downloads/LandsurvConnector-v26.09.07.09.msi';
+    window.location.href = '/api/downloads/LandsurvConnector-v26.12.24.02.msi';
     setDownloadStarted(true);
   };
 
   const handleDownloadDll = () => {
     // Standalone DLL bundle (DLL + dependencies) for users who prefer NETLOAD over the MSI
-    window.location.href = '/api/downloads/LandsurvConnector-v26.09.07.09-dll.zip';
+    window.location.href = '/api/downloads/LandsurvConnector-v26.12.24.02-dll.zip';
     setDownloadStarted(true);
   };
 
@@ -129,7 +129,7 @@ export const ConnectorDownload: React.FC<ConnectorDownloadProps> = ({ onClose })
             className="px-8 py-4 bg-green-600 hover:bg-green-500 rounded-lg font-semibold text-white text-lg transition flex items-center gap-3 mx-auto mb-8"
           >
             <Download size={24} />
-            Download LandsurvConnector v26.09.07.09
+            Download LandsurvConnector v26.12.24.02
           </button>
         )}
 
@@ -140,7 +140,7 @@ export const ConnectorDownload: React.FC<ConnectorDownloadProps> = ({ onClose })
               onClick={handleDownloadDll}
               className="text-sm text-gray-400 hover:text-cyan-300 underline underline-offset-4 transition cursor-pointer"
             >
-              Advanced: download the .dll bundle (ZIP) for manual NETLOAD, no installer
+              Advanced: download the .dll bundle (ZIP) for manual NETLOAD (fallback, no installer)
             </button>
           </div>
         )}
@@ -153,11 +153,11 @@ export const ConnectorDownload: React.FC<ConnectorDownloadProps> = ({ onClose })
           <ol className="space-y-3 text-gray-300 text-sm">
             <li className="flex gap-3">
               <span className="flex-shrink-0 w-6 h-6 bg-cyan-500/20 border border-cyan-500 rounded-full flex items-center justify-center text-xs font-bold text-cyan-400">1</span>
-              <span>Run the MSI installer (double-click the downloaded file)</span>
+              <span>Run the MSI installer (double-click the downloaded file, then approve the admin prompt)</span>
             </li>
             <li className="flex gap-3">
               <span className="flex-shrink-0 w-6 h-6 bg-green-500/20 border border-green-500 rounded-full flex items-center justify-center text-xs font-bold text-green-400">2</span>
-              <span>In Civil 3D: <code className="bg-gray-800 px-1.5 py-0.5 rounded text-cyan-400">NETLOAD</code> → browse to <code className="bg-gray-800 px-1.5 py-0.5 rounded text-xs">C:\Program Files\LandsurvConnector\LandsurvConnector.dll</code></span>
+              <span>Open <strong>Civil 3D 2025 or 2026</strong>. The connector loads automatically. No <code className="bg-gray-800 px-1.5 py-0.5 rounded text-cyan-400">NETLOAD</code> needed.</span>
             </li>
             <li className="flex gap-3">
               <span className="flex-shrink-0 w-6 h-6 bg-blue-500/20 border border-blue-500 rounded-full flex items-center justify-center text-xs font-bold text-blue-400">3</span>
@@ -176,7 +176,7 @@ export const ConnectorDownload: React.FC<ConnectorDownloadProps> = ({ onClose })
 
         {/* Footer */}
         <div className="text-gray-500 text-sm">
-          <p className="mb-2">Version 26.09.07.09 | 400 KB | Requires Civil 3D 2020+</p>
+          <p className="mb-2">Version 26.12.24.02 | 1724 KB | Requires Civil 3D 2025-2026</p>
           <button 
             onClick={handleBackToApp}
             className="text-cyan-400 hover:text-cyan-300 transition cursor-pointer"

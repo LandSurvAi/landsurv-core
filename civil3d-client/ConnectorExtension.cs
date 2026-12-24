@@ -46,10 +46,28 @@ namespace LandsurvConnector
             {
                 // Never let a banner failure block the plugin from loading.
             }
+
+            // Auto-start the MCP bridge only when the config is complete and
+            // autoStartMcpBridge is true. LandsurvMcp remains a manual toggle.
+            try
+            {
+                CivilAgent.TryAutoStartMcpBridge();
+            }
+            catch
+            {
+                // Never let a bridge start failure block the plugin from loading.
+            }
         }
 
         public void Terminate()
         {
+            try
+            {
+                CivilAgent.ShutdownMcpBridge();
+            }
+            catch
+            {
+            }
         }
     }
 }

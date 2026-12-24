@@ -2,13 +2,13 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
 
   <!-- MSI Package Definition -->
-  <Package Name="LandsurvConnector for Civil 3D" 
-           Manufacturer="LandSurv.ai" 
-                    Version="26.09.07.09"
-           Language="1033" 
+  <Package Name="LandsurvConnector for Civil 3D"
+           Manufacturer="LandSurv.ai"
+           Version="26.12.24.02"
+           Language="1033"
            Scope="perMachine"
            UpgradeCode="12345678-1234-1234-1234-123456789abc">
-    
+
     <!-- Upgrade configuration.
          Windows Installer only compares the FIRST THREE fields of ProductVersion,
          so YY.MM.DD.NN builds from the same day (e.g. 26.9.5.7 vs 26.9.5.10) look
@@ -17,48 +17,205 @@
          installed build is found and removed before the new one installs. -->
     <MajorUpgrade AllowSameVersionUpgrades="yes"
                   DowngradeErrorMessage="A newer version is already installed." />
-    
+
     <!-- Media for cabinet embedding -->
     <Media Id="1" Cabinet="install.cab" EmbedCab="yes" />
 
     <!-- Features -->
     <Feature Id="ProductFeature" Title="LandsurvConnector">
-      <ComponentRef Id="LandsurvConnectorDLL" />
-      <ComponentRef Id="LandsurvConnectorConfig" />
-      <ComponentRef Id="LandsurvConnectorDeps" />
-      <ComponentRef Id="LandsurvConnectorPDB" />
-      <ComponentRef Id="NewtonsoftJsonDLL" />
+      <ComponentRef Id="C_PackageContents" />
+      <ComponentRef Id="C_LandsurvConnector" />
+      <ComponentRef Id="C_LandsurvConnectorconfig" />
+      <ComponentRef Id="C_LandsurvConnectordepsjson" />
+      <ComponentRef Id="C_LandsurvConnectorpdb" />
+      <ComponentRef Id="C_GoogleApiCommonProtos" />
+      <ComponentRef Id="C_GoogleApiGax" />
+      <ComponentRef Id="C_GoogleApiGaxGrpc" />
+      <ComponentRef Id="C_GoogleApiGaxRest" />
+      <ComponentRef Id="C_GoogleApis" />
+      <ComponentRef Id="C_GoogleApisAuth" />
+      <ComponentRef Id="C_GoogleApisCore" />
+      <ComponentRef Id="C_GoogleApisStoragev1" />
+      <ComponentRef Id="C_GoogleCloudFirestore" />
+      <ComponentRef Id="C_GoogleCloudFirestoreV1" />
+      <ComponentRef Id="C_GoogleCloudLocation" />
+      <ComponentRef Id="C_GoogleCloudStorageV1" />
+      <ComponentRef Id="C_GoogleLongRunning" />
+      <ComponentRef Id="C_GoogleProtobuf" />
+      <ComponentRef Id="C_GrpcAuth" />
+      <ComponentRef Id="C_GrpcCoreApi" />
+      <ComponentRef Id="C_GrpcNetClient" />
+      <ComponentRef Id="C_GrpcNetCommon" />
+      <ComponentRef Id="C_MicrosoftBclAsyncInterfaces" />
+      <ComponentRef Id="C_MicrosoftExtensionsDependencyInjectionAbstractions" />
+      <ComponentRef Id="C_MicrosoftExtensionsLoggingAbstractions" />
+      <ComponentRef Id="C_NewtonsoftJson" />
+      <ComponentRef Id="C_SystemLinqAsyncEnumerable" />
+      <ComponentRef Id="C_SystemManagement" />
+      <ComponentRef Id="C_websocketsharp" />
     </Feature>
 
-    <!-- Installation directory structure (64-bit Program Files) -->
+    <!-- Installation directory structure (64-bit Program Files).
+         Autodesk Autoloader discovers and trusts bundles under
+         %PROGRAMFILES%\Autodesk\ApplicationPlugins, so the connector loads at
+         Civil 3D startup without a manual NETLOAD. -->
     <StandardDirectory Id="ProgramFiles64Folder">
-      <Directory Id="INSTALLFOLDER" Name="LandSurv.ai">
-        
-        <!-- Main DLL -->
-        <Component Id="LandsurvConnectorDLL" Bitness="always64">
-          <File Id="FilLandsurvDll" Source="sources/LandsurvConnector.dll" Compressed="yes" KeyPath="yes" />
+      <Directory Id="AUTODESKDIR" Name="Autodesk">
+        <Directory Id="APPLICATIONPLUGINSDIR" Name="ApplicationPlugins">
+          <Directory Id="INSTALLFOLDER" Name="LandsurvConnector.bundle">
+            <!-- Bundle manifest (root of the .bundle folder) -->
+            <Component Id="C_PackageContents" Bitness="always64">
+              <File Id="F_PackageContents" Source="bundle/LandsurvConnector.bundle/PackageContents.xml" Compressed="yes" KeyPath="yes" />
+            </Component>
+
+            <Directory Id="CONTENTSDIR" Name="Contents">
+        <!-- LandsurvConnector.dll -->
+        <Component Id="C_LandsurvConnector" Bitness="always64">
+          <File Id="F_LandsurvConnector" Source="bundle/LandsurvConnector.bundle/Contents/LandsurvConnector.dll" Compressed="yes" KeyPath="yes" />
         </Component>
 
-        <!-- Config file -->
-        <Component Id="LandsurvConnectorConfig" Bitness="always64">
-          <File Id="FilLandsurvConfig" Source="sources/LandsurvConnector.dll.config" Compressed="yes" KeyPath="yes" />
+        <!-- LandsurvConnector.dll.config -->
+        <Component Id="C_LandsurvConnectorconfig" Bitness="always64">
+          <File Id="F_LandsurvConnectorconfig" Source="bundle/LandsurvConnector.bundle/Contents/LandsurvConnector.dll.config" Compressed="yes" KeyPath="yes" />
         </Component>
 
-        <!-- Dependencies file -->
-        <Component Id="LandsurvConnectorDeps" Bitness="always64">
-          <File Id="FilLandsurvDeps" Source="sources/LandsurvConnector.deps.json" Compressed="yes" KeyPath="yes" />
+        <!-- LandsurvConnector.deps.json -->
+        <Component Id="C_LandsurvConnectordepsjson" Bitness="always64">
+          <File Id="F_LandsurvConnectordepsjson" Source="bundle/LandsurvConnector.bundle/Contents/LandsurvConnector.deps.json" Compressed="yes" KeyPath="yes" />
         </Component>
 
-        <!-- Debug symbols -->
-        <Component Id="LandsurvConnectorPDB" Bitness="always64">
-          <File Id="FilLandsurvPdb" Source="sources/LandsurvConnector.pdb" Compressed="yes" KeyPath="yes" />
+        <!-- LandsurvConnector.pdb -->
+        <Component Id="C_LandsurvConnectorpdb" Bitness="always64">
+          <File Id="F_LandsurvConnectorpdb" Source="bundle/LandsurvConnector.bundle/Contents/LandsurvConnector.pdb" Compressed="yes" KeyPath="yes" />
         </Component>
 
-        <!-- Newtonsoft.Json dependency -->
-        <Component Id="NewtonsoftJsonDLL" Bitness="always64">
-          <File Id="FilNewtonsoftJsonDll" Source="sources/Newtonsoft.Json.dll" Compressed="yes" KeyPath="yes" />
+        <!-- Google.Api.CommonProtos.dll -->
+        <Component Id="C_GoogleApiCommonProtos" Bitness="always64">
+          <File Id="F_GoogleApiCommonProtos" Source="bundle/LandsurvConnector.bundle/Contents/Google.Api.CommonProtos.dll" Compressed="yes" KeyPath="yes" />
         </Component>
 
+        <!-- Google.Api.Gax.dll -->
+        <Component Id="C_GoogleApiGax" Bitness="always64">
+          <File Id="F_GoogleApiGax" Source="bundle/LandsurvConnector.bundle/Contents/Google.Api.Gax.dll" Compressed="yes" KeyPath="yes" />
+        </Component>
+
+        <!-- Google.Api.Gax.Grpc.dll -->
+        <Component Id="C_GoogleApiGaxGrpc" Bitness="always64">
+          <File Id="F_GoogleApiGaxGrpc" Source="bundle/LandsurvConnector.bundle/Contents/Google.Api.Gax.Grpc.dll" Compressed="yes" KeyPath="yes" />
+        </Component>
+
+        <!-- Google.Api.Gax.Rest.dll -->
+        <Component Id="C_GoogleApiGaxRest" Bitness="always64">
+          <File Id="F_GoogleApiGaxRest" Source="bundle/LandsurvConnector.bundle/Contents/Google.Api.Gax.Rest.dll" Compressed="yes" KeyPath="yes" />
+        </Component>
+
+        <!-- Google.Apis.dll -->
+        <Component Id="C_GoogleApis" Bitness="always64">
+          <File Id="F_GoogleApis" Source="bundle/LandsurvConnector.bundle/Contents/Google.Apis.dll" Compressed="yes" KeyPath="yes" />
+        </Component>
+
+        <!-- Google.Apis.Auth.dll -->
+        <Component Id="C_GoogleApisAuth" Bitness="always64">
+          <File Id="F_GoogleApisAuth" Source="bundle/LandsurvConnector.bundle/Contents/Google.Apis.Auth.dll" Compressed="yes" KeyPath="yes" />
+        </Component>
+
+        <!-- Google.Apis.Core.dll -->
+        <Component Id="C_GoogleApisCore" Bitness="always64">
+          <File Id="F_GoogleApisCore" Source="bundle/LandsurvConnector.bundle/Contents/Google.Apis.Core.dll" Compressed="yes" KeyPath="yes" />
+        </Component>
+
+        <!-- Google.Apis.Storage.v1.dll -->
+        <Component Id="C_GoogleApisStoragev1" Bitness="always64">
+          <File Id="F_GoogleApisStoragev1" Source="bundle/LandsurvConnector.bundle/Contents/Google.Apis.Storage.v1.dll" Compressed="yes" KeyPath="yes" />
+        </Component>
+
+        <!-- Google.Cloud.Firestore.dll -->
+        <Component Id="C_GoogleCloudFirestore" Bitness="always64">
+          <File Id="F_GoogleCloudFirestore" Source="bundle/LandsurvConnector.bundle/Contents/Google.Cloud.Firestore.dll" Compressed="yes" KeyPath="yes" />
+        </Component>
+
+        <!-- Google.Cloud.Firestore.V1.dll -->
+        <Component Id="C_GoogleCloudFirestoreV1" Bitness="always64">
+          <File Id="F_GoogleCloudFirestoreV1" Source="bundle/LandsurvConnector.bundle/Contents/Google.Cloud.Firestore.V1.dll" Compressed="yes" KeyPath="yes" />
+        </Component>
+
+        <!-- Google.Cloud.Location.dll -->
+        <Component Id="C_GoogleCloudLocation" Bitness="always64">
+          <File Id="F_GoogleCloudLocation" Source="bundle/LandsurvConnector.bundle/Contents/Google.Cloud.Location.dll" Compressed="yes" KeyPath="yes" />
+        </Component>
+
+        <!-- Google.Cloud.Storage.V1.dll -->
+        <Component Id="C_GoogleCloudStorageV1" Bitness="always64">
+          <File Id="F_GoogleCloudStorageV1" Source="bundle/LandsurvConnector.bundle/Contents/Google.Cloud.Storage.V1.dll" Compressed="yes" KeyPath="yes" />
+        </Component>
+
+        <!-- Google.LongRunning.dll -->
+        <Component Id="C_GoogleLongRunning" Bitness="always64">
+          <File Id="F_GoogleLongRunning" Source="bundle/LandsurvConnector.bundle/Contents/Google.LongRunning.dll" Compressed="yes" KeyPath="yes" />
+        </Component>
+
+        <!-- Google.Protobuf.dll -->
+        <Component Id="C_GoogleProtobuf" Bitness="always64">
+          <File Id="F_GoogleProtobuf" Source="bundle/LandsurvConnector.bundle/Contents/Google.Protobuf.dll" Compressed="yes" KeyPath="yes" />
+        </Component>
+
+        <!-- Grpc.Auth.dll -->
+        <Component Id="C_GrpcAuth" Bitness="always64">
+          <File Id="F_GrpcAuth" Source="bundle/LandsurvConnector.bundle/Contents/Grpc.Auth.dll" Compressed="yes" KeyPath="yes" />
+        </Component>
+
+        <!-- Grpc.Core.Api.dll -->
+        <Component Id="C_GrpcCoreApi" Bitness="always64">
+          <File Id="F_GrpcCoreApi" Source="bundle/LandsurvConnector.bundle/Contents/Grpc.Core.Api.dll" Compressed="yes" KeyPath="yes" />
+        </Component>
+
+        <!-- Grpc.Net.Client.dll -->
+        <Component Id="C_GrpcNetClient" Bitness="always64">
+          <File Id="F_GrpcNetClient" Source="bundle/LandsurvConnector.bundle/Contents/Grpc.Net.Client.dll" Compressed="yes" KeyPath="yes" />
+        </Component>
+
+        <!-- Grpc.Net.Common.dll -->
+        <Component Id="C_GrpcNetCommon" Bitness="always64">
+          <File Id="F_GrpcNetCommon" Source="bundle/LandsurvConnector.bundle/Contents/Grpc.Net.Common.dll" Compressed="yes" KeyPath="yes" />
+        </Component>
+
+        <!-- Microsoft.Bcl.AsyncInterfaces.dll -->
+        <Component Id="C_MicrosoftBclAsyncInterfaces" Bitness="always64">
+          <File Id="F_MicrosoftBclAsyncInterfaces" Source="bundle/LandsurvConnector.bundle/Contents/Microsoft.Bcl.AsyncInterfaces.dll" Compressed="yes" KeyPath="yes" />
+        </Component>
+
+        <!-- Microsoft.Extensions.DependencyInjection.Abstractions.dll -->
+        <Component Id="C_MicrosoftExtensionsDependencyInjectionAbstractions" Bitness="always64">
+          <File Id="F_MicrosoftExtensionsDependencyInjectionAbstractions" Source="bundle/LandsurvConnector.bundle/Contents/Microsoft.Extensions.DependencyInjection.Abstractions.dll" Compressed="yes" KeyPath="yes" />
+        </Component>
+
+        <!-- Microsoft.Extensions.Logging.Abstractions.dll -->
+        <Component Id="C_MicrosoftExtensionsLoggingAbstractions" Bitness="always64">
+          <File Id="F_MicrosoftExtensionsLoggingAbstractions" Source="bundle/LandsurvConnector.bundle/Contents/Microsoft.Extensions.Logging.Abstractions.dll" Compressed="yes" KeyPath="yes" />
+        </Component>
+
+        <!-- Newtonsoft.Json.dll -->
+        <Component Id="C_NewtonsoftJson" Bitness="always64">
+          <File Id="F_NewtonsoftJson" Source="bundle/LandsurvConnector.bundle/Contents/Newtonsoft.Json.dll" Compressed="yes" KeyPath="yes" />
+        </Component>
+
+        <!-- System.Linq.AsyncEnumerable.dll -->
+        <Component Id="C_SystemLinqAsyncEnumerable" Bitness="always64">
+          <File Id="F_SystemLinqAsyncEnumerable" Source="bundle/LandsurvConnector.bundle/Contents/System.Linq.AsyncEnumerable.dll" Compressed="yes" KeyPath="yes" />
+        </Component>
+
+        <!-- System.Management.dll -->
+        <Component Id="C_SystemManagement" Bitness="always64">
+          <File Id="F_SystemManagement" Source="bundle/LandsurvConnector.bundle/Contents/System.Management.dll" Compressed="yes" KeyPath="yes" />
+        </Component>
+
+        <!-- websocket-sharp.dll -->
+        <Component Id="C_websocketsharp" Bitness="always64">
+          <File Id="F_websocketsharp" Source="bundle/LandsurvConnector.bundle/Contents/websocket-sharp.dll" Compressed="yes" KeyPath="yes" />
+        </Component>
+            </Directory>
+          </Directory>
+        </Directory>
       </Directory>
     </StandardDirectory>
 

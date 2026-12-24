@@ -60,6 +60,7 @@ namespace LandsurvConnector
         {
             // Live sync depends on the socket — turn it off cleanly first.
             if (_liveSyncEnabled) SetLiveSyncEnabled(false);
+            try { StopMcpBridge(); } catch { }
             if (_webSocket != null && _isConnected)
             {
                 try
