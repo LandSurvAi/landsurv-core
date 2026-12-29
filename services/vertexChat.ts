@@ -35,6 +35,21 @@ interface VertexChatInit {
 
 export interface StreamChunk { text: string }
 
+/**
+ * Vertex rejects Gemini 4 Neon/Carbon with this 403 on some billing accounts
+ * and regions. Retries happen server-side; if they all fail, show a readable
+ * hint instead of the raw nested JSON error.
+ */
+const VERTEX_MODEL_ACCESS_RE = /eligible paid billing account in a supported region|rejected in accordance with our terms of use and policies/i;
+
+function translateVertexErrorMessage(message: string): string {
+  if (!VERTEX_MODEL_ACCESS_RE.test(message)) return message;
+  return (
+    'This Google Cloud billing account cannot use the selected Gemini model (403 PERMISSION_DENIED). ' +
+    'Switch the model in Settings to Gemini Helium, Gemini 4 Argon, or Gemini 3.8 Flash and ask again. '
+  ).trim();
+}
+
 function buildVertexProxyError(status: number, statusText: string, rawBody: string, degradedHeader: string | null): Error {
   let parsed: { error?: unknown; degraded?: unknown } | null = null;
   try {
@@ -54,6 +69,9 @@ function buildVertexProxyError(status: number, statusText: string, rawBody: stri
   }
 
   const safeBody = bodyError || rawBody || `${status} ${statusText}`;
+  if (status === 403 && VERTEX_MODEL_ACCESS_RE.test(safeBody)) {
+    return new Error(translateVertexErrorMessage(safeBody));
+  }
   return new Error(`Vertex proxy error (${status}): ${safeBody}`);
 }
 
@@ -162,7 +180,7 @@ export class VertexChat {
             if (evt.error) {
               const errMsg = /invalid_grant/i.test(evt.error)
                 ? "Vertex AI authentication failed: Google Cloud Application Default Credentials (ADC) expired or invalid ('invalid_grant'). Run `gcloud auth application-default login` in your terminal or add a Gemini API key in Settings."
-                : evt.error;
+                : translateVertexErrorMessage(evt.error);
               throw new Error(errMsg);
             }
             if (typeof evt.finishReason === 'string') {
@@ -194,9 +212,14 @@ export class VertexChat {
         // Persist this turn into history so the next call has full context.
         // Prefer the server-provided full parts (they include `thoughtSignature`
         // values which Gemini 3 requires us to round-trip for reasoning continuity).
-        history.push(userTurn);
-        const modelTurnParts = modelPartsFromServer ?? [{ text: aggregated }];
-        history.push({ role: 'model', parts: modelTurnParts });
+        // A failed turn (for example a 403 before any reply) must not leave an
+        // empty model turn in history; that poisons every later turn.
+        const hasReply = aggregated.length > 0 || Boolean(modelPartsFromServer && modelPartsFromServer.length > 0);
+        if (hasReply) {
+          history.push(userTurn);
+          const modelTurnParts = modelPartsFromServer ?? [{ text: aggregated }];
+          history.push({ role: 'model', parts: modelTurnParts });
+        }
         // Diagnostic: surface what Vertex actually returned so JSON-handoff bugs are visible.
         try {
           const sigCount = modelPartsFromServer

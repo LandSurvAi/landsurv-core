@@ -97,10 +97,21 @@ const parseRelativeSteps = (modifier: string, direction: string): number => {
   return sign * (strong ? 2 : 1);
 };
 
+// A drafting request ("draw SWL lines ... wipeout on") is not an annotation
+// style edit, even when it mentions wipeout or background masks in passing.
+// Such a message must reach the field-to-finish drafter unchanged.
+const DRAFT_REQUEST_RE =
+  /\b(?:draw|draft|sketch|trace|stitch|polyline|rail|rails|linework|connect)\b|\bfrom\s+(?:survey\s+)?points\b/i;
+
+// Real style targets are short ("all text", "fema", "sanitary"). A long
+// sentence fragment before "wipeout" is not a style target.
+const MAX_TARGET_WORDS = 8;
+
 export function parseAnnotationStyleCommand(raw: string): AnnotationStyleCommand | null {
   if (!raw || !raw.trim()) return null;
   const text = raw.trim().replace(/\s+/g, ' ').replace(/[.!?]+$/, '');
   const lower = text.toLowerCase();
+  if (DRAFT_REQUEST_RE.test(text)) return null;
 
   // Font request: "set boundary labels font to Romans".
   const fontMatch = text.match(
@@ -135,6 +146,7 @@ export function parseAnnotationStyleCommand(raw: string): AnnotationStyleCommand
     const target = beforeTarget && !/^(?:turn|switch|set|put|enable|disable|on|off)$/i.test(beforeTarget)
       ? beforeTarget
       : cleanTarget(afterTargetRaw);
+    if (target && target.split(/\s+/).length > MAX_TARGET_WORDS) return null;
     const paddingMatch = lower.match(/(\d+(?:\.\d+)?)\s*(?:px|pixels?)/);
     const opacityMatch = lower.match(/(\d+(?:\.\d+)?)\s*%/);
     const colorMatch = text.match(/#[0-9a-f]{6}\b|\brgb\([^)]+\)|\b(?:black|white|navy|blue|cyan|green|red|gray|grey|yellow)\b/i);

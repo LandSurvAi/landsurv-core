@@ -20,8 +20,10 @@ import type { SurveyLine, SurveyPoint } from '../types.ts';
 import type { VisionDefectMarker, VisionFailureWindow } from './civilDrafterVision.ts';
 import { isPureEmbankmentBankDescription } from './linework.ts';
 import {
+  buildCurveSafeRails,
   classifySurveyPointCode,
   extractBuildingFootprints,
+  isParkingStallOrMarkingRequest,
   isUncodedRoadContinuationShot,
   segmentCrossesRoadBarrier,
   segmentSlicesThroughBuilding,
@@ -45,6 +47,10 @@ export interface DrawnRailSummary {
   endDesc: string;
   segmentCount: number;
   lengthFt: number;
+  /** Typical segment spacing (ft) when the rail is a row of evenly spaced marks. */
+  evenSpacingFt?: number;
+  /** True when the rail looks like connected one-end marks (e.g. parking stalls). */
+  possibleOneEndMarks?: boolean;
 }
 
 export interface CandidateGap {
@@ -82,10 +88,34 @@ export interface OpenRoadContinuation {
   }>;
 }
 
+export interface UnlinkedChain {
+  id: string;
+  layer: string;
+  family: string;
+  familyLabel: string;
+  /** Point numbers in survey order (start -> end of the missed feature). */
+  pointNumbers: string[];
+  lengthFt: number;
+  minE: number;
+  maxE: number;
+  minN: number;
+  maxN: number;
+  /** Typical spacing (ft) when the shots are evenly spaced single marks. */
+  evenSpacingFt?: number;
+  /**
+   * True when the chain is evenly spaced single shots (~6–14 ft apart) — the
+   * signature of one-end marks such as parking-stall paint lines, not a
+   * continuous rail. Verify against the aerial image before drawing.
+   */
+  possibleOneEndMarks?: boolean;
+}
+
 export interface VisualQaContext {
   rails: DrawnRailSummary[];
   openGaps: CandidateGap[];
   openContinuations: OpenRoadContinuation[];
+  /** Complete coded point chains that the first draft did not link. */
+  unlinkedChains: UnlinkedChain[];
   failureWindows: VisionFailureWindow[];
   defectMarkers: VisionDefectMarker[];
   totalLines: number;
@@ -111,14 +141,26 @@ export interface VisualQaRemovePolylineOp {
   reason?: string;
 }
 
+export interface VisualQaAddRailOp {
+  /** Ordered survey point numbers of a whole missed chain. */
+  points: string[];
+  layer?: string;
+  polylineId?: string;
+  reason?: string;
+}
+
 export interface VisualQaPatch {
   status: 'clean' | 'patched';
   summary: string;
+  /** The reviewer's reading of the whole site layout (what the point patterns are). */
+  layoutSynthesis?: string;
   sanityCheckNotes?: string;
   question?: string;
   /** Live, scene-specific reply/action choices tailored to `question` (never generic boilerplate). */
   options?: string[];
   stitch: VisualQaStitchOp[];
+  /** Draw complete new rails through unlinked coded point chains. */
+  addRails?: VisualQaAddRailOp[];
   removeSegments: VisualQaRemoveSegmentOp[];
   removePolylines: VisualQaRemovePolylineOp[];
 }
@@ -198,15 +240,70 @@ function railBearingAt(
   return best ? { x: best.x, y: best.y } : null;
 }
 
+/** Layer implied by the coded survey points themselves (e.g. SWL -> L-ROAD-PAINT-W). */
+function inferLayerForSequence(seq: ReadonlyArray<SurveyPoint>): string | undefined {
+  const counts = new Map<string, number>();
+  for (const pt of seq) {
+    const c = classifySurveyPointCode(pt);
+    if (!c?.defaultLayer) continue;
+    counts.set(c.defaultLayer, (counts.get(c.defaultLayer) ?? 0) + 1);
+  }
+  let best: string | undefined;
+  let bestCount = 0;
+  for (const [layer, count] of counts.entries()) {
+    if (count > bestCount) {
+      best = layer;
+      bestCount = count;
+    }
+  }
+  return best;
+}
+
 /**
  * Inspect freshly drafted linework to summarize every polyline rail, locate
  * open same-layer gaps (up to 450 ft) with any unlinked intermediate shots,
  * and generate up to 2 zoomed-in Visual QA inspection windows.
  */
+/**
+ * Detect a row of evenly spaced single marks (parking-stall end marks).
+ * Returns the median spacing in feet when at least 4 shots sit on a regular
+ * ~6–14 ft cadence, otherwise null.
+ */
+function detectEvenSpacing(steps: number[]): number | null {
+  if (steps.length < 3) return null;
+  const sorted = [...steps].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  const median = sorted.length % 2 === 1
+    ? sorted[mid]
+    : (sorted[mid - 1] + sorted[mid]) / 2;
+  if (!Number.isFinite(median) || median < 6 || median > 14) return null;
+  const regular = steps.filter(step => step >= median * 0.7 && step <= median * 1.4).length;
+  return regular >= Math.ceil(steps.length * 0.8) ? median : null;
+}
+
+export interface VisualQaContextOptions {
+  /** Max drawn rails summarised (default 40). */
+  maxRails?: number;
+  /** Max candidate gaps listed (default 6). */
+  maxGaps?: number;
+  /** Max open-end continuation entries listed (default 8). */
+  maxContinuations?: number;
+  /** Max zoom windows rendered for defects (default 2). */
+  maxFailureWindows?: number;
+  /** Max unlinked coded point chains reported for new rails (default 6). */
+  maxUnlinkedChains?: number;
+}
+
 export function buildVisualQaContext(
   drawnLines: ReadonlyArray<SurveyLine>,
   allPoints: ReadonlyArray<SurveyPoint>,
+  options: VisualQaContextOptions = {},
 ): VisualQaContext {
+  const maxRails = Math.max(1, Math.round(options.maxRails ?? 40));
+  const maxGaps = Math.max(1, Math.round(options.maxGaps ?? 6));
+  const maxContinuations = Math.max(1, Math.round(options.maxContinuations ?? 8));
+  const maxFailureWindows = Math.max(1, Math.round(options.maxFailureWindows ?? 2));
+  const maxUnlinkedChains = Math.max(1, Math.round(options.maxUnlinkedChains ?? 6));
   const pointByPn = new Map<string, SurveyPoint>(allPoints.map(p => [p.pointNumber, p]));
   const usedPns = new Set<string>();
   const byPid = new Map<string, SurveyLine[]>();
@@ -241,6 +338,7 @@ export function buildVisualQaContext(
     }
 
     let lengthFt = 0;
+    const segLengths: number[] = [];
     for (const s of segs) {
       const a = pointByPn.get(s.from);
       const b = pointByPn.get(s.to);
@@ -248,8 +346,11 @@ export function buildVisualQaContext(
       const ay = a?.northing ?? s.fromPt?.y ?? 0;
       const bx = b?.easting ?? s.toPt?.x ?? 0;
       const by = b?.northing ?? s.toPt?.y ?? 0;
-      lengthFt += dist(ax, ay, bx, by);
+      const segLen = dist(ax, ay, bx, by);
+      lengthFt += segLen;
+      segLengths.push(segLen);
     }
+    const railSpacing = detectEvenSpacing(segLengths);
 
     rails.push({
       polylineId,
@@ -266,6 +367,7 @@ export function buildVisualQaContext(
       endDesc: endPt?.description ?? '',
       segmentCount: segs.length,
       lengthFt: Math.round(lengthFt),
+      ...(railSpacing ? { evenSpacingFt: Math.round(railSpacing), possibleOneEndMarks: true } : {}),
     });
   }
 
@@ -282,6 +384,8 @@ export function buildVisualQaContext(
       const a = rails[i];
       const b = rails[j];
       if (a.layer.toUpperCase() !== b.layer.toUpperCase()) continue;
+      // Short parallel parking-stall lines are not road rails to gap-stitch.
+      if (/^f2f-parking-stall-/.test(a.polylineId) || /^f2f-parking-stall-/.test(b.polylineId)) continue;
 
       const pairs: Array<{ fromPn: string; fE: number; fN: number; toPn: string; tE: number; tN: number }> = [
         { fromPn: a.endPn, fE: a.endE, fN: a.endN, toPn: b.startPn, tE: b.startE, tN: b.startN },
@@ -354,86 +458,138 @@ export function buildVisualQaContext(
     return b.gapFt - a.gapFt;
   });
 
-  const topGaps = openGaps.slice(0, 6);
+  const topGaps = openGaps.slice(0, maxGaps);
   const failureWindows: VisionFailureWindow[] = [];
   const defectMarkers: VisionDefectMarker[] = [];
 
-  // Also detect any unlinked cluster of >= 3 road-coded shots (a missed side
-  // road or unchained intersection leg!) so Visual QA zooms directly onto it.
-  const unlinkedRoadPts = allPoints.filter(p => {
-    if (usedPns.has(p.pointNumber)) return false;
-    const fam = classifiedByPn.get(p.pointNumber)?.family;
-    return fam === 'road-edge' || fam === 'road-curb' || fam === 'road-shoulder';
-  });
-  const visitedUnlinked = new Uint8Array(unlinkedRoadPts.length);
-  const missedRoadClusters: Array<{ pts: SurveyPoint[]; midE: number; midN: number; span: number }> = [];
-  for (let i = 0; i < unlinkedRoadPts.length; i++) {
-    if (visitedUnlinked[i]) continue;
-    const cluster: SurveyPoint[] = [];
-    const queue = [i];
-    visitedUnlinked[i] = 1;
-    while (queue.length > 0) {
-      const idx = queue.shift()!;
-      const cur = unlinkedRoadPts[idx];
-      cluster.push(cur);
-      for (let j = 0; j < unlinkedRoadPts.length; j++) {
-        if (visitedUnlinked[j]) continue;
-        if (dist(cur.easting, cur.northing, unlinkedRoadPts[j].easting, unlinkedRoadPts[j].northing) <= 130) {
-          visitedUnlinked[j] = 1;
-          queue.push(j);
+  // Detect EVERY complete coded point chain that the first draft did not link —
+  // white/yellow road paint (SWL/WL/DYL), pavement edges, curbs, sidewalks,
+  // driveways, breaklines, fences, walls, tree lines. These are whole missed
+  // features, not gaps between rails, so Visual QA gets their exact ordered
+  // point numbers to draw as new rails.
+  const unlinkedByGroup = new Map<string, Array<{ pt: SurveyPoint; family: string; layer: string }>>();
+  for (const p of allPoints) {
+    if (usedPns.has(p.pointNumber)) continue;
+    if (!Number.isFinite(p.easting) || !Number.isFinite(p.northing)) continue;
+    const c = classifiedByPn.get(p.pointNumber);
+    if (!c) continue;
+    const bucket = unlinkedByGroup.get(c.railGroupKey) ?? [];
+    bucket.push({ pt: p, family: c.family, layer: c.defaultLayer });
+    unlinkedByGroup.set(c.railGroupKey, bucket);
+  }
+
+  const UNLINKED_FAMILY_LABELS: Record<string, string> = {
+    'road-edge': 'Road Edge (EP/EOP)',
+    'road-curb': 'Road Curb/Gutter',
+    'road-shoulder': 'Road Shoulder',
+    'road-paint-yellow': 'Yellow Road Paint (DYL)',
+    'road-paint-white': 'White Road Paint (WL/SWL)',
+    'road-centerline': 'Road Centerline (CL)',
+    driveway: 'Driveway / Parking',
+    sidewalk: 'Sidewalk',
+    breakline: 'Breakline (TB/BB)',
+    fence: 'Fence',
+    wall: 'Wall',
+    treeline: 'Tree Line',
+  };
+
+  const allUnlinkedChains: UnlinkedChain[] = [];
+  for (const items of unlinkedByGroup.values()) {
+    if (items.length < 2) continue;
+    const family = items[0].family;
+    const layer = items[0].layer;
+    const isCorner = family === 'fence' || family === 'wall';
+    const railsFound = buildCurveSafeRails(
+      items.map(i => ({
+        pointNumber: i.pt.pointNumber,
+        easting: i.pt.easting,
+        northing: i.pt.northing,
+      })),
+      [],
+      [],
+      {
+        maxHardGapFt: family === 'driveway' ? 70 : family === 'sidewalk' ? 95 : 140,
+        minAdaptiveGapFt: family === 'driveway' ? 35 : family === 'sidewalk' ? 45 : 65,
+        minTangentDot: family === 'breakline' ? 0.68 : 0.72,
+        maxLateralFt: family === 'driveway' ? 24 : family === 'sidewalk' ? 10 : 18,
+        maxLateralStepFraction: family === 'driveway' ? 0.72 : 0.35,
+        tangentWindowFt: family === 'driveway' ? 55 : family === 'sidewalk' ? 85 : 140,
+        pairMaxGapFt: family === 'driveway' ? 150 : undefined,
+        repairShortFeatureRail: family === 'driveway',
+        allowSharpCorners: isCorner,
+      },
+    );
+    for (const rail of railsFound) {
+      if (rail.length < 2) continue;
+      let lengthFt = 0;
+      let minE = Infinity, maxE = -Infinity, minN = Infinity, maxN = -Infinity;
+      const steps: number[] = [];
+      for (let i = 0; i < rail.length; i++) {
+        const pt = pointByPn.get(rail[i]);
+        if (!pt) continue;
+        if (pt.easting < minE) minE = pt.easting;
+        if (pt.easting > maxE) maxE = pt.easting;
+        if (pt.northing < minN) minN = pt.northing;
+        if (pt.northing > maxN) maxN = pt.northing;
+        if (i > 0) {
+          const prev = pointByPn.get(rail[i - 1]);
+          if (prev) {
+            const step = dist(prev.easting, prev.northing, pt.easting, pt.northing);
+            lengthFt += step;
+            steps.push(step);
+          }
         }
       }
-    }
-    if (cluster.length >= 3) {
-      let minE = Infinity, maxE = -Infinity, minN = Infinity, maxN = -Infinity;
-      for (const p of cluster) {
-        if (p.easting < minE) minE = p.easting;
-        if (p.easting > maxE) maxE = p.easting;
-        if (p.northing < minN) minN = p.northing;
-        if (p.northing > maxN) maxN = p.northing;
-      }
-      missedRoadClusters.push({
-        pts: cluster,
-        midE: (minE + maxE) / 2,
-        midN: (minN + maxN) / 2,
-        span: Math.max(maxE - minE, maxN - minN),
+      if (!Number.isFinite(minE) || !Number.isFinite(minN)) continue;
+      // Ignore tiny two-shot stubs unless they span real feature length.
+      if (rail.length === 2 && lengthFt < 40) continue;
+      const spacing = detectEvenSpacing(steps);
+      allUnlinkedChains.push({
+        id: '',
+        layer,
+        family,
+        familyLabel: UNLINKED_FAMILY_LABELS[family] ?? family,
+        pointNumbers: rail,
+        lengthFt: Math.round(lengthFt),
+        minE,
+        maxE,
+        minN,
+        maxN,
+        ...(spacing ? { evenSpacingFt: Math.round(spacing), possibleOneEndMarks: true } : {}),
       });
     }
   }
-  missedRoadClusters.sort((a, b) => b.pts.length - a.pts.length);
+  allUnlinkedChains.sort((a, b) => b.lengthFt - a.lengthFt || b.pointNumbers.length - a.pointNumbers.length);
+  const topUnlinkedChains = allUnlinkedChains.slice(0, maxUnlinkedChains);
+  topUnlinkedChains.forEach((chain, idx) => {
+    chain.id = `UNLINKED-${idx + 1}`;
+  });
 
-  for (const mc of missedRoadClusters.slice(0, 1)) {
-    const halfSpan = Math.max(120, Math.min(320, mc.span * 0.7));
-    const pns = mc.pts.slice(0, 10).map(p => p.pointNumber);
-    openGaps.unshift({
-      id: 'MISSED-ROAD-1',
-      layer: 'L-ROAD',
-      fromRail: 'unlinked-road-cluster',
-      toRail: 'unlinked-road-cluster',
-      fromPn: pns[0],
-      toPn: pns[pns.length - 1],
-      gapFt: Math.round(mc.span),
-      midE: mc.midE,
-      midN: mc.midN,
-      intermediatePns: pns,
-    });
+  // Spend most close-up frames on the largest missed chains but keep at least
+  // one slot for continuation/gap windows when the mode allows more than one.
+  const chainWindowSlots = Math.max(1, maxFailureWindows - 1);
+  for (const chain of topUnlinkedChains.slice(0, chainWindowSlots)) {
+    if (failureWindows.length >= maxFailureWindows) break;
+    const spanE = chain.maxE - chain.minE;
+    const spanN = chain.maxN - chain.minN;
+    const pad = Math.max(60, Math.min(260, Math.max(spanE, spanN) * 0.35));
     failureWindows.push({
-      corridorId: 'L-ROAD',
-      gate: 'visual-qa-missed-road',
+      corridorId: chain.layer,
+      gate: 'visual-qa-unlinked-chain',
       stationStartFt: 0,
-      stationEndFt: Math.round(mc.span),
+      stationEndFt: chain.lengthFt,
       bounds: {
-        minE: mc.midE - halfSpan,
-        maxE: mc.midE + halfSpan,
-        minN: mc.midN - halfSpan,
-        maxN: mc.midN + halfSpan,
+        minE: chain.minE - pad,
+        maxE: chain.maxE + pad,
+        minN: chain.minN - pad,
+        maxN: chain.maxN + pad,
       },
-      label: `MISSED-ROAD-1 · ${mc.pts.length} unlinked road shots (${pns.slice(0, 6).join(', ')})`,
+      label: `${chain.id} · ${chain.layer} (${chain.pointNumbers.length} unlinked shots, ${chain.lengthFt} ft)`,
     });
     defectMarkers.push({
-      easting: mc.midE,
-      northing: mc.midN,
-      label: `MISSED ROAD (${mc.pts.length} pts)`,
+      easting: (chain.minE + chain.maxE) / 2,
+      northing: (chain.minN + chain.maxN) / 2,
+      label: `${chain.id} · ${chain.pointNumbers.length} pts`,
       severity: 'red',
     });
   }
@@ -444,6 +600,8 @@ export function buildVisualQaContext(
   const openContinuations: OpenRoadContinuation[] = [];
   for (const rail of rails) {
     if (!ROAD_LAYER_RE.test(rail.layer)) continue;
+    // A stall line ends at a curb/stall depth, not at a continuing road corridor.
+    if (/^f2f-parking-stall-/.test(rail.polylineId)) continue;
     const segs = byPid.get(rail.polylineId);
     if (!segs || segs.length === 0) continue;
 
@@ -558,7 +716,7 @@ export function buildVisualQaContext(
 
   // Add a dedicated Visual QA zoom window for the largest truncated road continuation.
   for (const cont of openContinuations.slice(0, 1)) {
-    if (failureWindows.length >= 2) break;
+    if (failureWindows.length >= maxFailureWindows) break;
     const halfSpan = Math.max(160, Math.min(480, cont.maxReachFt * 0.65));
     failureWindows.push({
       corridorId: cont.layer,
@@ -582,7 +740,7 @@ export function buildVisualQaContext(
   }
 
   for (const gap of topGaps.slice(0, 2)) {
-    if (failureWindows.length >= 2) break;
+    if (failureWindows.length >= maxFailureWindows) break;
     const halfSpan = Math.max(110, Math.min(280, gap.gapFt * 0.85));
     // Avoid overlapping windows right next to each other.
     const overlapsExisting = failureWindows.some(w => {
@@ -614,9 +772,10 @@ export function buildVisualQaContext(
   }
 
   return {
-    rails: rails.slice(0, 40),
-    openGaps: openGaps.slice(0, 6),
-    openContinuations: openContinuations.slice(0, 8),
+    rails: rails.slice(0, maxRails),
+    openGaps: openGaps.slice(0, maxGaps),
+    openContinuations: openContinuations.slice(0, maxContinuations),
+    unlinkedChains: topUnlinkedChains,
     failureWindows,
     defectMarkers,
     totalLines: drawnLines.length,
@@ -628,8 +787,14 @@ export interface VisualQaPromptOptions {
   userFeedback?: string;
   /** True when a Google Maps reference image is attached for sanity checking. */
   hasGoogleMapSanityCheck?: boolean;
+  /** True when an aerial/map reference frame (loaded map tiles or Google Maps) is attached. */
+  hasAerialReference?: boolean;
   /** Summary/question from the immediately preceding Visual QA turn for multi-turn continuity. */
   previousNote?: string;
+  /** Max drawn rails listed in the prompt (default 28). */
+  maxRailLines?: number;
+  /** Feedback from the previous review round (e.g. why a patch was rejected). */
+  reviewFeedback?: string;
 }
 
 /**
@@ -643,7 +808,7 @@ export function buildVisualQaPrompt(
   frameLabels: string[],
   options: VisualQaPromptOptions = {},
 ): string {
-  const railLines = ctx.rails.slice(0, 28).map(r => {
+  const railLines = ctx.rails.slice(0, Math.max(1, Math.round(options.maxRailLines ?? 28))).map(r => {
     const startEdge = r.startNextPn
       ? `#${r.startPn}(${r.startDesc})→#${r.startNextPn}`
       : `#${r.startPn}(${r.startDesc})`;
@@ -651,7 +816,10 @@ export function buildVisualQaPrompt(
       ? `#${r.endPrevPn}→#${r.endPn}(${r.endDesc})`
       : `#${r.endPn}(${r.endDesc})`;
     const span = r.startNextPn || r.endPrevPn ? `${startEdge} … ${endEdge}` : `${startEdge} → ${endEdge}`;
-    return `  - ${r.polylineId} [${r.layer}] ${span} · ${r.segmentCount} segs, ${r.lengthFt} ft`;
+    const spacingNote = r.possibleOneEndMarks
+      ? ` · EVEN ~${r.evenSpacingFt} ft SEGMENTS — check the aerial: may be connected ONE-END MARKS (e.g. parking stall paint), not a continuous line`
+      : '';
+    return `  - ${r.polylineId} [${r.layer}] ${span} · ${r.segmentCount} segs, ${r.lengthFt} ft${spacingNote}`;
   });
 
   const gapLines = ctx.openGaps.length > 0
@@ -660,6 +828,17 @@ export function buildVisualQaPrompt(
         (g.intermediatePns.length > 0 ? ` · unlinked shots in gap: [${g.intermediatePns.join(', ')}]` : ''),
       )
     : ['  - (none between two drawn rails)'];
+
+  const unlinkedChains = ctx.unlinkedChains ?? [];
+  const unlinkedChainLines = unlinkedChains.length > 0
+    ? unlinkedChains.map(c =>
+        `  - ${c.id} [${c.layer} · ${c.familyLabel}] ${c.pointNumbers.length} shots, ${c.lengthFt} ft, in survey order: ` +
+        c.pointNumbers.map(pn => `#${pn}`).join(', ') +
+        (c.possibleOneEndMarks
+          ? ` · EVEN ~${c.evenSpacingFt} ft SPACING — likely ONE-END MARKS (e.g. parking stall paint), NOT a continuous rail`
+          : ''),
+      )
+    : ['  - (none — every coded point chain is connected to a drawn rail)'];
 
   const continuationLines = ctx.openContinuations.length > 0
     ? ctx.openContinuations.map(c => {
@@ -688,16 +867,48 @@ export function buildVisualQaPrompt(
       ]
     : [];
 
-  const googleMapsBlock = options.hasGoogleMapSanityCheck
+  const reviewFeedbackBlock = options.reviewFeedback?.trim()
     ? [
         '',
-        'GOOGLE MAPS SANITY CHECK (VERIFICATION ONLY — NEVER DRAW FROM THE MAP IMAGE):',
-        'A Google Maps hybrid image of the exact project extent is attached.',
-        '  • Use it ONLY as a sanity check to verify whether drawn roads stop prematurely, miss an intersecting road, or place a line where no road/driveway exists.',
-        '  • NEVER invent coordinates or trace pixels from the Google Map. Every `stitch` operation MUST reference real survey point numbers from the lists below.',
-        '  • Report your map-vs-linework finding in `"sanityCheckNotes"` (e.g. "Google Maps confirms the SE road continues ~600 ft past #1420; extended through shots #1425, #1431").',
+        'PREVIOUS REVIEW ROUND FEEDBACK (fix this before replying):',
+        `  "${options.reviewFeedback.trim()}"`,
       ]
     : [];
+
+  const hasAerialReference = Boolean(options.hasAerialReference ?? options.hasGoogleMapSanityCheck);
+  const parkingMarkingRequest = isParkingStallOrMarkingRequest(userQuery);
+  const googleMapsBlock = hasAerialReference
+    ? [
+        '',
+        'AERIAL LAYOUT REFERENCE (map/aerial imagery is attached — READ THE SITE WITH IT):',
+        'Use the attached aerial image FIRST to understand the whole layout before any edit: roads, drive aisles, parking stalls, islands, curbs, sidewalks, buildings, painted markings.',
+        '  • Cross-check the point patterns against the aerial and say what the points are calling out.',
+        '  • Surveyors often mark only ONE END of a parking-stall paint line. A row of evenly spaced single marks (about 8–11 ft apart) beside a paved aisle, matching painted stall lines on the aerial, is a parking-stall pattern — not a continuous line. Do NOT connect those marks into one rail. Name the pattern in `"layoutSynthesis"`; if the operator explicitly asked for parking stalls/spaces/spots or paving paint markings, do NOT ask whether to draw them.',
+        '  • The aerial explains the layout; the survey points still give the coordinates. Every drawn vertex MUST be a real survey point number from the lists below — never invent coordinates from pixels.',
+        '  • Report your aerial-vs-linework finding in `"sanityCheckNotes"` (e.g. "The aerial confirms the SE road continues ~600 ft past #1420; extended through shots #1425, #1431").',
+      ]
+    : [];
+
+  const parkingRequestBlock = parkingMarkingRequest
+    ? [
+        '',
+        'PARKING-STALL / PAVEMENT-MARKING REQUEST (READ BEFORE ANY EDIT):',
+        'The operator asked for parking stalls, spaces, spots, striping, or paving paint markings. Treat this as a parking-stall layout, NOT a road corridor.',
+        '  • Single survey marks spaced ~8–11 ft along one line are ONE END of each stall line. Stall lines are PARALLEL to each other and run across the stall (roughly perpendicular to the row/aisle), about 16–20 ft deep. NEVER join those marks end-to-end along the row.',
+        '  • A drawn rail that chains evenly spaced marks along the row (flagged "EVEN ~N ft SEGMENTS") is WRONG — remove it with `removePolylines` and say so in `"layoutSynthesis"`. A drawn row of short parallel stall lines from the marks is RIGHT — keep it.',
+        '  • Compare the drawn parallel stall lines with the painted stalls on the attached aerial: check side, direction and depth. If they do not match (for example angled stalls), fix what you safely can, or ask ONE specific question with concrete options and point numbers.',
+        '  • Do NOT ask "should I draw stall lines?" — the operator already asked. Ask only about a specific geometric doubt.',
+        '  • RULE 3 / UNLINKED CHAIN LAW OVERRIDE: a chain flagged ONE-END MARKS is parking-stall paint — never `addRails` it; the deterministic stall builder draws the parallel lines.',
+      ]
+    : [];
+
+  const oneEndRule = parkingMarkingRequest
+    ? '  3. ONE-END MARKS / PARKING STALLS — a row of evenly spaced single marks (~8–11 ft apart) beside a paved aisle is a surveyor calling out stall paint by marking only one end. The deterministic draft should have drawn PARALLEL stall lines off those marks. If it instead drew a rail connecting the marks along the row (flagged "EVEN ~N ft SEGMENTS"), remove that rail with `removePolylines`. Check the parallel stall lines against the aerial for side, direction and depth; never `addRails` a ONE-END MARKS chain.'
+    : '  3. ONE-END MARKS / PARKING STALLS — a row of evenly spaced single marks (~8–11 ft apart) beside a paved aisle is often a surveyor calling out stall paint by marking only one end. When the aerial shows painted stalls there, do NOT connect the marks into one continuous rail and do NOT use `addRails` on them. If such marks were already drawn as one rail (flagged "EVEN ~N ft SEGMENTS"), remove that rail with `removePolylines`. Identify the pattern in `"layoutSynthesis"` and ask the operator what they want if no safe edit exists.';
+
+  const oneEndChainLaw = parkingMarkingRequest
+    ? '  • A chain flagged "EVEN ~N ft SPACING — likely ONE-END MARKS" is parking-stall paint, NOT a line to connect. Do NOT draw it with `addRails`; the deterministic stall builder already draws the parallel stall lines from those marks. Verify them against the aerial and ask only if the direction or depth looks wrong.'
+    : '  • A chain flagged "EVEN ~N ft SPACING — likely ONE-END MARKS" is probably parking-stall paint or similar single-end marks, NOT a line to connect. Do NOT draw it with `addRails`. Identify the pattern in `"layoutSynthesis"`, check it against the aerial reference when one is attached, and ask the operator what they want (leave as points, or draw stall lines from each mark).';
 
   return [
     'POST-DRAW VISUAL QA (SURGICAL PATCH ONLY)',
@@ -705,19 +916,37 @@ export function buildVisualQaPrompt(
     `Attached frames (${frameLabels.length}): ${frameLabels.join(' | ')}`,
     ...priorTurnBlock,
     ...feedbackBlock,
+    ...reviewFeedbackBlock,
     ...googleMapsBlock,
+    ...parkingRequestBlock,
+    '',
+    'STEP 0 — LAYOUT SYNTHESIS (always do this first):',
+    '  Before any edit, read the attached frame(s) and, when present, the aerial reference as one scene. Decide what kind of place this is (street, cul-de-sac, parking lot, drive aisle, sidewalk, building frontage) and what each point pattern means. State it in `"layoutSynthesis"` in one or two plain sentences, e.g. "It looks like the evenly spaced marks #13010–#13034 are one-end points for the parking stalls along the north aisle; the aerial shows painted stalls there."',
+    '  Then apply the rules below: patch only what the evidence supports; for anything the points alone cannot settle (such as the unmarked end of a stall line), ask a specific question with concrete options instead of guessing.',
     '',
     'Inspect the attached Visual QA frame(s) and current drafted linework over the survey points with a licensed surveyor\'s judgement, adapting to whatever the operator marked up or asked about:',
     '  1. TRUNCATED ROADS / MISSING GAPS — check whether any road stops early while UNLINKED SHOTS CONTINUING AHEAD exist along the same corridor.',
     '  2. WRONG CONNECTIONS, OUTLIER TIPS, PARKING-LOT MIXING & STACKED LINES — remove any outlier endpoint pinching rails together, any driveway/parking-lot line crossing a road, any road edge cutting into a private parking lot or through a building (`HOUSE`/`BLDG`/`SHED`), any criss-crossing diagonal chords across a road corridor, OR duplicate/overlapping lines stacked on top of each other (via `removeSegments`/`removePolylines`). Note that each drawn rail below shows its terminal segments (`#start→#next … #prev→#end`) so you can surgically trim a single bad tip segment with `removeSegments` without deleting the whole rail.',
-    '  3. NEVER draw lines on top of existing lines and NEVER mix public roads with interior parking lots/driveways even if both use `EP` — start extensions from the exact open endpoint `#tipPn`, and if something is ambiguous, leave it undrawn and ask.',
-    '  4. ADAPTIVE QUESTIONS & OPTIONS — if you need the operator\'s decision before editing (or if something is ambiguous), set `"status": "clean"`, ask a direct, specific `"question"` grounded in what you actually see, and include 2–3 short, self-contained `"options"` that directly answer THAT question using the exact feature names, polyline IDs, or point numbers involved. NEVER output generic boilerplate options (like "Extend the road to the end of the survey" or "Missed an intersecting road") unless they specifically describe a real defect you just observed with its identifiers. If everything is resolved and no decision is needed, omit `"question"` and `"options"`.',
+    oneEndRule,
+    '  4. NEVER draw lines on top of existing lines and NEVER mix public roads with interior parking lots/driveways even if both use `EP` — start extensions from the exact open endpoint `#tipPn`, and if something is ambiguous, leave it undrawn and ask.',
+    '  5. ADAPTIVE QUESTIONS & OPTIONS — if you need the operator\'s decision before editing (or if something is ambiguous), set `"status": "clean"`, ask a direct, specific `"question"` grounded in what you actually see, and include 2–3 short, self-contained `"options"` that directly answer THAT question using the exact feature names, polyline IDs, or point numbers involved. NEVER output generic boilerplate options (like "Extend the road to the end of the survey" or "Missed an intersecting road") unless they specifically describe a real defect you just observed with its identifiers. If everything is resolved and no decision is needed, omit `"question"` and `"options"`.',
     '',
     'DRAWN RAILS:',
     ...railLines,
     '',
+    'UNLINKED CODED POINT CHAINS (features the deterministic draft missed — draw each real line, EXCEPT chains flagged as one-end marks):',
+    ...unlinkedChainLines,
+    '',
     'CANDIDATE OPEN GAPS:',
     ...gapLines,
+    '',
+    'UNLINKED CHAIN LAW (read before replying):',
+    '  • Each chain listed under UNLINKED CODED POINT CHAINS is a real coded feature (e.g. SWL/WL white paint, EP road edge, curb, sidewalk, driveway, breakline). It is NOT noise.',
+    '  • Draw each real line chain as ONE polyline with one `addRails` entry, using ALL of that chain\'s point numbers in the listed order.',
+    oneEndChainLaw,
+    '  • Do NOT stop after one or two chains. Include one `addRails` entry for EVERY listed chain that is a real line.',
+    '  • Each chain has exact survey point numbers even when no frame zooms on it — use the list; do not wait for a close-up.',
+    '  • If you omit a chain because its points contradict each other, name the chain in `summary` and say why.',
     '',
     'ROAD CONTINUITY LAW (the most common drafting failure — read before patching):',
     '  • A paved road edge is ONE unbroken polyline for the whole surveyed corridor. Parallel fragments that line up end-to-end are the SAME edge, not separate roads.',
@@ -733,13 +962,17 @@ export function buildVisualQaPrompt(
     '{',
     '  "status": "clean" | "patched",',
     '  "summary": "One short sentence describing what you saw (and patched, if anything).",',
-    '  "sanityCheckNotes": "Optional 1-sentence sanity check against the Google Map image.",',
+    '  "layoutSynthesis": "1–2 sentences: what this place looks like and what the point patterns mean (e.g. \"It looks like #13010–#13034 are one-end marks for the parking stalls along the north aisle; the aerial shows painted stalls there.\").",',
+    '  "sanityCheckNotes": "Optional 1-sentence finding from the aerial/map reference.",',
     '  "question": "Optional short, scene-specific question if confirmation is needed or something is ambiguous.",',
     '  "options": [',
     '    "Optional 2–3 short, self-contained replies tailored directly to `question` and the exact features/points seen (omit or [] when no decision is needed)"',
     '  ],',
     '  "stitch": [',
     '    { "from": "1042", "to": "1058", "via": ["1047"], "layer": "L-ROAD", "reason": "Extends SE road to end of survey" }',
+    '  ],',
+    '  "addRails": [',
+    '    { "points": ["13001", "13002", "13003"], "layer": "L-ROAD-PAINT-W", "reason": "Drew the missed SWL white-paint chain in order" }',
     '  ],',
     '  "removeSegments": [',
     '    { "from": "2010", "to": "2045", "reason": "Wrong jump across road" }',
@@ -784,6 +1017,33 @@ export function parseVisualQaResponse(rawText: string): VisualQaPatch | null {
           .filter(op => Boolean(op.from && op.to && op.from !== op.to))
       : [];
 
+    const parsePointList = (raw: unknown): string[] =>
+      Array.isArray(raw)
+        ? raw.map(v => String(v ?? '').replace(/^#/, '').trim()).filter(Boolean)
+        : [];
+    const addRails: VisualQaAddRailOp[] = Array.isArray(parsed.addRails)
+      ? parsed.addRails
+          .filter((op): op is Record<string, unknown> => Boolean(op && typeof op === 'object'))
+          .map(op => {
+            const direct = parsePointList(op.points ?? op.pointNumbers);
+            const fallback = parsePointList([
+              op.from,
+              ...(Array.isArray(op.via) ? op.via : []),
+              op.to,
+            ]);
+            return {
+              points: direct.length >= 2 ? direct : fallback,
+              layer: typeof op.layer === 'string' && op.layer.trim() ? op.layer.trim() : undefined,
+              polylineId:
+                typeof op.polylineId === 'string' && op.polylineId.trim()
+                  ? op.polylineId.trim()
+                  : undefined,
+              reason: typeof op.reason === 'string' ? op.reason.trim() : undefined,
+            };
+          })
+          .filter(op => op.points.length >= 2)
+      : [];
+
     const removeSegments: VisualQaRemoveSegmentOp[] = Array.isArray(parsed.removeSegments)
       ? parsed.removeSegments
           .filter((op): op is Record<string, unknown> => Boolean(op && typeof op === 'object'))
@@ -805,7 +1065,8 @@ export function parseVisualQaResponse(rawText: string): VisualQaPatch | null {
           .filter(op => Boolean(op.polylineId))
       : [];
 
-    const hasOps = stitch.length > 0 || removeSegments.length > 0 || removePolylines.length > 0;
+    const hasOps =
+      stitch.length > 0 || addRails.length > 0 || removeSegments.length > 0 || removePolylines.length > 0;
     const status: 'clean' | 'patched' =
       parsed.status === 'patched' || hasOps ? 'patched' : 'clean';
     const summary =
@@ -815,6 +1076,10 @@ export function parseVisualQaResponse(rawText: string): VisualQaPatch | null {
           ? 'Applied Visual QA corrections.'
           : 'Visual QA check passed with no gaps or stray lines.';
 
+    const layoutSynthesis =
+      typeof parsed.layoutSynthesis === 'string' && parsed.layoutSynthesis.trim()
+        ? parsed.layoutSynthesis.trim()
+        : undefined;
     const sanityCheckNotes =
       typeof parsed.sanityCheckNotes === 'string' && parsed.sanityCheckNotes.trim()
         ? parsed.sanityCheckNotes.trim()
@@ -846,10 +1111,12 @@ export function parseVisualQaResponse(rawText: string): VisualQaPatch | null {
     return {
       status,
       summary,
+      layoutSynthesis,
       sanityCheckNotes,
       question,
       ...(options.length > 0 ? { options } : {}),
       stitch,
+      addRails,
       removeSegments,
       removePolylines,
     };
@@ -1277,8 +1544,25 @@ export function applyVisualQaPatch(
   const { footprints: buildingFootprints } = extractBuildingFootprints([...pointLookup.values()]);
   const existingBeforeStitchCount = working.length;
 
+  const addRailOps: VisualQaStitchOp[] = (patch.addRails ?? [])
+    .map(op => {
+      const points = (op.points ?? [])
+        .map(pn => String(pn ?? '').replace(/^#/, '').trim())
+        .filter(Boolean);
+      return {
+        from: points[0] ?? '',
+        to: points[points.length - 1] ?? '',
+        via: points.slice(1, -1),
+        layer: op.layer,
+        polylineId: op.polylineId,
+        reason: op.reason,
+      };
+    })
+    .filter(op => Boolean(op.from && op.to && op.from !== op.to));
+  const stitchOps = [...patch.stitch, ...addRailOps];
+
   let stitchSeq = 0;
-  for (const op of patch.stitch) {
+  for (const op of stitchOps) {
     const sequence = [op.from, ...(op.via ?? []), op.to];
     const resolvedPts: SurveyPoint[] = [];
     let valid = true;
@@ -1305,7 +1589,7 @@ export function applyVisualQaPatch(
     const inferredLine = working.find(
       l => l.from === op.from || l.to === op.from || l.from === op.to || l.to === op.to,
     );
-    const layer = op.layer || inferredLine?.layer || 'L-ROAD';
+    const layer = op.layer || inferredLine?.layer || inferLayerForSequence(resolvedPts) || 'L-ROAD';
     const isRoadStitch = ROAD_LAYER_RE.test(layer);
 
     // Guardrail: never let a road stitch pull in TB/BB embankment, DW driveway,

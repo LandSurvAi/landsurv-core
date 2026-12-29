@@ -2,6 +2,14 @@
 
 export const RELEASE_LOG = [
     {
+        version: "26.12.24.03",
+        date: "December 24, 2026",
+        highlights: [
+            "🛠️ CI Fixes for the Civil 3D Connector: the GitHub workflow now installs root dependencies and runs `__tests__/c3d-websocket` from the repo root instead of `backend/`, where vitest could not load the root config. The C# project now falls back to Autodesk's official `AutoCAD.NET` 25.1.0, `.Core`, and `.Model` NuGet compile references when no local AutoCAD install or `lib/` DLLs exist, so CI runners without AutoCAD can build the connector; no Autodesk DLLs are copied to the output.",
+            "🧾 Release Metadata Agrees Everywhere: The app version, package and lockfile, DevOps console readout, documentation manifest example, `.lsvz` schema example and deployment guide all read 26.12.24.03. The Civil 3D connector and MSI stay at 26.12.24.02.",
+        ],
+    },
+    {
         version: "26.12.24.02",
         date: "December 24, 2026",
         highlights: [

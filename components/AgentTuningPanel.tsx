@@ -14,6 +14,8 @@
 import React, { useEffect, useState } from 'react';
 import { Gauge, RotateCcw, Upload } from 'lucide-react';
 import {
+  AI_REVIEW_MODE_LABELS,
+  type AiReviewMode,
   CACP_AUTO_HANDOFF_LABELS,
   CACP_PROMPT_MODE_LABELS,
   type CacpAutoHandoffMode,
@@ -46,6 +48,8 @@ export interface AgentTuningPanelProps {
 const PRESETS: Record<'fast' | 'balanced' | 'max', Partial<CivilDrafterContextConfig>> = {
   fast: {
     deterministicPointDrafting: true,
+    aiReviewMode: 'fast',
+    aiReviewBudgetSec: 30,
     visionTriggerMode: 'road-only',
     visualQaResolution: 'compact',
     maxCorridorFrames: 2,
@@ -65,6 +69,8 @@ const PRESETS: Record<'fast' | 'balanced' | 'max', Partial<CivilDrafterContextCo
   },
   balanced: {
     deterministicPointDrafting: true,
+    aiReviewMode: 'balanced',
+    aiReviewBudgetSec: 120,
     visionTriggerMode: 'road-only',
     visualQaResolution: 'standard',
     maxCorridorFrames: 3,
@@ -84,6 +90,8 @@ const PRESETS: Record<'fast' | 'balanced' | 'max', Partial<CivilDrafterContextCo
   },
   max: {
     deterministicPointDrafting: false,
+    aiReviewMode: 'thorough',
+    aiReviewBudgetSec: 300,
     visionTriggerMode: 'all-draws',
     visualQaResolution: 'high',
     maxCorridorFrames: 6,
@@ -380,12 +388,42 @@ export const AgentTuningPanel: React.FC<AgentTuningPanelProps> = ({
               disabled={!config.attachPassBAerial}
               onChange={value => update({ maxPassBFrames: value })}
             />
-            <p className="text-[10px] leading-snug text-gray-400 light-theme:text-gray-600">
-              Every deterministic F2F draw is checked by one fast Visual QA pass:
-              Gemini Helium at Fast thinking, an overview plus at most one defect
-              close-up, and a hard 12 s cap. LSAI also runs Helium, but at Medium
-              reasoning for chat; this check is always Fast and is not affected by it.
-            </p>
+            <div>
+              <label htmlFor="agent-tuning-ai-review" className="text-[11.5px] font-medium text-gray-200 light-theme:text-gray-800">
+                Post-draw AI review
+              </label>
+              <select
+                id="agent-tuning-ai-review"
+                value={config.aiReviewMode}
+                onChange={event =>
+                  update({ aiReviewMode: event.target.value as AiReviewMode })
+                }
+                className="mt-1 w-full rounded-md border border-gray-600 bg-gray-900 px-2 py-1.5 text-[11px] text-gray-100 focus:border-fuchsia-400 focus:outline-none light-theme:border-gray-300 light-theme:bg-white light-theme:text-gray-900"
+              >
+                {(Object.keys(AI_REVIEW_MODE_LABELS) as AiReviewMode[]).map(mode => (
+                  <option key={mode} value={mode}>
+                    {AI_REVIEW_MODE_LABELS[mode]}
+                  </option>
+                ))}
+              </select>
+              <p className="mt-1 text-[10px] leading-snug text-gray-400 light-theme:text-gray-600">
+                Every deterministic F2F draw is reviewed by Gemini Helium (tiny system prompt, fast model).
+                Fast is one short check; Balanced runs a few rounds with close-up frames; Thorough reviews
+                complex sites deeply. The review is separate from the drafter chat model and thinking level.
+              </p>
+            </div>
+            <Slider
+              id="agent-tuning-ai-review-budget"
+              label="AI review time budget"
+              hint="Total time allowed for the post-draw AI review. Stops early when the drawing is clean."
+              value={config.aiReviewBudgetSec}
+              min={10}
+              max={600}
+              step={10}
+              suffix="s"
+              disabled={config.aiReviewMode === 'fast'}
+              onChange={value => update({ aiReviewBudgetSec: value })}
+            />
             <Toggle
               id="agent-tuning-draft-inspection"
               label="Post-draw draft inspection capture"

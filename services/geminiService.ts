@@ -2650,6 +2650,15 @@ export interface FastVisualQaInput {
   frames: ReadonlyArray<FastVisualQaFrame>;
 }
 
+export interface FastVisualQaOptions {
+  /** Per-call timeout (ms). Defaults to FAST_VISUAL_QA_TIMEOUT_MS. */
+  timeoutMs?: number;
+  /** Reasoning effort for this call only. Default LOW. */
+  thinkingLevel?: 'LOW' | 'MEDIUM' | 'HIGH';
+  /** Response token ceiling. Default 4096. */
+  maxOutputTokens?: number;
+}
+
 /**
  * One bounded, low-latency vision call used as the check on the deterministic
  * Field-to-Finish pass.
@@ -2663,7 +2672,11 @@ export interface FastVisualQaInput {
 export const runFastVisualQaPass = async (
   input: FastVisualQaInput,
   settings: Settings,
+  options: FastVisualQaOptions = {},
 ): Promise<string> => {
+  const timeoutMs = Math.max(5_000, Math.round(options.timeoutMs ?? FAST_VISUAL_QA_TIMEOUT_MS));
+  const thinkingLevel = options.thinkingLevel ?? 'LOW';
+  const maxOutputTokens = Math.max(1024, Math.round(options.maxOutputTokens ?? 4096));
   const parts: Part[] = [{ text: input.prompt }];
   for (const frame of input.frames) {
     if (!frame?.base64) continue;
@@ -2686,8 +2699,8 @@ export const runFastVisualQaPass = async (
       model: FAST_VISUAL_QA_MODEL,
       systemInstruction: FAST_VISUAL_QA_SYSTEM_INSTRUCTION,
       generationConfig: {
-        thinkingConfig: { thinkingLevel: 'LOW' },
-        maxOutputTokens: 4096,
+        thinkingConfig: { thinkingLevel },
+        maxOutputTokens,
         temperature: 0,
       },
     });
@@ -2698,8 +2711,8 @@ export const runFastVisualQaPass = async (
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(
-      () => reject(new Error(`Fast visual QA timed out after ${FAST_VISUAL_QA_TIMEOUT_MS} ms.`)),
-      FAST_VISUAL_QA_TIMEOUT_MS,
+      () => reject(new Error(`Fast visual QA timed out after ${timeoutMs} ms.`)),
+      timeoutMs,
     );
   });
   try {

@@ -721,19 +721,34 @@ const DETERMINISTIC_BYPASS_RE =
 const DRAW_ACTION_VERB_RE =
   /\b(?:draw|draft|connect|chain|trace|plot|generate|create|build|make)\w*\b/i;
 
+/**
+ * True when the operator explicitly asked for parking stalls / spaces / spots,
+ * striping, or paving paint markings. In this mode evenly spaced single marks
+ * are ONE END of each stall line (parallel stall lines across the stalls), NEVER
+ * a corridor to chain end-to-end.
+ */
+export const PARKING_MARKING_REQUEST_RE = /\b(?:parking\s+(?:stalls?|spaces?|spots?|bays?|stripes?|striping|paint(?:ing)?|markings?|lines?)|stall\s+(?:lines?|stripes?|striping|paint(?:ing)?|markings?)|pav(?:ing|ement)\s+(?:paint(?:ing)?\s+)?(?:markings?|striping)|paint(?:ing)?\s+markings?|parking\s+lot\s+(?:striping|markings?|paint))\b/i;
+
+export function isParkingStallOrMarkingRequest(query: string): boolean {
+  return PARKING_MARKING_REQUEST_RE.test(query ?? '');
+}
+
 export interface ParsedPointDraftingScope {
   eligible: boolean;
   families: PointFeatureFamily[];
   includeCenterline: boolean;
+  /** True when the request is for parking stalls / paving paint markings. */
+  parkingMarkings: boolean;
 }
 
 export function parsePointDraftingScope(query: string): ParsedPointDraftingScope {
   const text = (query ?? '').trim();
-  if (!text || text.length > 260) return { eligible: false, families: [], includeCenterline: false };
-  if (!DRAW_ACTION_VERB_RE.test(text)) return { eligible: false, families: [], includeCenterline: false };
-  if (DETERMINISTIC_BYPASS_RE.test(text)) return { eligible: false, families: [], includeCenterline: false };
+  if (!text || text.length > 260) return { eligible: false, families: [], includeCenterline: false, parkingMarkings: false };
+  if (!DRAW_ACTION_VERB_RE.test(text)) return { eligible: false, families: [], includeCenterline: false, parkingMarkings: false };
+  if (DETERMINISTIC_BYPASS_RE.test(text)) return { eligible: false, families: [], includeCenterline: false, parkingMarkings: false };
 
   const includeCenterline = queryRequestsRoadBaseline(text);
+  const parkingMarkings = isParkingStallOrMarkingRequest(text);
   const families = new Set<PointFeatureFamily>();
 
   const asksAllFeatures =
@@ -796,10 +811,16 @@ export function parsePointDraftingScope(query: string): ParsedPointDraftingScope
     }
   }
 
+  if (parkingMarkings) {
+    families.add('road-paint-white');
+    families.add('road-paint-yellow');
+  }
+
   return {
     eligible: families.size > 0,
     families: [...families],
     includeCenterline,
+    parkingMarkings,
   };
 }
 
@@ -2482,6 +2503,397 @@ function auditAndCleanDraftedLines(
   return { lines: surviving, abortedFamilies };
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Parking-stall / pavement-marking layout (one-end marks → parallel stall lines)
+// ─────────────────────────────────────────────────────────────────────────────
+
+const STALL_ROW_MIN_SPACING_FT = 5.5;
+const STALL_ROW_MAX_SPACING_FT = 13.5;
+const STALL_ROW_LATERAL_TOL_FT = 2.5;
+const STALL_ROW_MIN_MARKS = 4;
+const STALL_DEFAULT_DEPTH_FT = 18;
+
+interface StallMarkRow {
+  marks: ClassifiedSurveyPoint[];
+  /** Unit vector along the row (row of marks). */
+  u: Vec2;
+  /** Unit vector across the row (stall-line direction, ±). */
+  n: Vec2;
+  spacingFt: number;
+  layer: string;
+  lineType: string;
+  centroid: { easting: number; northing: number };
+  minT: number;
+  maxT: number;
+}
+
+interface ParkingStallChainPlan {
+  markPn: string;
+  endPn: string;
+  layer: string;
+  lineType: string;
+}
+
+interface ParkingStallLayout {
+  consumedPns: Set<string>;
+  chains: ParkingStallChainPlan[];
+  derivedPoints: SurveyPoint[];
+  notes: string[];
+}
+
+function medianOf(values: number[]): number | null {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+function isParkingStallMarkCandidate(item: ClassifiedSurveyPoint): boolean {
+  if (item.family !== 'road-paint-white') return false;
+  const desc = (item.point.description ?? '').toUpperCase();
+  // BEG/END/curve keys belong to a continuous surveyed line, not one-end stall marks.
+  if (/\b(?:BEG|BEGIN|START|END|PC|POC|PT|PCC|PRC|POT)\b/.test(desc)) return false;
+  return true;
+}
+
+/**
+ * Find straight rows of equally spaced single white-paint marks (~6–13 ft,
+ * at least 4 shots) — the classic surveyor signature for marking only ONE END
+ * of every parking-stall paint line.
+ */
+function detectParkingStallMarkRows(items: ReadonlyArray<ClassifiedSurveyPoint>): StallMarkRow[] {
+  const pool = items.filter(isParkingStallMarkCandidate);
+  const rows: StallMarkRow[] = [];
+  while (pool.length >= STALL_ROW_MIN_MARKS) {
+    let best: { row: StallMarkRow; score: number } | null = null;
+    for (let i = 0; i < pool.length; i++) {
+      for (let j = i + 1; j < pool.length; j++) {
+        const a = pool[i].point;
+        const b = pool[j].point;
+        const seedDist = dist2(a, b);
+        if (seedDist < STALL_ROW_MIN_SPACING_FT || seedDist > STALL_ROW_MAX_SPACING_FT) continue;
+        const seedDir = unit2(a, b);
+        if (!seedDir) continue;
+        const seedN = { x: -seedDir.y, y: seedDir.x };
+        const onLine: Array<{ item: ClassifiedSurveyPoint; t: number }> = [];
+        for (const item of pool) {
+          const dx = item.point.easting - a.easting;
+          const dy = item.point.northing - a.northing;
+          const across = dx * seedN.x + dy * seedN.y;
+          if (Math.abs(across) > STALL_ROW_LATERAL_TOL_FT) continue;
+          onLine.push({ item, t: dx * seedDir.x + dy * seedDir.y });
+        }
+        onLine.sort((p, q) => p.t - q.t);
+        const runMaxGap = STALL_ROW_MAX_SPACING_FT * 2.5;
+        let start = 0;
+        for (let k = 1; k <= onLine.length; k++) {
+          const split = k === onLine.length || onLine[k].t - onLine[k - 1].t > runMaxGap;
+          if (!split) continue;
+          const run = onLine.slice(start, k);
+          start = k;
+          if (run.length < STALL_ROW_MIN_MARKS) continue;
+          const steps: number[] = [];
+          for (let s = 1; s < run.length; s++) steps.push(run[s].t - run[s - 1].t);
+          const sortedSteps = [...steps].sort((p, q) => p - q);
+          const median = sortedSteps[Math.floor(sortedSteps.length / 2)];
+          if (median < STALL_ROW_MIN_SPACING_FT || median > STALL_ROW_MAX_SPACING_FT) continue;
+          const regular = steps.filter(step => step >= median * 0.65 && step <= median * 1.45).length;
+          if (regular / steps.length < 0.75) continue;
+          const marks = run.map(r => r.item);
+          const u = pcaDirection(marks.map(m => m.point)) ?? seedDir;
+          const n = { x: -u.y, y: u.x };
+          let ce = 0;
+          let cn = 0;
+          for (const m of marks) {
+            ce += m.point.easting;
+            cn += m.point.northing;
+          }
+          ce /= marks.length;
+          cn /= marks.length;
+          let minT = Infinity;
+          let maxT = -Infinity;
+          let maxLat = 0;
+          for (const m of marks) {
+            const dx = m.point.easting - ce;
+            const dy = m.point.northing - cn;
+            const t = dx * u.x + dy * u.y;
+            if (t < minT) minT = t;
+            if (t > maxT) maxT = t;
+            const lat = Math.abs(dx * n.x + dy * n.y);
+            if (lat > maxLat) maxLat = lat;
+          }
+          if (maxLat > STALL_ROW_LATERAL_TOL_FT + 1.5) continue;
+          const score = marks.length * 100 - maxLat * 10 - median;
+          if (!best || score > best.score) {
+            best = {
+              score,
+              row: {
+                marks,
+                u,
+                n,
+                spacingFt: median,
+                layer: marks[0].defaultLayer,
+                lineType: marks[0].defaultLineType,
+                centroid: { easting: ce, northing: cn },
+                minT,
+                maxT,
+              },
+            };
+          }
+        }
+      }
+    }
+    if (!best) break;
+    rows.push(best.row);
+    const used = new Set(best.row.marks.map(m => m.point.pointNumber));
+    for (let i = pool.length - 1; i >= 0; i--) {
+      if (used.has(pool[i].point.pointNumber)) pool.splice(i, 1);
+    }
+  }
+  return rows;
+}
+
+/**
+ * Turn rows of one-end marks into PARALLEL stall lines instead of chaining the
+ * row into a corridor. The side and depth come from evidence in the survey:
+ *  - A matched row of marks ~12–22 ft across the stalls (both ends shot).
+ *  - A hard boundary (curb, EOP, sidewalk, building) 10–32 ft on one side.
+ *  - The aisle paint line sitting close to the marks (the stalls extend away).
+ * Otherwise the marks are kept as points and a note explains why.
+ */
+function buildParkingStallLayout(
+  classified: ReadonlyArray<ClassifiedSurveyPoint>,
+  buildingAnchors: ReadonlyArray<{ easting: number; northing: number }> = [],
+): ParkingStallLayout {
+  const result: ParkingStallLayout = {
+    consumedPns: new Set(),
+    chains: [],
+    derivedPoints: [],
+    notes: [],
+  };
+  const rows = detectParkingStallMarkRows(classified);
+  if (rows.length === 0) return result;
+
+  const rowMarkPns = new Set<string>();
+  for (const row of rows) {
+    for (const m of row.marks) rowMarkPns.add(m.point.pointNumber);
+  }
+
+  const hardAnchors: Array<{ easting: number; northing: number }> = [
+    ...buildingAnchors.map(a => ({ easting: a.easting, northing: a.northing })),
+  ];
+  const paintAnchors: Array<{ easting: number; northing: number }> = [];
+  for (const c of classified) {
+    if (rowMarkPns.has(c.point.pointNumber)) continue;
+    if (c.family === 'road-paint-white' || c.family === 'road-paint-yellow') {
+      paintAnchors.push({ easting: c.point.easting, northing: c.point.northing });
+    } else if (
+      c.family === 'road-edge'
+      || c.family === 'road-curb'
+      || c.family === 'road-shoulder'
+      || c.family === 'sidewalk'
+      || c.family === 'driveway'
+      || c.family === 'breakline'
+      || c.family === 'fence'
+      || c.family === 'wall'
+    ) {
+      hardAnchors.push({ easting: c.point.easting, northing: c.point.northing });
+    }
+  }
+
+  const chainKeys = new Set<string>();
+  const addChain = (markPn: string, endPn: string, layer: string, lineType: string): void => {
+    if (markPn === endPn) return;
+    const key = markPn < endPn ? `${markPn}|${endPn}` : `${endPn}|${markPn}`;
+    if (chainKeys.has(key)) return;
+    chainKeys.add(key);
+    result.chains.push({ markPn, endPn, layer, lineType });
+  };
+  const emitDerivedLine = (
+    mark: ClassifiedSurveyPoint,
+    dir: Vec2,
+    depth: number,
+    layer: string,
+    lineType: string,
+  ): void => {
+    const p = mark.point;
+    const endPn = `__STALL_${p.pointNumber}_END`;
+    result.derivedPoints.push({
+      pointNumber: endPn,
+      easting: p.easting + dir.x * depth,
+      northing: p.northing + dir.y * depth,
+      elevation: p.elevation ?? 0,
+      description: `PARKING STALL END ${Math.round(depth)}FT`,
+    });
+    result.consumedPns.add(p.pointNumber);
+    addChain(p.pointNumber, endPn, layer, lineType);
+  };
+
+  // 1. Pair parallel rows that are two shot ends of the SAME stall lines.
+  const pairedRows = new Set<number>();
+  const pairedLeftovers: Array<{
+    rowIndex: number;
+    marks: ClassifiedSurveyPoint[];
+    toward: Vec2;
+    depth: number;
+  }> = [];
+
+  for (let i = 0; i < rows.length; i++) {
+    if (pairedRows.has(i)) continue;
+    for (let j = i + 1; j < rows.length; j++) {
+      if (pairedRows.has(j)) continue;
+      const a = rows[i];
+      const b = rows[j];
+      if (Math.abs(a.u.x * b.u.x + a.u.y * b.u.y) < 0.985) continue;
+      const acrossVals = b.marks.map(m => {
+        const dx = m.point.easting - a.centroid.easting;
+        const dy = m.point.northing - a.centroid.northing;
+        return { across: dx * a.n.x + dy * a.n.y, along: dx * a.u.x + dy * a.u.y };
+      });
+      const medianAcross = medianOf(acrossVals.map(v => Math.abs(v.across)));
+      if (medianAcross === null || medianAcross < 12 || medianAcross > 22) continue;
+      const sign = acrossVals.reduce((acc, v) => acc + v.across, 0) >= 0 ? 1 : -1;
+      if (acrossVals.some(v => Math.sign(v.across) !== sign || Math.abs(Math.abs(v.across) - medianAcross) > 3)) {
+        continue;
+      }
+      const matchedA = new Set<string>();
+      const matchedB = new Set<string>();
+      const matches: Array<{ fromPn: string; toPn: string }> = [];
+      for (const ma of a.marks) {
+        const q = ma.point;
+        let bestMark: ClassifiedSurveyPoint | null = null;
+        let bestOff = 4;
+        for (const mb of b.marks) {
+          const dx = mb.point.easting - q.easting;
+          const dy = mb.point.northing - q.northing;
+          const alongOff = Math.abs(dx * a.u.x + dy * a.u.y);
+          const across = Math.abs(dx * a.n.x + dy * a.n.y);
+          if (Math.abs(across - medianAcross) > 3) continue;
+          if (alongOff <= bestOff) {
+            bestOff = alongOff;
+            bestMark = mb;
+          }
+        }
+        if (bestMark) {
+          matchedA.add(q.pointNumber);
+          matchedB.add(bestMark.point.pointNumber);
+          matches.push({ fromPn: q.pointNumber, toPn: bestMark.point.pointNumber });
+        }
+      }
+      if (
+        matchedA.size < Math.ceil(a.marks.length * 0.6)
+        || matchedB.size < Math.ceil(b.marks.length * 0.6)
+      ) {
+        continue;
+      }
+      pairedRows.add(i);
+      pairedRows.add(j);
+      for (const match of matches) {
+        result.consumedPns.add(match.fromPn);
+        result.consumedPns.add(match.toPn);
+        addChain(match.fromPn, match.toPn, a.layer, a.lineType);
+      }
+      const leftoversA = a.marks.filter(m => !matchedA.has(m.point.pointNumber));
+      const leftoversB = b.marks.filter(m => !matchedB.has(m.point.pointNumber));
+      if (leftoversA.length > 0) {
+        pairedLeftovers.push({
+          rowIndex: i,
+          marks: leftoversA,
+          toward: { x: a.n.x * sign, y: a.n.y * sign },
+          depth: medianAcross,
+        });
+      }
+      if (leftoversB.length > 0) {
+        pairedLeftovers.push({
+          rowIndex: j,
+          marks: leftoversB,
+          toward: { x: -a.n.x * sign, y: -a.n.y * sign },
+          depth: medianAcross,
+        });
+      }
+      break;
+    }
+  }
+
+  for (const leftover of pairedLeftovers) {
+    const row = rows[leftover.rowIndex];
+    for (const m of leftover.marks) {
+      if (result.consumedPns.has(m.point.pointNumber)) continue;
+      emitDerivedLine(m, leftover.toward, leftover.depth, row.layer, row.lineType);
+    }
+  }
+
+  // 2. Unpaired rows: choose the stall side from a hard boundary or the aisle line.
+  for (let i = 0; i < rows.length; i++) {
+    if (pairedRows.has(i)) continue;
+    const row = rows[i];
+    const sides = [1, -1].map(sign => {
+      let hardCount = 0;
+      const hardDists: number[] = [];
+      let paintNear = 0;
+      let paintCount = 0;
+      const paintDists: number[] = [];
+      const collect = (pool: ReadonlyArray<{ easting: number; northing: number }>, onPoint: (d: number) => void) => {
+        for (const q of pool) {
+          const dx = q.easting - row.centroid.easting;
+          const dy = q.northing - row.centroid.northing;
+          const along = dx * row.u.x + dy * row.u.y;
+          if (along < row.minT - 10 || along > row.maxT + 10) continue;
+          const across = dx * row.n.x + dy * row.n.y;
+          if (Math.sign(across) !== sign) continue;
+          onPoint(Math.abs(across));
+        }
+      };
+      collect(hardAnchors, d => {
+        if (d >= 10 && d <= 32) {
+          hardCount += 1;
+          hardDists.push(d);
+        }
+      });
+      collect(paintAnchors, d => {
+        if (d >= 0.5 && d <= 9) {
+          paintNear += 1;
+        } else if (d >= 10 && d <= 23) {
+          paintCount += 1;
+          paintDists.push(d);
+        }
+      });
+      return {
+        sign,
+        score: hardCount * 3 + paintCount - paintNear * 2,
+        hardMedian: medianOf(hardDists),
+        paintMedian: medianOf(paintDists),
+      };
+    });
+    const sortedSides = [...sides].sort((p, q) => q.score - p.score);
+    const chosen = sortedSides[0];
+    const other = sortedSides[1];
+    const ambiguous = chosen.score <= 0
+      || (chosen.score === other.score
+        && (chosen.hardMedian ?? 999) === (other.hardMedian ?? 999));
+    if (ambiguous) {
+      for (const m of row.marks) result.consumedPns.add(m.point.pointNumber);
+      result.notes.push(
+        `Recognized **${row.marks.length}** one-end parking-stall marks near \`#${row.marks[0].point.pointNumber}\` (~${Math.round(row.spacingFt)} ft apart), but the side the stalls face is unclear — left as points rather than chaining them into a corridor.`,
+      );
+      continue;
+    }
+    let depth = STALL_DEFAULT_DEPTH_FT;
+    if (chosen.hardMedian !== null) depth = Math.min(22, Math.max(14, chosen.hardMedian));
+    else if (chosen.paintMedian !== null) depth = Math.min(22, Math.max(14, chosen.paintMedian));
+    const dir: Vec2 = { x: row.n.x * chosen.sign, y: row.n.y * chosen.sign };
+    for (const m of row.marks) {
+      if (result.consumedPns.has(m.point.pointNumber)) continue;
+      emitDerivedLine(m, dir, depth, row.layer, row.lineType);
+    }
+    result.notes.push(
+      `Recognized **${row.marks.length}** one-end parking-stall marks near \`#${row.marks[0].point.pointNumber}\` (~${Math.round(row.spacingFt)} ft apart) and drew **${row.marks.length}** parallel stall lines ~${Math.round(depth)} ft deep instead of chaining the row into a corridor.`,
+    );
+  }
+
+  return result;
+}
+
 /**
  * Deterministically draft survey features directly from coded survey points.
  * Returns `handled: false` if the query is not eligible or no matching coded
@@ -2498,6 +2910,7 @@ export function draftFeaturesFromPoints(
         eligible: options.families.length > 0,
         families: options.families,
         includeCenterline: options.includeCenterline ?? options.families.includes('road-centerline'),
+        parkingMarkings: isParkingStallOrMarkingRequest(query),
       }
     : parsePointDraftingScope(query);
 
@@ -2594,6 +3007,17 @@ export function draftFeaturesFromPoints(
   const { footprints: buildingFootprints, anchors: buildingAnchors } =
     extractBuildingFootprints(points);
   const heldBackNotes: string[] = [];
+
+  // Parking-stall / pavement-marking requests: rows of evenly spaced single
+  // white-paint marks are ONE END of each stall line. Draw parallel stall lines
+  // from those marks instead of chaining the row into a corridor rail.
+  const stallLayout = scope.parkingMarkings
+    ? buildParkingStallLayout(classifiedAll, buildingAnchors)
+    : null;
+  const consumedStallMarkPns = stallLayout?.consumedPns ?? new Set<string>();
+  if (stallLayout) {
+    for (const note of stallLayout.notes) heldBackNotes.push(note);
+  }
   const spineBarriers: RoadBarrierSegment[] = [];
   const roadBarriers: RoadBarrierSegment[] = [];
   const addRailToBarriers = (
@@ -2687,7 +3111,13 @@ export function draftFeaturesFromPoints(
     const sample = roadItems[0];
     if (ROAD_SPINE_FAMILIES.has(sample.family)) continue;
 
-    let corridorItems = roadItems;
+    let corridorItems = consumedStallMarkPns.size > 0
+      ? roadItems.filter(item => !consumedStallMarkPns.has(item.point.pointNumber))
+      : roadItems;
+    if (corridorItems.length < 2) {
+      builtRoadRailsByKey.set(roadKey, []);
+      continue;
+    }
     if (spineBarriers.length > 0 && (buildingFootprints.length > 0 || buildingAnchors.length >= 2)) {
       const kept: ClassifiedSurveyPoint[] = [];
       let separated = 0;
@@ -2744,7 +3174,11 @@ export function draftFeaturesFromPoints(
   let chainSeq = 0;
   for (const [groupKey, items] of groups.entries()) {
     if (items.length < 2) continue;
-    const sample = items[0];
+    const usableItems = consumedStallMarkPns.size > 0
+      ? items.filter(item => !consumedStallMarkPns.has(item.point.pointNumber))
+      : items;
+    if (usableItems.length < 2) continue;
+    const sample = usableItems[0];
     const isRoadFamily = ROAD_CORRIDOR_FAMILIES.has(sample.family);
     const isCornerFeature = sample.family === 'fence' || sample.family === 'wall';
 
@@ -2752,7 +3186,7 @@ export function draftFeaturesFromPoints(
     if (isRoadFamily && builtRoadRailsByKey.has(groupKey)) {
       rails = builtRoadRailsByKey.get(groupKey)!;
     } else {
-      const pts: Pt2[] = items.map(item => ({
+      const pts: Pt2[] = usableItems.map(item => ({
         pointNumber: item.point.pointNumber,
         easting: item.point.easting,
         northing: item.point.northing,
@@ -2814,6 +3248,28 @@ export function draftFeaturesFromPoints(
     }
   }
 
+  // Append the parallel parking-stall lines built from one-end marks.
+  const stallDerivedPoints: SurveyPoint[] = [];
+  if (stallLayout && stallLayout.chains.length > 0) {
+    for (const sc of stallLayout.chains) {
+      chainSeq += 1;
+      rawChains.push({
+        family: 'road-paint-white',
+        code: 'WL',
+        chain: {
+          polylineId: `f2f-parking-stall-${chainSeq}`,
+          layer: sc.layer,
+          lineType: sc.lineType,
+          pointNumbers: [sc.markPn, sc.endPn],
+        },
+      });
+    }
+    for (const dp of stallLayout.derivedPoints) {
+      stallDerivedPoints.push(dp);
+      pointByPn.set(dp.pointNumber, dp);
+    }
+  }
+
   if (rawChains.length === 0) {
     return {
       handled: false,
@@ -2833,13 +3289,16 @@ export function draftFeaturesFromPoints(
     rawChains.map(r => r.chain),
     pn => pointByPn.get(pn),
   );
-  const derivedPoints: SurveyPoint[] = widthExpanded.points.map(p => ({
-    pointNumber: p.pointNumber,
-    easting: p.easting,
-    northing: p.northing,
-    elevation: p.elevation ?? 0,
-    description: p.description ?? 'OFFSET EDGE',
-  }));
+  const derivedPoints: SurveyPoint[] = [
+    ...stallDerivedPoints,
+    ...widthExpanded.points.map(p => ({
+      pointNumber: p.pointNumber,
+      easting: p.easting,
+      northing: p.northing,
+      elevation: p.elevation ?? 0,
+      description: p.description ?? 'OFFSET EDGE',
+    })),
+  ];
   for (const dp of derivedPoints) pointByPn.set(dp.pointNumber, dp);
 
   // Build ordered SurveyLine segments preserving our curve-safe rail ordering

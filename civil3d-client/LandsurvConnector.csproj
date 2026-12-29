@@ -19,15 +19,19 @@
 
   <!--
     AutoCAD managed reference assemblies (compile-only; Private=False so they are
-    NOT copied/shipped). Two resolution modes, first match wins:
+    NOT copied/shipped). Three resolution modes, first match wins:
       1. Installed AutoCAD/Civil 3D 2026 at C:\Program Files\Autodesk\AutoCAD 2026\
       2. Portable: drop acmgd.dll, acdbmgd.dll, accoremgd.dll into civil3d-client\lib\
-         (e.g. copied from any machine with Civil 3D) — builds with no install,
-         CI-friendly. The lib/*.dll files are gitignored (proprietary, large).
+         (e.g. copied from any machine with Civil 3D). The lib/*.dll files are
+         gitignored (proprietary, large).
+      3. Official Autodesk NuGet reference assemblies (AutoCAD.NET 25.1.0 = AutoCAD
+         2026), compile assets only, so CI runners without AutoCAD can build and
+         nothing is copied to the output.
   -->
   <PropertyGroup>
     <AcadInstallDir Condition="Exists('C:\Program Files\Autodesk\AutoCAD 2026\acmgd.dll')">C:\Program Files\Autodesk\AutoCAD 2026\</AcadInstallDir>
     <AcadLibDir Condition="'$(AcadInstallDir)' == '' AND Exists('$(MSBuildProjectDirectory)\lib\acmgd.dll')">$(MSBuildProjectDirectory)\lib\</AcadLibDir>
+    <UseAcadNuGet Condition="'$(AcadInstallDir)' == '' AND '$(AcadLibDir)' == ''">true</UseAcadNuGet>
   </PropertyGroup>
 
   <ItemGroup Condition="'$(AcadInstallDir)' != ''">
@@ -41,10 +45,16 @@
     <Reference Include="AcCoreMgd"><HintPath>$(AcadLibDir)accoremgd.dll</HintPath><Private>False</Private></Reference>
   </ItemGroup>
 
-  <!-- Fail the build with a clear, actionable message when neither source exists. -->
-  <Target Name="RequireAutoCadRefs" BeforeTargets="ResolveAssemblyReferences" Condition="'$(AcadInstallDir)' == '' AND '$(AcadLibDir)' == ''">
-    <Error Text="AutoCAD reference assemblies not found. Either install Civil 3D / AutoCAD 2026, or copy acmgd.dll, acdbmgd.dll, accoremgd.dll into civil3d-client\lib\ (see civil3d-client\lib\README.md)." />
+  <!-- Fail the build with a clear, actionable message when no source exists. -->
+  <Target Name="RequireAutoCadRefs" BeforeTargets="ResolveAssemblyReferences" Condition="'$(AcadInstallDir)' == '' AND '$(AcadLibDir)' == '' AND '$(UseAcadNuGet)' != 'true'">
+    <Error Text="AutoCAD reference assemblies not found. Either install Civil 3D / AutoCAD 2026, copy acmgd.dll, acdbmgd.dll, accoremgd.dll into civil3d-client\lib\ (see civil3d-client\lib\README.md), or keep the AutoCAD.NET NuGet fallback enabled." />
   </Target>
+
+  <ItemGroup Condition="'$(UseAcadNuGet)' == 'true'">
+    <PackageReference Include="AutoCAD.NET" Version="25.1.0" IncludeAssets="compile" PrivateAssets="all" />
+    <PackageReference Include="AutoCAD.NET.Core" Version="25.1.0" IncludeAssets="compile" PrivateAssets="all" />
+    <PackageReference Include="AutoCAD.NET.Model" Version="25.1.0" IncludeAssets="compile" PrivateAssets="all" />
+  </ItemGroup>
 
   <ItemGroup>
     <PackageReference Include="Google.Cloud.Firestore" Version="4.7.0" />

@@ -99,6 +99,7 @@ import {
   type FeatureTraceInput,
   type VisionSurvey,
   type VisionAerialImage,
+  type MapOverlayTile,
 } from './utils/civilDrafterVision.ts';
 import {
   boundsFromLines,
@@ -478,6 +479,7 @@ import {
   getCivilDrafterContextConfig,
   getEffectiveCivilDrafterTuning,
   DEFAULT_CIVIL_DRAFTER_CONTEXT_CONFIG,
+  resolveAiReviewBudget,
   resolveVisualQaFrameSize,
   EMPTY_CIVIL_DRAFTER_CONTEXT_VOLUME,
   type CivilDrafterContextVolume,
@@ -792,6 +794,39 @@ import LayerManagerPanel, { type CadLayerEntry } from './components/LayerManager
 import BoundaryEditor from './components/BoundaryEditor.tsx';
 import BoundaryAlignmentDialog from './components/BoundaryAlignmentDialog.tsx';
 import StandardsComplianceSummaryPanel from './components/StandardsComplianceSummaryPanel.tsx';
+
+/**
+ * Aerial-only frames at the exact bounds of the QA review frames, captured from
+ * the map tiles already loaded on the canvas (NAIP / state / Google basemap).
+ * These give the reviewer a real look at the site layout without any vector
+ * linework, so it can interpret point patterns (parking stalls, islands,
+ * drive aisles) before proposing edits.
+ */
+const buildAerialReferenceFrames = (
+  survey: VisionSurvey,
+  frames: VisionSurvey['frames'],
+  mapTiles: MapOverlayTile[],
+  maxFrames: number,
+): FastVisualQaFrame[] => {
+  if (mapTiles.length === 0 || frames.length === 0) return [];
+  try {
+    const matched = captureMatchedBackgroundPass(
+      { ...survey, frames: frames.slice(0, Math.max(1, maxFrames)) },
+      { mapTiles, maxFrames: Math.max(1, maxFrames) },
+    );
+    return matched.map(img => ({
+      base64: img.data,
+      mimeType: img.mimeType,
+      label:
+        'AERIAL LAYOUT REFERENCE (map tiles loaded on canvas, same extents as the matching frame — ' +
+        'use it to read the site layout and point patterns; every drawn vertex must still be a listed survey point number) · ' +
+        (img.label ?? 'AERIAL FRAME'),
+    }));
+  } catch (err) {
+    console.warn('[VisualQA] aerial reference capture skipped:', err);
+    return [];
+  }
+};
 
 
 // FUTURE GEMINI: Lightweight manifest builder for the LSVZ Orchestrator.
@@ -21139,153 +21174,246 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
             civilDrafterDiagnostics.endPhase('model', 'ok', `${newLines.length} segments in ${f2fResult.durationMs} ms (F2F)`);
             requestAnimationFrame(() => canvas2dRef.current?.redraw());
 
-            // ── POST-DRAW VISUAL QA PATCHER ──────────────────────────────────
+            // ── POST-DRAW AI REVIEW LOOP ────────────────────────────────────
             // Runs asynchronously AFTER the instant F2F lines are already on
-            // the canvas. Renders 1 overview + up to 2 gap close-ups of the
-            // finished linework and applies a small, guardrail-checked JSON patch.
+            // the canvas. The deterministic draft is the first pass only: a
+            // budgeted AI reviewer inspects an overview plus several defect
+            // close-ups, applies a guardrail-checked patch, then re-inspects
+            // until the drawing is clean, no progress is made, or the time
+            // budget runs out (fast / balanced / thorough in Agent Tuning).
             if (qaEligible) {
               const qaStart = Date.now();
-              const qaContext = buildVisualQaContext(newLines, [...f2fPoints, ...f2fResult.derivedPoints]);
+              const reviewBudget = resolveAiReviewBudget(drafterConfig);
               const qaSetHistory = setHistory;
+              const allDrawPoints = [...f2fPoints, ...f2fResult.derivedPoints];
+              const baseReply = formatPointDraftingReply(f2fResult);
+              let draftLines: SurveyLine[] = cleanupOverlappingLines(
+                [...lines, ...newLines],
+                pointLookup,
+              ).lines;
+              let reviewRounds = 0;
+              let totalAdded = 0;
+              let totalRemoved = 0;
+              let totalCleaned = 0;
+              let totalRejected = 0;
+              let lastSummary = '';
+              let lastLayoutSynthesis = '';
+              let lastQuestion: string | null = null;
+              let lastOptions: string[] = [];
+              let lastPatchChanged = false;
+              let reviewFeedback = '';
+
+              const updateReply = (note: string) => {
+                const updatedReply = baseReply + note;
+                qaSetHistory(prev => {
+                  const next = [...prev];
+                  for (let idx = next.length - 1; idx >= 0; idx--) {
+                    if (next[idx]?.role === MessageRole.MODEL && next[idx].text === replyText) {
+                      next[idx] = { ...next[idx], text: updatedReply, result: updatedReply };
+                      break;
+                    }
+                  }
+                  return next;
+                });
+              };
+
               void (async () => {
                 setIsGimbalInspecting(true);
-                civilDrafterDiagnostics.beginPhase('vision', 'Visual QA');
+                civilDrafterDiagnostics.beginPhase('vision', 'AI review');
                 try {
                   await new Promise(resolve => setTimeout(resolve, 0));
                   const eyeSize = resolveVisualQaFrameSize(drafterConfig);
-                  // The map sanity frame is only worth its latency when a
-                  // defect window already exists; the clean case stays lean.
-                  const wantGoogleMapRef =
-                    qaContext.failureWindows.length > 0
-                    && Boolean(fetchGoogleMapSanityCheckRef.current);
-                  const [qaSurvey, googleMapRef] = await Promise.all([
-                    captureVisionSurvey(f2fPoints, newLines, {
-                      boundaryFiles,
-                      draftInspection: true,
-                      canvasWidth: eyeSize.width,
-                      canvasHeight: eyeSize.height,
-                      // Overview + at most one defect close-up.
-                      maxCorridorFrames: qaContext.failureWindows.length > 0 ? 0 : 1,
-                      maxClusterFrames: 0,
-                      maxDetailFrames: 0,
-                      failureWindows: qaContext.failureWindows.length > 0 ? qaContext.failureWindows : undefined,
-                      defectMarkers: qaContext.defectMarkers.length > 0 ? qaContext.defectMarkers : undefined,
-                      aoiBounds: activeAoiBoundsRef.current ?? undefined,
-                    }),
-                    wantGoogleMapRef && fetchGoogleMapSanityCheckRef.current
-                      ? fetchGoogleMapSanityCheckRef.current(f2fPoints, newLines)
-                      : Promise.resolve(null),
-                  ]);
-                  setGimbalDraftSurvey(qaSurvey);
-                  setShowVisionHUD(true);
-                  if (googleMapRef?.dataUrl) {
-                    gimbalVisionStore.update({ googleMapSanityUrl: googleMapRef.dataUrl });
-                  }
 
-                  const qaFrames = qaSurvey.frames.slice(0, 2);
-                  if (qaFrames.length === 0) {
-                    civilDrafterDiagnostics.endPhase('vision', 'skipped', 'no QA frames rendered');
-                    return;
-                  }
+                  while (reviewRounds < reviewBudget.maxRounds) {
+                    if (stopGenerationRef.current) break;
+                    const elapsedMs = Date.now() - qaStart;
+                    const remainingMs = reviewBudget.totalBudgetMs - elapsedMs;
+                    if (reviewRounds > 0 && remainingMs < reviewBudget.minRoundReserveMs) break;
 
-                  const qaPrompt = buildVisualQaPrompt(
-                    qaContext,
-                    query,
-                    qaFrames.map(f => f.label),
-                    { hasGoogleMapSanityCheck: Boolean(googleMapRef) },
-                  );
-                  const qaModelFrames: FastVisualQaFrame[] = qaFrames.map(frame => ({
-                    base64: frame.base64,
-                    mimeType: 'image/png',
-                    label: frame.label,
-                  }));
-                  if (googleMapRef) {
-                    qaModelFrames.push({
-                      base64: googleMapRef.base64,
-                      mimeType: googleMapRef.mimeType,
-                      label: 'GOOGLE MAPS HYBRID REFERENCE (SANITY CHECK ONLY — verify road extents, intersections, and missing segments; NEVER invent coordinates from this image)',
+                    const qaContext = buildVisualQaContext(draftLines, allDrawPoints, {
+                      maxRails: reviewBudget.maxRails,
+                      maxGaps: reviewBudget.maxGaps,
+                      maxContinuations: reviewBudget.maxContinuations,
+                      maxFailureWindows: reviewBudget.maxFailureWindows,
+                      maxUnlinkedChains: reviewBudget.maxUnlinkedChains,
                     });
-                  }
-
-                  // Gemini Helium, Fast thinking, tiny system prompt and a
-                  // hard timeout — never the drafter chat or its model.
-                  const qaResponseText = await runFastVisualQaPass(
-                    { prompt: qaPrompt, frames: qaModelFrames },
-                    settings,
-                  );
-                  const patch = parseVisualQaResponse(qaResponseText);
-                  const qaMs = Date.now() - qaStart;
-
-                  if (!patch) {
-                    civilDrafterDiagnostics.endPhase('vision', 'error', 'unparseable QA verdict');
-                    return;
-                  }
-
-                  let appliedSummary = patch.summary;
-                  let appliedChanged = false;
-                  let addedSegs = 0;
-                  let removedSegs = 0;
-                  let cleanedOverlaps = 0;
-                  let rejectedOps = 0;
-
-                  const previewApply = applyVisualQaPatch(newLines, patch, pointLookup);
-                  if (patch.status === 'patched' || previewApply.cleanedOverlaps > 0) {
-                    setLines(prev => {
-                      const applied = applyVisualQaPatch(prev, patch, pointLookup);
-                      appliedChanged = applied.changed;
-                      addedSegs = applied.addedSegments;
-                      removedSegs = applied.removedSegments;
-                      cleanedOverlaps = applied.cleanedOverlaps;
-                      rejectedOps = applied.rejectedOps;
-                      return applied.changed ? applied.lines : prev;
-                    });
-                    if (!appliedChanged && previewApply.changed) {
-                      appliedChanged = previewApply.changed;
-                      addedSegs = previewApply.addedSegments;
-                      removedSegs = previewApply.removedSegments;
-                      cleanedOverlaps = previewApply.cleanedOverlaps;
-                      rejectedOps = previewApply.rejectedOps;
+                    // Aerial layout reference is ON BY DEFAULT whenever map
+                    // imagery is loaded on the canvas (NAIP / state / Google
+                    // tiles): aerial-only frames at the same extents as the QA
+                    // frames, so the reviewer can read the site layout and
+                    // interpret point patterns (parking stalls, islands,
+                    // drive aisles). Fall back to the Google static hybrid
+                    // image only when no canvas tiles are loaded.
+                    const loadedMapTiles = canvas2dRef.current?.getMapOverlayTiles?.() ?? [];
+                    const wantGoogleMapRef =
+                      loadedMapTiles.length === 0
+                      && Boolean(fetchGoogleMapSanityCheckRef.current);
+                    const [qaSurvey, googleMapRef] = await Promise.all([
+                      captureVisionSurvey(f2fPoints, draftLines, {
+                        boundaryFiles,
+                        draftInspection: true,
+                        canvasWidth: eyeSize.width,
+                        canvasHeight: eyeSize.height,
+                        // Overview + every targeted defect close-up allowed by the mode.
+                        maxCorridorFrames: 0,
+                        maxClusterFrames: 0,
+                        maxDetailFrames: 0,
+                        failureWindows: qaContext.failureWindows.length > 0 ? qaContext.failureWindows : undefined,
+                        defectMarkers: qaContext.defectMarkers.length > 0 ? qaContext.defectMarkers : undefined,
+                        aoiBounds: activeAoiBoundsRef.current ?? undefined,
+                      }),
+                      wantGoogleMapRef && fetchGoogleMapSanityCheckRef.current
+                        ? fetchGoogleMapSanityCheckRef.current(f2fPoints, draftLines)
+                        : Promise.resolve(null),
+                    ]);
+                    setGimbalDraftSurvey(qaSurvey);
+                    setShowVisionHUD(true);
+                    if (googleMapRef?.dataUrl) {
+                      gimbalVisionStore.update({ googleMapSanityUrl: googleMapRef.dataUrl });
                     }
-                    if (appliedChanged) {
+
+                    const qaFrames = qaSurvey.frames.slice(0, reviewBudget.maxFrames);
+                    if (qaFrames.length === 0) {
+                      civilDrafterDiagnostics.endPhase('vision', 'skipped', 'no QA frames rendered');
+                      break;
+                    }
+                    const aerialFrames = buildAerialReferenceFrames(
+                      qaSurvey,
+                      qaFrames,
+                      loadedMapTiles,
+                      reviewBudget.maxAerialFrames,
+                    );
+                    const hasAerialReference = aerialFrames.length > 0 || Boolean(googleMapRef);
+
+                    const qaPrompt = buildVisualQaPrompt(
+                      qaContext,
+                      query,
+                      [
+                        ...qaFrames.map(f => f.label),
+                        ...aerialFrames.map(f => f.label),
+                        ...(googleMapRef ? ['GOOGLE MAPS HYBRID REFERENCE (extent overview)'] : []),
+                      ],
+                      {
+                        hasAerialReference,
+                        hasGoogleMapSanityCheck: Boolean(googleMapRef),
+                        maxRailLines: reviewBudget.maxRailLines,
+                        reviewFeedback: reviewFeedback || undefined,
+                      },
+                    );
+                    reviewFeedback = '';
+                    const qaModelFrames: FastVisualQaFrame[] = [
+                      ...qaFrames.map(frame => ({
+                        base64: frame.base64,
+                        mimeType: 'image/png',
+                        label: frame.label,
+                      })),
+                      ...aerialFrames,
+                    ];
+                    if (googleMapRef) {
+                      qaModelFrames.push({
+                        base64: googleMapRef.base64,
+                        mimeType: googleMapRef.mimeType,
+                        label: 'GOOGLE MAPS HYBRID REFERENCE (extent overview — read the layout from it; every drawn vertex must still be a listed survey point number)',
+                      });
+                    }
+
+                    const callTimeoutMs = Math.max(
+                      5_000,
+                      Math.min(reviewBudget.perCallTimeoutMs, remainingMs),
+                    );
+                    // Gemini Helium, tiny system prompt, and the mode's
+                    // thinking level / timeout — never the drafter chat budget.
+                    const qaResponseText = await runFastVisualQaPass(
+                      { prompt: qaPrompt, frames: qaModelFrames },
+                      settings,
+                      {
+                        timeoutMs: callTimeoutMs,
+                        thinkingLevel: reviewBudget.thinkingLevel,
+                      },
+                    );
+                    const patch = parseVisualQaResponse(qaResponseText);
+                    reviewRounds += 1;
+                    if (!patch) {
+                      lastSummary = lastSummary || 'AI review reply could not be parsed.';
+                      break;
+                    }
+
+                    lastSummary = patch.summary;
+                    if (patch.layoutSynthesis) lastLayoutSynthesis = patch.layoutSynthesis;
+                    lastQuestion = patch.question ?? null;
+                    lastOptions = patch.options ?? [];
+                    const previewApply = applyVisualQaPatch(draftLines, patch, pointLookup);
+                    lastPatchChanged = previewApply.changed;
+                    totalRejected += previewApply.rejectedOps;
+
+                    if (previewApply.changed) {
+                      draftLines = previewApply.lines;
+                      totalAdded += previewApply.addedSegments;
+                      totalRemoved += previewApply.removedSegments;
+                      totalCleaned += previewApply.cleanedOverlaps;
+                      setLines(prev => {
+                        const applied = applyVisualQaPatch(prev, patch, pointLookup);
+                        return applied.changed ? applied.lines : prev;
+                      });
                       requestAnimationFrame(() => canvas2dRef.current?.redraw());
+                      if (previewApply.rejectedOps > 0) {
+                        reviewFeedback = `Previous round applied edits but ${previewApply.rejectedOps} operation(s) were rejected by survey guardrails (missing or control point, wrong code family, segment over 1000 ft, or crossing a building/road). Check those chains and retry them with valid surrounding points.`;
+                      }
+                    } else if (previewApply.rejectedOps > 0) {
+                      // Every proposed edit failed the survey guardrails. Do not
+                      // give up after one rejected attempt: tell the reviewer
+                      // what failed and let it try again within the budget.
+                      reviewFeedback = `All ${previewApply.rejectedOps} proposed operation(s) were rejected by survey guardrails (missing or control point, wrong code family, segment over 1000 ft, or crossing a building/road). Do not repeat the same invalid operation. Re-check point order and use only listed points with the correct layer.`;
+                    } else {
+                      // A clean verdict or an empty patch ends the loop.
+                      break;
+                    }
+
+                    // Nothing left to inspect: stop even if the patch changed.
+                    if (
+                      qaContext.failureWindows.length === 0
+                      && qaContext.openGaps.length === 0
+                      && qaContext.openContinuations.length === 0
+                      && qaContext.unlinkedChains.length === 0
+                    ) {
+                      break;
                     }
                   }
 
-                  const qaSec = (qaMs / 1000).toFixed(1);
+                  const qaSec = ((Date.now() - qaStart) / 1000).toFixed(1);
                   const patchStats: string[] = [];
-                  if (addedSegs > 0) patchStats.push(`+${addedSegs} stitched`);
-                  if (removedSegs > 0) patchStats.push(`-${removedSegs} removed`);
-                  if (cleanedOverlaps > 0) patchStats.push(`${cleanedOverlaps} overlaps cleaned`);
-                  if (rejectedOps > 0) patchStats.push(`${rejectedOps} unsafe skipped`);
+                  if (totalAdded > 0) patchStats.push(`+${totalAdded} stitched`);
+                  if (totalRemoved > 0) patchStats.push(`-${totalRemoved} removed`);
+                  if (totalCleaned > 0) patchStats.push(`${totalCleaned} overlaps cleaned`);
+                  if (totalRejected > 0) patchStats.push(`${totalRejected} unsafe skipped`);
                   const statsText = patchStats.length > 0 ? ` (${patchStats.join(', ')})` : '';
-                  const qaNote = `\n\n👁️ **Visual QA (${qaSec} s):** ${appliedSummary}${statsText}`;
+                  const summaryText = lastSummary || 'AI review finished with no defects reported.';
+                  const modeLabel = reviewBudget.mode === 'fast'
+                    ? 'Fast'
+                    : reviewBudget.mode === 'balanced'
+                      ? 'Balanced'
+                      : 'Thorough';
+                  const roundsText = reviewRounds > 1 ? `, ${reviewRounds} rounds` : '';
+                  const layoutText = lastLayoutSynthesis ? `\n🔎 **Layout read:** ${lastLayoutSynthesis}` : '';
+                  const qaNote = `\n\n👁️ **AI review — ${modeLabel} (${qaSec} s${roundsText}):** ${summaryText}${statsText}${layoutText}`;
 
-                  const updatedReply = formatPointDraftingReply(f2fResult) + qaNote;
-                  qaSetHistory(prev => {
-                    const next = [...prev];
-                    for (let idx = next.length - 1; idx >= 0; idx--) {
-                      if (next[idx]?.role === MessageRole.MODEL && next[idx].text === replyText) {
-                        next[idx] = { ...next[idx], text: updatedReply, result: updatedReply };
-                        break;
-                      }
-                    }
-                    return next;
-                  });
+                  updateReply(qaNote);
                   logActionToFieldbook(
-                    `Visual QA (${qaSec} s): ${appliedSummary}${statsText}`,
+                    `AI review — ${modeLabel} (${qaSec} s${roundsText}): ${summaryText}${statsText}`,
                   );
                   gimbalVisionStore.update({
-                    lastRefineNote: `Visual QA (${qaSec} s): ${appliedSummary}${statsText}`,
-                    refineQuestion: !appliedChanged ? (patch.question ?? null) : null,
-                    refineOptions: !appliedChanged ? (patch.options ?? []) : [],
+                    lastRefineNote: `AI review (${qaSec} s): ${summaryText}${statsText}`,
+                    refineQuestion: !lastPatchChanged ? lastQuestion : null,
+                    refineOptions: !lastPatchChanged ? lastOptions : [],
                   });
                   civilDrafterDiagnostics.endPhase(
                     'vision',
                     'ok',
-                    appliedChanged ? `patched${statsText}` : 'clean',
+                    lastPatchChanged ? `patched${statsText}` : 'clean',
                   );
                 } catch (qaErr) {
                   console.warn('[VisualQA] post-draw check skipped:', qaErr);
+                  updateReply('\n\n👁️ **AI review stopped:** the review call failed or timed out.');
                   civilDrafterDiagnostics.endPhase(
                     'vision',
                     'error',
@@ -26732,6 +26860,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     try {
       await new Promise(resolve => setTimeout(resolve, 0));
       const eyeSize = resolveVisualQaFrameSize(tuning);
+      const loadedMapTiles = canvas2dRef.current?.getMapOverlayTiles?.() ?? [];
       const [qaSurvey, googleMapRef] = await Promise.all([
         captureVisionSurvey(activePoints, liveLines, {
           boundaryFiles,
@@ -26745,7 +26874,9 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
           defectMarkers: qaContext.defectMarkers.length > 0 ? qaContext.defectMarkers : undefined,
           aoiBounds: activeAoiBoundsRef.current ?? undefined,
         }),
-        fetchGoogleMapSanityCheck(activePoints, liveLines),
+        loadedMapTiles.length > 0
+          ? Promise.resolve(null)
+          : fetchGoogleMapSanityCheck(activePoints, liveLines),
       ]);
       setGimbalDraftSurvey(qaSurvey);
       setShowVisionHUD(true);
@@ -26761,6 +26892,8 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
         return;
       }
 
+      const aerialFrames = buildAerialReferenceFrames(qaSurvey, qaFrames, loadedMapTiles, 2);
+      const hasAerialReference = aerialFrames.length > 0 || Boolean(googleMapRef);
       const refineGoal =
         userFeedback?.trim()
         || markup?.note?.trim()
@@ -26768,9 +26901,14 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       const qaPrompt = buildVisualQaPrompt(
         qaContext,
         refineGoal,
-        qaFrames.map(f => f.label),
+        [
+          ...qaFrames.map(f => f.label),
+          ...aerialFrames.map(f => f.label),
+          ...(googleMapRef ? ['GOOGLE MAPS HYBRID REFERENCE (extent overview)'] : []),
+        ],
         {
           userFeedback,
+          hasAerialReference,
           hasGoogleMapSanityCheck: Boolean(googleMapRef),
           previousNote,
         },
@@ -26783,6 +26921,10 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       for (const frame of qaFrames) {
         qaParts.push({ text: `VISUAL QA FRAME — ${frame.label}` });
         qaParts.push({ inlineData: { mimeType: 'image/png', data: frame.base64 } });
+      }
+      for (const frame of aerialFrames) {
+        qaParts.push({ text: frame.label });
+        qaParts.push({ inlineData: { mimeType: frame.mimeType, data: frame.base64 } });
       }
       if (markup) {
         for (const [label, dataUrl] of [
@@ -26797,7 +26939,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       }
       if (googleMapRef) {
         qaParts.push({
-          text: 'GOOGLE MAPS HYBRID REFERENCE (SANITY CHECK ONLY — verify road extents, intersections, and missing segments; NEVER invent coordinates from this image)',
+          text: 'GOOGLE MAPS HYBRID REFERENCE (extent overview — read the layout from it; every drawn vertex must still be a listed survey point number)',
         });
         qaParts.push({ inlineData: { mimeType: googleMapRef.mimeType, data: googleMapRef.base64 } });
       }
@@ -26847,12 +26989,13 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       if (rejectedOps > 0) patchStats.push(`${rejectedOps} unsafe skipped`);
       const statsText = patchStats.length > 0 ? ` (${patchStats.join(', ')})` : '';
       const mapNote = patch.sanityCheckNotes ? ` · Map check: ${patch.sanityCheckNotes}` : '';
+      const layoutNote = patch.layoutSynthesis ? ` — Layout: ${patch.layoutSynthesis}` : '';
       const liveOptions = patch.options ?? [];
       const needsFeedback = !appliedChanged && Boolean(
         patch.question || liveOptions.length > 0 || userFeedback?.trim() || markup,
       );
       const askNote = !appliedChanged && patch.question ? ` — ${patch.question}` : '';
-      const summaryLine = `Refinement (${qaSec} s): ${patch.summary}${statsText}${mapNote}${askNote}`;
+      const summaryLine = `Refinement (${qaSec} s): ${patch.summary}${statsText}${mapNote}${layoutNote}${askNote}`;
 
       gimbalVisionStore.update({
         lastRefineNote: summaryLine,

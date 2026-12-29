@@ -22,6 +22,7 @@ import { getGlobalSettings } from '../utils/globalSettings.ts';
 export type VisualQaResolution = 'compact' | 'standard' | 'high';
 export type VisionTriggerMode = 'road-only' | 'all-draws' | 'off';
 export type DrafterThinkingLevel = 'low' | 'medium' | 'high' | 'auto';
+export type AiReviewMode = 'fast' | 'balanced' | 'thorough';
 export type CacpAutoHandoffMode = 'enforced' | 'advisory' | 'off';
 export type CacpPromptMode = 'compact' | 'full' | 'off';
 
@@ -81,6 +82,14 @@ export interface CivilDrafterContextConfig {
   maxRoadTurns: number;
   /** Run an independent critic model call on road acceptance retakes. */
   enableRoadCritic: boolean;
+  /**
+   * Depth of the AI pass that runs after the deterministic F2F draft:
+   * fast = one short check (old behaviour), balanced = a few rounds with
+   * close-up frames, thorough = deep multi-round review for complex sites.
+   */
+  aiReviewMode: AiReviewMode;
+  /** Total time budget (seconds) for the post-draw AI review loop (10–600). */
+  aiReviewBudgetSec: number;
   /** Reasoning effort for Civil Drafter / Roading turns on Gemini 3/4 models. */
   drafterThinkingLevel: DrafterThinkingLevel;
 
@@ -150,6 +159,8 @@ export const DEFAULT_CIVIL_DRAFTER_CONTEXT_CONFIG: CivilDrafterContextConfig = {
   runSynthesisQa: false,
   maxRoadTurns: 1,
   enableRoadCritic: false,
+  aiReviewMode: 'balanced',
+  aiReviewBudgetSec: 120,
   drafterThinkingLevel: 'low',
   visionTriggerMode: 'off',
   visualQaResolution: 'compact',
@@ -180,6 +191,12 @@ export const DRAFTER_THINKING_LEVEL_LABELS: Record<DrafterThinkingLevel, string>
   medium: 'Medium (balanced)',
   high: 'High (deepest reasoning)',
   auto: 'Auto (follow model default)',
+};
+
+export const AI_REVIEW_MODE_LABELS: Record<AiReviewMode, string> = {
+  fast: 'Fast · one short check (seconds)',
+  balanced: 'Balanced · multi-round, up to ~2 min (recommended)',
+  thorough: 'Thorough · deep review, up to ~5 min (complex sites)',
 };
 
 export const CACP_AUTO_HANDOFF_LABELS: Record<CacpAutoHandoffMode, string> = {
@@ -244,6 +261,9 @@ const isVisionTriggerMode = (value: unknown): value is VisionTriggerMode =>
 const isThinkingLevel = (value: unknown): value is DrafterThinkingLevel =>
   value === 'low' || value === 'medium' || value === 'high' || value === 'auto';
 
+const isAiReviewMode = (value: unknown): value is AiReviewMode =>
+  value === 'fast' || value === 'balanced' || value === 'thorough';
+
 const isCacpAutoHandoff = (value: unknown): value is CacpAutoHandoffMode =>
   value === 'enforced' || value === 'advisory' || value === 'off';
 
@@ -272,6 +292,10 @@ export function normalizeCivilDrafterContextConfig(
     maxDetailFrames: clampInt(merged.maxDetailFrames, 0, 4, DEFAULT_CIVIL_DRAFTER_CONTEXT_CONFIG.maxDetailFrames),
     maxPassBFrames: clampInt(merged.maxPassBFrames, 0, 8, DEFAULT_CIVIL_DRAFTER_CONTEXT_CONFIG.maxPassBFrames),
     groundingTimeoutMs: clampInt(merged.groundingTimeoutMs, 500, 5000, DEFAULT_CIVIL_DRAFTER_CONTEXT_CONFIG.groundingTimeoutMs),
+    aiReviewBudgetSec: clampInt(merged.aiReviewBudgetSec, 10, 600, DEFAULT_CIVIL_DRAFTER_CONTEXT_CONFIG.aiReviewBudgetSec),
+    aiReviewMode: isAiReviewMode(merged.aiReviewMode)
+      ? merged.aiReviewMode
+      : DEFAULT_CIVIL_DRAFTER_CONTEXT_CONFIG.aiReviewMode,
     visualQaResolution: isResolution(merged.visualQaResolution)
       ? merged.visualQaResolution
       : DEFAULT_CIVIL_DRAFTER_CONTEXT_CONFIG.visualQaResolution,
@@ -321,6 +345,96 @@ export function getGlobalCivilDrafterTuning(): StoredConfig {
   } catch {
     return {};
   }
+}
+
+export interface AiReviewBudget {
+  mode: AiReviewMode;
+  /** Hard ceiling (ms) for the whole post-draw AI review loop. */
+  totalBudgetMs: number;
+  /** Timeout (ms) for one AI review call. */
+  perCallTimeoutMs: number;
+  /** Model reasoning effort for the review calls (not the chat model). */
+  thinkingLevel: 'LOW' | 'MEDIUM' | 'HIGH';
+  /** Maximum review rounds (one draft → review → patch cycle counts as one). */
+  maxRounds: number;
+  /** Maximum frames sent per review call (overview + close-ups). */
+  maxFrames: number;
+  maxFailureWindows: number;
+  maxGaps: number;
+  maxContinuations: number;
+  maxRails: number;
+  maxRailLines: number;
+  /** Complete unlinked coded point chains listed per round for new rails. */
+  maxUnlinkedChains: number;
+  /** Aerial reference frames sent per round (0 when no map imagery is loaded). */
+  maxAerialFrames: number;
+  /** Do not start a new round with less time than this left in the budget. */
+  minRoundReserveMs: number;
+}
+
+/**
+ * Translate the user-facing AI review mode + budget into concrete limits.
+ * `fast` keeps the old 12 s, one-call check; `balanced` and `thorough` get
+ * more frames, wider gap context, and several rounds inside one time budget.
+ */
+export function resolveAiReviewBudget(
+  config: Partial<CivilDrafterContextConfig> | null | undefined,
+): AiReviewBudget {
+  const normalized = normalizeCivilDrafterContextConfig(config ?? {});
+  const mode = normalized.aiReviewMode;
+  const budgetMs = normalized.aiReviewBudgetSec * 1000;
+  if (mode === 'fast') {
+    return {
+      mode,
+      totalBudgetMs: Math.min(budgetMs, 15_000),
+      perCallTimeoutMs: Math.min(budgetMs, 12_000),
+      thinkingLevel: 'LOW',
+      maxRounds: 1,
+      maxFrames: 2,
+      maxFailureWindows: 1,
+      maxGaps: 6,
+      maxContinuations: 8,
+      maxRails: 40,
+      maxRailLines: 28,
+      maxUnlinkedChains: 4,
+      maxAerialFrames: 1,
+      minRoundReserveMs: 4_000,
+    };
+  }
+  if (mode === 'thorough') {
+    return {
+      mode,
+      totalBudgetMs: budgetMs,
+      perCallTimeoutMs: Math.min(budgetMs, 150_000),
+      thinkingLevel: 'HIGH',
+      maxRounds: 8,
+      maxFrames: 8,
+      maxFailureWindows: 5,
+      maxGaps: 12,
+      maxContinuations: 16,
+      maxRails: 80,
+      maxRailLines: 60,
+      maxUnlinkedChains: 20,
+      maxAerialFrames: 4,
+      minRoundReserveMs: 15_000,
+    };
+  }
+  return {
+    mode: 'balanced',
+    totalBudgetMs: budgetMs,
+    perCallTimeoutMs: Math.min(budgetMs, 60_000),
+    thinkingLevel: 'MEDIUM',
+    maxRounds: 4,
+    maxFrames: 4,
+    maxFailureWindows: 3,
+    maxGaps: 10,
+    maxContinuations: 12,
+    maxRails: 60,
+    maxRailLines: 40,
+    maxUnlinkedChains: 12,
+    maxAerialFrames: 2,
+    minRoundReserveMs: 10_000,
+  };
 }
 
 /**
