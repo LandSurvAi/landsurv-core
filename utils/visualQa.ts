@@ -29,6 +29,11 @@ import {
   segmentSlicesThroughBuilding,
   type RoadBarrierSegment,
 } from './pointFeatureDrafter.ts';
+import {
+  extractRoadGrounding,
+  runRoadTakeReview,
+  type RoadTakeReport,
+} from './roadTakeReview.ts';
 
 export interface DrawnRailSummary {
   polylineId: string;
@@ -1710,5 +1715,67 @@ export function applyVisualQaPatch(
     cleanedOverlaps,
     rejectedOps,
     summary: patch.summary,
+  };
+}
+
+export interface LineworkAuditResult {
+  lines: SurveyLine[];
+  changed: boolean;
+  summary: string;
+  /** Unresolved road defects in plain language (empty when clean). */
+  remaining: string[];
+  roadReport: RoadTakeReport;
+  overlapsRemoved: number;
+  overlapsTrimmed: number;
+}
+
+/**
+ * Deterministic Auto Refine audit: run the road take review (stitch gaps,
+ * remove stray/duplicate lines, extend ends to surveyed shots) and then the
+ * CAD-style OVERKILL overlap cleanup. No AI call — this is the guaranteed
+ * clean-up pass that always runs before the visual audit.
+ */
+export function auditAndCleanLinework(
+  inputLines: ReadonlyArray<SurveyLine>,
+  points: ReadonlyArray<SurveyPoint>,
+): LineworkAuditResult {
+  const pointLookup = new Map<string, SurveyPoint>(points.map(p => [p.pointNumber, p]));
+  const grounding = extractRoadGrounding([...inputLines]);
+  const roadReview = runRoadTakeReview([...inputLines], grounding, {
+    maxTakes: 3,
+    surveyPoints: [...points],
+  });
+  const afterRoad = roadReview.changed ? roadReview.lines : [...inputLines];
+  const overlaps = cleanupOverlappingLines(afterRoad, pointLookup);
+  const overlapCount = overlaps.removedCount + overlaps.trimmedCount;
+
+  const parts: string[] = [];
+  const report = roadReview.report;
+  if (report.featuresAudited > 0) {
+    parts.push(
+      report.defectsFound > 0
+        ? `checked ${report.featuresAudited} road line${report.featuresAudited === 1 ? '' : 's'} — ${report.defectsFound} defect${report.defectsFound === 1 ? '' : 's'} found, ${report.defectsCorrected} repaired`
+        : `checked ${report.featuresAudited} road line${report.featuresAudited === 1 ? '' : 's'} — no road defects`,
+    );
+  } else {
+    parts.push('no road layers to audit');
+  }
+  parts.push(
+    overlapCount > 0
+      ? `${overlaps.removedCount} removed and ${overlaps.trimmedCount} trimmed overlapping line${overlapCount === 1 ? '' : 's'}`
+      : 'no overlapping lines',
+  );
+  if (report.remaining.length > 0) {
+    parts.push(`${report.remaining.length} item${report.remaining.length === 1 ? '' : 's'} still need${report.remaining.length === 1 ? 's' : ''} attention`);
+  }
+
+  return {
+    lines: overlaps.lines,
+    changed: roadReview.changed || overlapCount > 0,
+    summary: parts.join('; '),
+    remaining: report.remaining,
+    roadReport: report,
+    overlapsRemoved: overlaps.removedCount,
+    overlapsTrimmed: overlaps.trimmedCount,
   };
 }

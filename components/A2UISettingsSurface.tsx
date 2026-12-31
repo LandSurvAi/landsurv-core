@@ -145,10 +145,10 @@ export const A2UISettingsSurface: React.FC<A2UISettingsSurfaceProps> = ({
   settingsSummary,
   onOpenFullscreen,
   activeModel,
-  availableModels = ['auto', 'gemini-4-neon', 'gemini-helium', 'gemini-4-carbon', 'gemini-4-argon', 'gemini-3.8-flash', 'gemini-3.7-flash', 'claude-sonnet-5', 'claude-opus-5'],
+  availableModels = ['auto', 'gemini-3.8-flash', 'gemini-3.7-flash', 'claude-sonnet-5', 'claude-opus-5'],
   onModelChange,
   autoHighThinkingModel,
-      autoHighThinkingOptions = ['gemini-4-neon', 'gemini-helium', 'gemini-4-carbon', 'gemini-4-argon', 'gemini-3.8-flash', 'gemini-3.7-flash', 'claude-sonnet-5', 'claude-opus-5'],
+      autoHighThinkingOptions = ['gemini-3.8-flash', 'gemini-3.7-flash', 'claude-sonnet-5', 'claude-opus-5'],
   onAutoHighThinkingModelChange,
   onApplyClusterProjection,
   projectBboxWgs84,
@@ -892,7 +892,7 @@ export const A2UISettingsSurface: React.FC<A2UISettingsSurfaceProps> = ({
               </label>
               <select
                 id="a2ui-high-thinking"
-                value={autoHighThinkingModel || 'gemini-4-neon'}
+                value={autoHighThinkingModel || 'gemini-3.8-flash'}
                 onChange={e => onAutoHighThinkingModelChange(e.target.value)}
                 className={inputClass}
               >

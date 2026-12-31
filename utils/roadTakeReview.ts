@@ -1542,6 +1542,26 @@ function componentSeparation(a: RoadFeature[], b: RoadFeature[]): number {
   return best;
 }
 
+/** Largest sideways offset of a component from the main feature's line. 0 means
+ * the runs lie on the same line; 9+ ft means a separate parallel run (a row of
+ * parking-stall paint lines). */
+const PAINT_COLLINEAR_TOL_FT = 6;
+function componentLateralOffset(mainFeature: RoadFeature, component: RoadFeature[]): number {
+  const origin = mainFeature.vertices[0];
+  const direction = featureDirection(mainFeature);
+  if (!origin || !direction) return 0;
+  let worst = 0;
+  for (const feature of component) {
+    for (const vertex of feature.vertices) {
+      const dx = vertex.easting - origin.easting;
+      const dy = vertex.northing - origin.northing;
+      const lateral = Math.abs(dx * direction.y - dy * direction.x);
+      if (lateral > worst) worst = lateral;
+    }
+  }
+  return worst;
+}
+
 function disconnectedFragmentDefects(features: RoadFeature[]): RoadDefect[] {
   const defects: RoadDefect[] = [];
   const byRole = new Map<RoadFeature['role'], RoadFeature[]>();
@@ -1573,7 +1593,12 @@ function disconnectedFragmentDefects(features: RoadFeature[]): RoadDefect[] {
       main.direction,
     );
     const envelopeSpan = Math.max(0, groupRange.max - groupRange.min);
-    if (group.length >= 3 && main.maxLength < envelopeSpan * 0.5) {
+    // A row of parallel stall stripes is many separate paint lines, not one
+    // paint run broken into pieces. Only collinear paint components count as a
+    // fragmented run.
+    const hasOffsetPaintRun = role === 'paint'
+      && ranked.slice(1).some(other => componentLateralOffset(mainFeature, other.component) > PAINT_COLLINEAR_TOL_FT);
+    if (!hasOffsetPaintRun && group.length >= 3 && main.maxLength < envelopeSpan * 0.5) {
       defects.push({
         kind: 'corridor_incomplete',
         severity: 'red',
@@ -1581,7 +1606,7 @@ function disconnectedFragmentDefects(features: RoadFeature[]): RoadDefect[] {
         at: mainFeature.vertices[0],
         metric: 1,
         detail:
-          `the longest continuous ${roadFeatureLabel(role)} run is only ${main.maxLength.toFixed(0)} ft ` +
+          `the longest continuous ${roadFeatureLabel(role)} is only ${main.maxLength.toFixed(0)} ft ` +
           `while the take spans ${envelopeSpan.toFixed(0)} ft — the corridor is fragmented into disconnected pieces; ` +
           `join them into one continuous run`,
       });
@@ -1592,6 +1617,7 @@ function disconnectedFragmentDefects(features: RoadFeature[]): RoadDefect[] {
       if (!candidate.direction) continue;
       if (Math.abs(main.direction.x * candidate.direction.x + main.direction.y * candidate.direction.y) < 0.5) continue;
       if (componentSeparation(main.component, candidate.component) > 120) continue;
+      if (role === 'paint' && componentLateralOffset(mainFeature, candidate.component) > PAINT_COLLINEAR_TOL_FT) continue;
       const fragmented = candidate.maxLength < main.maxLength * 0.35 || ranked.length >= 4;
       if (!fragmented) continue;
 
@@ -1605,7 +1631,7 @@ function disconnectedFragmentDefects(features: RoadFeature[]): RoadDefect[] {
         at: representative.vertices[0],
         metric: 1,
         detail:
-          `${roadFeatureLabel(role)} run is a ${candidate.maxLength.toFixed(0)} ft disconnected fragment ` +
+          `${roadFeatureLabel(role)} is a ${candidate.maxLength.toFixed(0)} ft disconnected fragment ` +
           `near the main ${roadFeatureLabel(role)} corridor — remove the parallel fragments and draw one continuous run`,
       });
     }

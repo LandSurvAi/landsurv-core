@@ -2,7 +2,7 @@
  * LSAI proactive awareness.
  *
  * The host owns what is worth noticing and what may be offered. A tiny
- * background LSAI call (Gemini Helium at LOW thinking) only phrases the
+ * background LSAI call (Gemini 3.8 Flash at LOW thinking) only phrases the
  * observation and may veto it. Nothing here executes an action: an offer is a
  * prefilled user prompt that goes through the normal chat turn.
  */
@@ -19,7 +19,7 @@ import {
 } from '../types.ts';
 import { VertexChat } from './vertexChat.ts';
 
-export const LSAI_AWARENESS_MODEL = 'gemini-helium';
+export const LSAI_AWARENESS_MODEL = 'gemini-3.8-flash';
 export const AWARENESS_INTENT_EVENT = 'landsurv:lsai-awareness-intent';
 
 /** Inline cards live in a committed message, so they cannot use the store's

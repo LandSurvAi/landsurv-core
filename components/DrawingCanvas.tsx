@@ -13108,6 +13108,11 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
             };
             const calloutCategory = annotationCategories?.find(c => c.id === 'callout') ?? null;
             const calloutStyle = resolveAnnotationCategoryTextStyle(calloutCategory, props.parcelCadTextStyles);
+            // Point labels are screen-constant text; in a dense survey they pile
+            // into an unreadable white cloud. Skip a label whose screen box
+            // overlaps a label already drawn this frame. Selected points and
+            // hand-offset labels always keep their text.
+            const occupiedLabelRects: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
 
             for (let pointIndex = 0; pointIndex < visiblePointCount; pointIndex++) {
             const p = visiblePoints[pointIndex];
@@ -13256,29 +13261,15 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
               : baseTextOffsetY;
             
             const { showPointNumber, showElevation, showDescription } = resolvePointLabelVisibility(pointLayers, labelStyle);
-            const areAnyLabelsVisible = showPointNumber || showElevation || showDescription;
+            // Helper points created by drafting (e.g. __STALL_…_END) already have
+            // their geometry on the line; their synthetic point number and
+            // description would bury a parking lot under duplicate text.
+            const isSyntheticPoint = p.pointNumber.startsWith('__');
+            const areAnyLabelsVisible = !isSyntheticPoint && (showPointNumber || showElevation || showDescription);
             const hasPerPointOffset = Boolean(p.labelOffset && (p.labelOffset.x !== 0 || p.labelOffset.y !== 0));
             const leaderMode = labelStyle?.leader ?? 'when-offset';
-
-            if ((leaderMode === 'always' || (leaderMode === 'when-offset' && hasPerPointOffset)) && areAnyLabelsVisible) {
-                ctx.beginPath();
-                ctx.moveTo(screenX, screenY);
-                ctx.lineTo(screenX + labelOffsetX, screenY + labelOffsetY);
-                ctx.strokeStyle = labelStyle?.leaderColor ?? "rgba(128, 128, 128, 0.7)";
-                ctx.lineWidth = labelStyle?.leaderWidthPx ?? 1;
-                ctx.setLineDash(labelStyle?.leaderDash ?? [4, 2]);
-                ctx.stroke();
-                ctx.setLineDash([]);
-            }
-            
-            if (showPointNumber) {
-                ctx.fillStyle = labelStyle?.pointNumberColor ?? pointLayers.pointNumber.color;
-                ctx.fillText(p.pointNumber, screenX + labelOffsetX, screenY + labelOffsetY - screenTextSize);
-            }
-            if (showElevation && p.elevation !== undefined) {
-                ctx.fillStyle = labelStyle?.elevationColor ?? pointLayers.elevation.color;
-                ctx.fillText(p.elevation.toFixed(settings.coordinatePrecision), screenX + labelOffsetX, screenY + labelOffsetY);
-            }
+            const labelX = screenX + labelOffsetX;
+            const labelY = screenY + labelOffsetY;
             let descriptionText = '';
             if (showDescription) {
                 const descriptionKey = p.description ?? '';
@@ -13288,9 +13279,52 @@ export const DrawingCanvas = forwardRef<DrawingCanvasHandles, DrawingCanvasProps
                     descriptionCache.set(descriptionKey, descriptionText);
                 }
             }
-            if (descriptionText) {
+            let drawThisLabel = areAnyLabelsVisible;
+            if (drawThisLabel) {
+                let maxWidth = 0;
+                if (showPointNumber) maxWidth = Math.max(maxWidth, ctx.measureText(p.pointNumber).width);
+                if (showElevation && p.elevation !== undefined) {
+                    maxWidth = Math.max(maxWidth, ctx.measureText(p.elevation.toFixed(settings.coordinatePrecision)).width);
+                }
+                if (descriptionText) maxWidth = Math.max(maxWidth, ctx.measureText(descriptionText).width);
+                const labelRect = {
+                    x1: labelX - 2,
+                    x2: labelX + maxWidth + 2,
+                    y1: labelY - screenTextSize - 3,
+                    y2: labelY + (descriptionText ? screenTextSize : 0) + 4,
+                };
+                const lockedLabel = selectedPointNumbers.has(p.pointNumber) || hasPerPointOffset;
+                if (!lockedLabel && occupiedLabelRects.some(rect =>
+                    labelRect.x1 < rect.x2 && labelRect.x2 > rect.x1
+                    && labelRect.y1 < rect.y2 && labelRect.y2 > rect.y1)) {
+                    drawThisLabel = false;
+                } else {
+                    occupiedLabelRects.push(labelRect);
+                }
+            }
+
+            if (drawThisLabel && (leaderMode === 'always' || (leaderMode === 'when-offset' && hasPerPointOffset))) {
+                ctx.beginPath();
+                ctx.moveTo(screenX, screenY);
+                ctx.lineTo(labelX, labelY);
+                ctx.strokeStyle = labelStyle?.leaderColor ?? "rgba(128, 128, 128, 0.7)";
+                ctx.lineWidth = labelStyle?.leaderWidthPx ?? 1;
+                ctx.setLineDash(labelStyle?.leaderDash ?? [4, 2]);
+                ctx.stroke();
+                ctx.setLineDash([]);
+            }
+            
+            if (drawThisLabel && showPointNumber) {
+                ctx.fillStyle = labelStyle?.pointNumberColor ?? pointLayers.pointNumber.color;
+                ctx.fillText(p.pointNumber, labelX, labelY - screenTextSize);
+            }
+            if (drawThisLabel && showElevation && p.elevation !== undefined) {
+                ctx.fillStyle = labelStyle?.elevationColor ?? pointLayers.elevation.color;
+                ctx.fillText(p.elevation.toFixed(settings.coordinatePrecision), labelX, labelY);
+            }
+            if (drawThisLabel && descriptionText) {
                 ctx.fillStyle = labelStyle?.descriptionColor ?? pointLayers.description.color;
-                ctx.fillText(descriptionText, screenX + labelOffsetX, screenY + labelOffsetY + screenTextSize);
+                ctx.fillText(descriptionText, labelX, labelY + screenTextSize);
             }
 
                     // Pending-delete ring — pulsing red halo so the user can verify

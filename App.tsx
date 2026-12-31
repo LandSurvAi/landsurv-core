@@ -491,6 +491,7 @@ import { applyChainSurfaceTypes, breaklineTypeForLine, buildBreaklineChainInvent
 import { draftFeaturesFromPoints, formatPointDraftingReply } from './utils/pointFeatureDrafter.ts';
 import {
   applyVisualQaPatch,
+  auditAndCleanLinework,
   buildVisualQaContext,
   buildVisualQaPrompt,
   cleanupOverlappingLines,
@@ -1075,10 +1076,10 @@ const useMediaQuery = (query: string): boolean => {
 };
 
 const AUTO_MODEL_OPTION = 'auto';
-// Gemini 4 Neon is the main runner and the default High Thinking model.
-// LSAI is the one Auto exception: it runs Gemini Helium at Medium thinking
-// so chat turns come back faster. Carbon, Argon, and the rest remain selectable
-// in Settings; Carbon and Argon keep Fast as their own default when chosen explicitly.
+// Gemini 3.8 Flash is the main runner and the default High Thinking model
+// while the billing account blocks Gemini Helium, Gemini 4 Neon, Gemini 4
+// Carbon and Gemini 4 Argon. LSAI runs Gemini 3.8 Flash at Medium thinking.
+// The blocked models stay out of Settings until the account can use them.
 const CURRENT_GEMINI_MODEL = DEFAULT_GEMINI_MODEL;
 const AUTO_FAST_GEMINI_MODEL = AUTO_FAST_MODEL;
 const FABLE_5_MODEL_ID = 'claude-fable-5';
@@ -1118,7 +1119,7 @@ const getModelDisplayLabel = (modelName: string): string => (
   : modelName === 'claude-sonnet-5' ? 'Claude Sonnet 5'
   : modelName === 'claude-opus-5' ? 'Claude Opus 5'
   : modelName === FABLE_5_MODEL_ID ? 'Claude Fable 5'
-  : modelName === CURRENT_GEMINI_MODEL ? 'Gemini 4 Neon'
+  : modelName === 'gemini-4-neon' ? 'Gemini 4 Neon'
   : modelName === 'gemini-helium' ? 'Gemini Helium'
   : modelName === 'gemini-3.7-flash' ? 'Gemini 3.7 Flash'
   : modelName === 'gemini-3.8-flash' ? 'Gemini 3.8 Flash'
@@ -21139,7 +21140,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
           if (newLines.length > 0) {
             setLines(prev => cleanupOverlappingLines([...prev, ...newLines], pointLookup).lines);
             // The deterministic engine is never trusted on its own: one fast
-            // Gemini Helium check always follows every F2F draw.
+            // Gemini 3.8 Flash check always follows every F2F draw.
             const qaEligible = hasAnyInferenceKey && !stopGenerationRef.current;
             const replyText = formatPointDraftingReply(f2fResult)
               + (qaEligible ? "\n\n👁️ *Running the fast visual check on the finished linework…*" : '');
@@ -21321,7 +21322,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
                       5_000,
                       Math.min(reviewBudget.perCallTimeoutMs, remainingMs),
                     );
-                    // Gemini Helium, tiny system prompt, and the mode's
+                    // Gemini 3.8 Flash, tiny system prompt, and the mode's
                     // thinking level / timeout — never the drafter chat budget.
                     const qaResponseText = await runFastVisualQaPass(
                       { prompt: qaPrompt, frames: qaModelFrames },
@@ -26799,10 +26800,13 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
   // On-demand Visual QA Refinement Pass — lets the user click "Refine pass"
   // or "AI Redraft" directly in the Visual QA panel, optionally explain
   // what looks wrong, and run a visual + Google Maps sanity-check refinement.
+  const AUTO_REFINE_AUDIT_GOAL =
+    'Auto Refine: audit the whole drawing and clean it up. Remove stray, duplicate, overlapping and tangled segments, stitch broken rails the survey shots support, and keep every vertex on a listed survey point.';
   const handleVisualQaRefine = useCallback(async (
     mode: 'visual-qa' | 'ai-redraft',
     userFeedback?: string,
     markup?: MarkupSubmission,
+    options?: { autoAudit?: boolean },
   ) => {
     if (mode === 'ai-redraft') {
       const trimmedFeedback = userFeedback?.trim();
@@ -26824,10 +26828,30 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     const activePoints = (pointListsRef.current || pointLists)
       .filter(list => list.includeInContext !== false)
       .flatMap(list => list.points);
-    const liveLines = lines;
+    let liveLines = lines;
+    let autoAuditNote = '';
+    let autoAuditRemaining: string[] = [];
+
+    if (options?.autoAudit) {
+      const audit = auditAndCleanLinework(liveLines, activePoints);
+      autoAuditNote = audit.summary;
+      autoAuditRemaining = audit.remaining;
+      if (audit.changed) {
+        liveLines = audit.lines;
+        setLines(liveLines);
+      }
+      // Always repaint: the canvas label pass drops labels that collide with
+      // each other, so a dense survey clears up even when no line changed.
+      requestAnimationFrame(() => canvas2dRef.current?.redraw());
+      logActionToFieldbook(`Auto Refine audit: ${audit.summary}.`);
+    }
 
     if (activePoints.length < 2) {
-      gimbalVisionStore.update({ lastRefineNote: 'Load survey points before running a refinement pass.' });
+      gimbalVisionStore.update({
+        lastRefineNote: options?.autoAudit
+          ? `Auto Refine audit: ${autoAuditNote}. Load survey points before running the visual audit.`
+          : 'Load survey points before running a refinement pass.',
+      });
       if (markup) markupPenStore.settleFailure('Load survey points before running a refinement pass.');
       return;
     }
@@ -26845,9 +26869,11 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       needsUserFeedback: false,
       refineQuestion: null,
       refineOptions: [],
-      lastRefineNote: userFeedback?.trim()
-        ? `Refining "${userFeedback.trim()}" with Visual QA + Google Maps sanity check…`
-        : 'Capturing Visual QA frames + Google Maps sanity check…',
+      lastRefineNote: options?.autoAudit
+        ? `Auto Refine audit: ${autoAuditNote}. Running the Visual QA audit…`
+        : userFeedback?.trim()
+          ? `Refining "${userFeedback.trim().slice(0, 80)}${userFeedback.trim().length > 80 ? '…' : ''}" with Visual QA + Google Maps sanity check…`
+          : 'Capturing Visual QA frames + Google Maps sanity check…',
     });
     civilDrafterDiagnostics.startTurn({
       agent: AgentType.CIVIL_DRAFTER,
@@ -26886,7 +26912,11 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
 
       const qaFrames = qaSurvey.frames.slice(0, 3);
       if (qaFrames.length === 0) {
-        gimbalVisionStore.update({ lastRefineNote: 'Could not capture Visual QA frames for the current view.' });
+        gimbalVisionStore.update({
+          lastRefineNote: options?.autoAudit
+            ? `Auto Refine audit: ${autoAuditNote}. Could not capture Visual QA frames for the AI audit.`
+            : 'Could not capture Visual QA frames for the current view.',
+        });
         if (markup) markupPenStore.settleFailure('Could not capture Visual QA frames. Your ink is still here.');
         civilDrafterDiagnostics.endPhase('vision', 'skipped', 'no QA frames');
         return;
@@ -26992,10 +27022,14 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       const layoutNote = patch.layoutSynthesis ? ` — Layout: ${patch.layoutSynthesis}` : '';
       const liveOptions = patch.options ?? [];
       const needsFeedback = !appliedChanged && Boolean(
-        patch.question || liveOptions.length > 0 || userFeedback?.trim() || markup,
+        patch.question || liveOptions.length > 0 || (userFeedback?.trim() && !options?.autoAudit) || markup,
       );
       const askNote = !appliedChanged && patch.question ? ` — ${patch.question}` : '';
-      const summaryLine = `Refinement (${qaSec} s): ${patch.summary}${statsText}${mapNote}${layoutNote}${askNote}`;
+      const auditPrefix = options?.autoAudit ? `Auto Refine audit: ${autoAuditNote}. ` : '';
+      const remainingNote = autoAuditRemaining.length > 0
+        ? ` · Still open: ${autoAuditRemaining.slice(0, 3).join(' | ')}`
+        : '';
+      const summaryLine = `${auditPrefix}Refinement (${qaSec} s): ${patch.summary}${statsText}${mapNote}${layoutNote}${askNote}${remainingNote}`;
 
       gimbalVisionStore.update({
         lastRefineNote: summaryLine,
@@ -27040,8 +27074,10 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       console.warn('[VisualQA] manual refinement failed:', err);
       if (markup) markupPenStore.settleFailure(`Refinement failed: ${msg}. Your ink is still here.`);
       gimbalVisionStore.update({
-        lastRefineNote: `Refinement error: ${msg}`,
-        needsUserFeedback: true,
+        lastRefineNote: options?.autoAudit
+          ? `Auto Refine audit: ${autoAuditNote}. Visual audit error: ${msg}`
+          : `Refinement error: ${msg}`,
+        needsUserFeedback: !options?.autoAudit,
         refineQuestion: null,
         refineOptions: [],
       });
@@ -28125,9 +28161,9 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     handleReset({ preserveProjection: true });
   }, [activeModel, confirmFableSelection, handleReset]);
 
-  // Normal uses Auto routing (Flash Lite for light work, Helium for LSAI,
-  // Neon for the other complex agents). High Thinking pins every agent to the
-  // configured high-reasoning model (Neon by default). Clear legacy per-agent
+  // Normal uses Auto routing (Flash Lite for light work, Gemini 3.8 Flash for
+  // LSAI and the other complex agents). High Thinking pins every agent to the
+  // configured high-reasoning model (Gemini 3.8 Flash by default). Clear legacy per-agent
   // overrides so the command-bar choice applies globally.
   const handleModelModeSelect = useCallback((mode: 'normal' | 'high') => {
     if (mode === 'high' && !confirmFableSelection(autoHighThinkingModel)) return;
@@ -30867,13 +30903,15 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
       : roadAcceptance?.verified
         ? 'complete'
         : 'active';
-    const summary = isVisionScanning
+    const baseSummary = isVisionScanning
       ? 'Visual QA is capturing the visual survey. Open the panel to watch the frames land.'
       : isGimbalInspecting
         ? 'Visual QA is inspecting the drafted road. Open the panel to review pass-2 frames and gates.'
         : frameCount > 0
           ? `${frameCount} visual QA frame${frameCount === 1 ? '' : 's'} and the road evidence are ready in the panel.`
           : 'Visual QA is idle. Use Refine to mark up the plan and explain what looks wrong.';
+    const lastNote = gimbalVisionStore.getSnapshot().lastRefineNote;
+    const summary = lastNote ? `${baseSummary} ${lastNote}` : baseSummary;
     const key = `gimbal:${isVisionScanning ? 'scan' : isGimbalInspecting ? 'inspect' : 'ready'}:${frameCount}:${roadAcceptance?.verdict.score ?? ''}`;
     return {
       key,
@@ -30902,6 +30940,15 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
             setMarkupFocusSignal(signal => signal + 1);
           },
         },
+        {
+          label: 'Auto Refine',
+          testId: 'workflow-visual-qa-auto-refine',
+          tone: 'emerald',
+          onClick: () => {
+            if (gimbalVisionStore.getSnapshot().isRefining) return;
+            void handleVisualQaRefine('visual-qa', AUTO_REFINE_AUDIT_GOAL, undefined, { autoAudit: true });
+          },
+        },
       ],
       onDismiss: () => setShowVisionHUD(false),
     };
@@ -30909,6 +30956,7 @@ Ask me about permitted uses, setbacks, height limits, or overlay districts.`;
     activeAgent,
     civilDrafterVisionSurvey?.frames.length,
     gimbalDraftSurvey?.frames.length,
+    handleVisualQaRefine,
     isGimbalInspecting,
     isVisionScanning,
     openGimbalVisionSurface,

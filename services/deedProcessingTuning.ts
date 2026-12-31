@@ -44,8 +44,10 @@ export const DEED_THINKING_LEVEL_ORDER: readonly DeedThinkingLevel[] = [
   'HIGH',
 ];
 
+// Follow the app model by default so a fresh install lands on Gemini 3.8 Flash
+// while the Gemini 4 family and Gemini Helium are blocked by the billing account.
 export const DEFAULT_DEED_PROCESSING_TUNING: DeedProcessingTuning = {
-  model: DEED_FAST_MODEL,
+  model: 'auto',
   thinkingLevel: 'LOW',
 };
 

@@ -624,7 +624,7 @@ const SettingsPage: React.FC<SettingsPageProps> = ({
                             ))}
                         </select>
                         <p className="text-xs text-gray-500 mt-1">
-                            {activeModel === AUTO_SELECTOR_OPTION && `Normal mode uses Gemini 3.5 Flash Lite for quick tasks, Gemini Helium at medium reasoning for LSAI, and Gemini 4 Neon for the other complex agents. High Thinking uses ${getSelectorModelLabel(autoHighThinkingModel || 'gemini-4-neon')}.`}
+                            {activeModel === AUTO_SELECTOR_OPTION && `Normal mode uses Gemini 3.5 Flash Lite for quick tasks and Gemini 3.8 Flash for LSAI and the other complex agents. High Thinking uses ${getSelectorModelLabel(autoHighThinkingModel || 'gemini-3.8-flash')}.`}
                             {activeModel === 'gemini-3.7-flash' && 'Gemini 3.7 Flash via Vertex AI backend'}
                             {activeModel === 'gemini-3.8-flash' && 'Gemini 3.8 Flash via Vertex AI backend'}
                             {activeModel === 'gemini-4-neon' && 'Gemini 4 Neon (main runner) via Vertex AI backend'}
@@ -643,15 +643,15 @@ const SettingsPage: React.FC<SettingsPageProps> = ({
                         </label>
                         <select
                             id="autoThinkingSelector"
-                            value={autoHighThinkingModel || 'gemini-4-neon'}
+                            value={autoHighThinkingModel || 'gemini-3.8-flash'}
                             onChange={e => onAutoHighThinkingModelChange?.(e.target.value)}
                             className={`w-full bg-gray-700 border border-gray-600 rounded-md p-2 text-sm text-gray-200 focus:outline-none focus:ring-2 ${themeFocusRing} light-theme:bg-white light-theme:border-gray-300 light-theme:text-gray-900`}
                         >
-                            {(autoHighThinkingOptions || ['gemini-4-neon', 'gemini-helium', 'gemini-4-carbon', 'gemini-4-argon', 'gemini-3.8-flash', 'gemini-3.7-flash', 'claude-sonnet-5', 'claude-opus-5', 'claude-fable-5']).map(model => (
+                            {(autoHighThinkingOptions || ['gemini-3.8-flash', 'gemini-3.7-flash', 'claude-sonnet-5', 'claude-opus-5', 'claude-fable-5']).map(model => (
                                 <option key={model} value={model}>{getSelectorModelLabel(model)}</option>
                             ))}
                         </select>
-                        <p className="text-xs text-gray-500 mt-1">Used when High Thinking is selected in the command bar. Gemini 4 Neon is the default; Carbon and Argon remain selectable.</p>
+                        <p className="text-xs text-gray-500 mt-1">Used when High Thinking is selected in the command bar. Gemini 3.8 Flash is the default.</p>
                     </div>
                     <div>
                         <label htmlFor="argonReasoningSelector" className="flex items-center gap-2 text-sm font-medium text-gray-400 mb-1 light-theme:text-gray-500">
@@ -667,7 +667,7 @@ const SettingsPage: React.FC<SettingsPageProps> = ({
                             <option value="fast">Fast (default) — light reasoning</option>
                             <option value="high">High Thinking — deeper reasoning</option>
                         </select>
-                        <p className="text-xs text-gray-500 mt-1">Gemini 4 Carbon and Argon run Fast by default to keep latency and thinking-token use low; Neon runs High by default. Helium runs High too, except for LSAI, which runs Medium so chat turns come back faster. Choose High Thinking only when the task needs deeper reasoning.</p>
+                        <p className="text-xs text-gray-500 mt-1">Gemini 3.8 Flash runs High by default; LSAI runs it at Medium so chat turns come back faster. Choose High Thinking only when the task needs deeper reasoning.</p>
                     </div>
                     <div>
                         <label htmlFor="aiOutputLanguage" className="block text-sm font-medium text-gray-400 mb-1 light-theme:text-gray-500">AI Output Language</label>

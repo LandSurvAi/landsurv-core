@@ -112,7 +112,7 @@ export const LsaiAwarenessSettings: React.FC<LsaiAwarenessSettingsProps> = ({
         <div>
           <h4 className="text-sm font-semibold text-gray-100 light-theme:text-gray-800">LSAI Awareness</h4>
           <p className="mt-0.5 text-xs text-gray-500">
-            Background pass: {`Gemini Helium · LOW`}. Host proposes, the model may veto. Local logs only.
+            Background pass: {`Gemini 3.8 Flash · LOW`}. Host proposes, the model may veto. Local logs only.
           </p>
         </div>
         <button

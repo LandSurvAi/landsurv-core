@@ -44,9 +44,12 @@ export const isGrokModel = (model: string): boolean => /^grok-/i.test(model);
 
 export const AUTO_FAST_MODEL = 'gemini-3.5-flash-lite';
 /** Main runner model for normal Auto routing, Gemini fallbacks, and the
- *  default High Thinking command-bar mode. */
-export const DEFAULT_GEMINI_MODEL = 'gemini-4-neon';
-/** Fast standard model: LSAI's Auto runner, always at MEDIUM thinking. */
+ *  default High Thinking command-bar mode. Gemini 3.8 Flash is the hotfix
+ *  model while the project's billing account blocks the Gemini 4 family
+ *  (Neon, Carbon, Argon) and Gemini Helium. */
+export const DEFAULT_GEMINI_MODEL = 'gemini-3.8-flash';
+/** Fast standard model: kept for accounts that can serve Gemini Helium.
+ *  LSAI runs this at MEDIUM thinking when an account can use it. */
 export const HELIUM_GEMINI_MODEL = 'gemini-helium';
 /** Model pinned when the user selects the High Thinking command-bar mode. */
 export const DEFAULT_HIGH_THINKING_GEMINI_MODEL = DEFAULT_GEMINI_MODEL;
@@ -57,7 +60,9 @@ const resolveDirectGenerateModel = (requestedModel?: string | null): string => {
     ? DIRECT_FALLBACK_MODEL
     : requestedModel;
 };
-export const AUTO_HIGH_THINKING_MODELS = [DEFAULT_HIGH_THINKING_GEMINI_MODEL, HELIUM_GEMINI_MODEL, 'gemini-4-carbon', 'gemini-4-argon', 'gemini-3.8-flash', 'gemini-3.7-flash', 'claude-sonnet-5', 'claude-opus-5', 'claude-fable-5'] as const;
+// Gemini Neon, Carbon, Argon and Helium are hidden from the pickers while the
+// billing account blocks them; Gemini 3.8 Flash replaces them as the default.
+export const AUTO_HIGH_THINKING_MODELS = [DEFAULT_HIGH_THINKING_GEMINI_MODEL, 'gemini-3.7-flash', 'claude-sonnet-5', 'claude-opus-5', 'claude-fable-5'] as const;
 export const STANDARDS_COMPLIANCE_MODEL = DEFAULT_GEMINI_MODEL;
 
 type ChatStreamArgs = { message: string | Array<Part | { text: string }> };
@@ -145,7 +150,7 @@ const AUTO_COMPLEX_AGENTS = new Set<AgentType>([
   AgentType.CIVIL_DRAFTER,
   AgentType.DEED_READER,
   AgentType.CIVIL_PLAN_EXPERT,
-  AgentType.LSVZ_AGENT, // Auto-routed to Helium via AUTO_MODEL_OVERRIDES.
+  AgentType.LSVZ_AGENT, // Auto-routed to DEFAULT_GEMINI_MODEL (Gemini 3.8 Flash).
   AgentType.ZONING_AGENT,
   AgentType.TITLE_SEARCH,
   AgentType.COGO_AGENT,
@@ -2348,18 +2353,13 @@ export const getModelForAgent = (agentType: AgentType, defaultModel: string): st
 };
 
 /**
- * Normal Auto routing: Flash-Lite for light work, Gemini Helium for LSAI,
- * and Gemini 4 Neon for the other complex agents. High Thinking is a separate
- * global mode that pins the configured high-thinking model (Neon by default),
+ * Normal Auto routing: Flash-Lite for light work and Gemini 3.8 Flash for
+ * LSAI and the other complex agents. High Thinking is a separate global mode
+ * that pins the configured high-thinking model (Gemini 3.8 Flash by default),
  * so it never reaches this function.
  */
-const AUTO_MODEL_OVERRIDES: ReadonlyMap<AgentType, string> = new Map([
-  [AgentType.LSVZ_AGENT, HELIUM_GEMINI_MODEL],
-]);
-
 export const getAutoModelForAgent = (agentType: AgentType): string =>
-  AUTO_MODEL_OVERRIDES.get(agentType)
-  ?? (AUTO_COMPLEX_AGENTS.has(agentType) ? DEFAULT_GEMINI_MODEL : AUTO_FAST_MODEL);
+  AUTO_COMPLEX_AGENTS.has(agentType) ? DEFAULT_GEMINI_MODEL : AUTO_FAST_MODEL;
 
 /**
  * The B/D control is a next-draw instruction, not a visibility toggle. Inject
@@ -2524,12 +2524,13 @@ ${bearingDistancePreferenceInstruction()}`;
           || modelForAgent === 'gemini-4-argon';
         const argonThinkingLevel = settings.argonReasoning === 'high' ? 'HIGH' : 'LOW';
         const isStandardReasoningModel = modelForAgent === DEFAULT_GEMINI_MODEL
-          || modelForAgent === HELIUM_GEMINI_MODEL;
-        // LSAI is the one Helium turn that must not run HIGH: MEDIUM is the
-        // speed/quality point chosen for orchestration. Explicit Neon picks and
-        // High Thinking are separate modes and keep their own thinking level.
-        const isLsaiOnHelium = agentType === AgentType.LSVZ_AGENT
-          && modelForAgent === HELIUM_GEMINI_MODEL;
+          || modelForAgent === HELIUM_GEMINI_MODEL
+          || modelForAgent === 'gemini-4-neon';
+        // LSAI is the one default-model turn that must not run HIGH: MEDIUM is
+        // the speed/quality point chosen for orchestration. Explicit other
+        // model picks and High Thinking keep their own thinking level.
+        const isLsaiOnMediumThinkingModel = agentType === AgentType.LSVZ_AGENT
+          && (modelForAgent === DEFAULT_GEMINI_MODEL || modelForAgent === HELIUM_GEMINI_MODEL);
         // Deed and plan extraction are bounded transcription tasks: read the
         // document, return JSON. HIGH thinking on those turns only adds
         // minutes of latency and can spend the output budget before the JSON
@@ -2540,7 +2541,7 @@ ${bearingDistancePreferenceInstruction()}`;
           || agentType === AgentType.CIVIL_PLAN_EXPERT;
         const gemini4ThinkingLevel = isDeedProcessingAgent
           ? clampThinkingLevelForModel(modelForAgent, deedTuning?.thinkingLevel ?? 'LOW')
-          : isLsaiOnHelium
+          : isLsaiOnMediumThinkingModel
             ? 'MEDIUM'
             : isGemini4FastByDefaultModel
               ? argonThinkingLevel
@@ -2591,13 +2592,13 @@ ${bearingDistancePreferenceInstruction()}`;
             };
         }
 
-        // LSAI on Helium may retry once on Neon inside the proxy when the turn
-        // produces no text. Every other request leaves the field unset, so the
-        // proxy has no fallback to use and its behavior is unchanged.
+        // LSAI on Helium may retry once on the proxy fallback model when the
+        // turn produces no text. Every other request leaves the field unset,
+        // so the proxy has no fallback to use and its behavior is unchanged.
         const lsaiFallbackModel = agentType === AgentType.LSVZ_AGENT
           && modelForAgent === HELIUM_GEMINI_MODEL
           && !isOssBuild()
-            ? DEFAULT_GEMINI_MODEL
+            ? 'gemini-4-neon'
             : undefined;
         const vertexChat = new VertexChat({
             model: modelForAgent,
@@ -2628,12 +2629,12 @@ ${bearingDistancePreferenceInstruction()}`;
 };
 
 /**
- * Model pinned to the post-draw check on deterministic F2F linework: Gemini 4
- * Helium at Fast (LOW) thinking. It must not inherit the user's active model
- * or the drafter thinking level — a HIGH-thinking QA turn after every draw is
- * what made the old check feel like a second drawing pass.
+ * Model pinned to the post-draw check on deterministic F2F linework: Gemini 3.8
+ * Flash at LOW thinking. It must not inherit the user's active model or the
+ * drafter thinking level — a HIGH-thinking QA turn after every draw is what
+ * made the old check feel like a second drawing pass.
  */
-export const FAST_VISUAL_QA_MODEL = HELIUM_GEMINI_MODEL;
+export const FAST_VISUAL_QA_MODEL = DEFAULT_GEMINI_MODEL;
 /** Hard ceiling so the QA check can never hold a finished draw open. */
 export const FAST_VISUAL_QA_TIMEOUT_MS = 12_000;
 const FAST_VISUAL_QA_SYSTEM_INSTRUCTION =

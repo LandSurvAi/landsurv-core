@@ -407,7 +407,7 @@ export const AgentTuningPanel: React.FC<AgentTuningPanelProps> = ({
                 ))}
               </select>
               <p className="mt-1 text-[10px] leading-snug text-gray-400 light-theme:text-gray-600">
-                Every deterministic F2F draw is reviewed by Gemini Helium (tiny system prompt, fast model).
+                Every deterministic F2F draw is reviewed by Gemini 3.8 Flash (tiny system prompt, fast model).
                 Fast is one short check; Balanced runs a few rounds with close-up frames; Thorough reviews
                 complex sites deeply. The review is separate from the drafter chat model and thinking level.
               </p>

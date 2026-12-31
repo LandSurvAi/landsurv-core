@@ -46,7 +46,7 @@ function translateVertexErrorMessage(message: string): string {
   if (!VERTEX_MODEL_ACCESS_RE.test(message)) return message;
   return (
     'This Google Cloud billing account cannot use the selected Gemini model (403 PERMISSION_DENIED). ' +
-    'Switch the model in Settings to Gemini Helium, Gemini 4 Argon, or Gemini 3.8 Flash and ask again. '
+    'Switch the model in Settings to Gemini 3.8 Flash or Gemini 3.7 Flash and ask again. '
   ).trim();
 }
 

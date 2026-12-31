@@ -2,6 +2,15 @@
 
 export const RELEASE_LOG = [
     {
+        version: "26.12.30.01",
+        date: "December 30, 2026",
+        highlights: [
+            "🧱 Clean-Room DWG Writer Opens in AutoCAD: the new own DWG 2013 (`AC1027`) writer in `engine/dwg/crates/dwg-write` writes an empty drawing with `dwg-write --empty`, and AutoCAD 2026 opens it with `AUDIT` reporting 0 errors. The file reads back with 0 warnings in our reader, the browser WebAssembly module and the independent `cadkit-wasm` reader. The writer builds from the public Open Design Specification only, with no Autodesk or ODA code, and no external crate was added. DWG import and export stay behind the disabled-by-default flag until the clean-room review is complete.",
+            "🤖 Gemini 3.8 Flash Is the Default While the Account Is Blocked: Vertex answers `403` for a billing-account region limit on Gemini Helium, Gemini 4 Argon, Gemini 4 Neon and Gemini 4 Carbon. Gemini 3.8 Flash is now the default and Auto model for LSAI, complex agents, High Thinking, deed parsing, LSAI awareness and the post-draw visual check, and the blocked models are hidden from the model pickers. The backend fallback map in `backend/src/services/vertexRetry.ts` still sends any saved or explicit blocked model directly to `gemini-3.8-flash`, and the error message in `services/vertexChat.ts` names Gemini 3.8 Flash or Gemini 3.7 Flash. The backend retry, chat-auth and model-routing tests cover the new defaults.",
+            "🧾 Release Metadata Agrees Everywhere: The app version, package and lockfile, DevOps console readout, documentation manifest example, `.lsvz` schema example and deployment guide all read 26.12.30.01. The Civil 3D connector and MSI stay at 26.12.24.02.",
+        ],
+    },
+    {
         version: "26.12.24.03",
         date: "December 24, 2026",
         highlights: [
